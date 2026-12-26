@@ -1,0 +1,17 @@
+{
+  "title": "PC PORT PROGRESS",
+  "caption": "PS2 PARTS REPLACED BY PC CODE, AND HOW MUCH HAS BEEN PLAYED",
+  "parts": [
+    {"name": "Game code", "percent": 100, "state": "The main processor's code is translated to C++ and compiled for x86-64. Nothing is interpreted."},
+    {"name": "File loading", "percent": 100, "state": "Game data loads from a plain folder through PC code (1506 reads in a boot-to-race run)."},
+    {"name": "Controller", "percent": 100, "state": "PC code answers the game's pad calls. Rumble only tried with a virtual controller."},
+    {"name": "Saving", "percent": 100, "state": "Saves are plain files in a folder. Format, save, overwrite and reload tested. Old memory card files can be imported."},
+    {"name": "Second processor (IOP)", "percent": 100, "state": "None of the game's six PS2 modules are loaded. The emulated IOP runs 0 cycles of module code."},
+    {"name": "Sound", "percent": 95, "state": "Own sound engine, matches the emulated chip in the compared scenes. The echo effect is not ported; menu music after quitting a race starts about 0.15 s late."},
+    {"name": "Renderer", "percent": 85, "state": "Direct3D 11 renderer made for this game, 2x to 4x resolution, 60 fps. It still takes PS2-style draw commands. Some overlapping transparent shapes blend slightly wrong."},
+    {"name": "Vertex programs (VU1)", "percent": 5, "state": "2 of about 25 modules rewritten as PC code (off by default). The rest, the water among them, run as translated PS2 vector-unit code."},
+    {"name": "Films", "percent": 0, "state": "Still played through the emulated PS2 film decoder."},
+    {"name": "Runs without a disc image", "percent": 0, "state": "Films and streamed music are still read from the disc image."},
+    {"name": "Played and checked", "percent": 5, "state": "Menus, films and arcade races on two tracks, mostly by scripted runs. Career, Versus and most tracks are not played yet."}
+  ]
+}
