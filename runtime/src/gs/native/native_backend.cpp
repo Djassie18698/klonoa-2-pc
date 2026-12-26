@@ -65,6 +65,7 @@ struct Options {
 
 int g_xskip = 0;  // experiments
 bool g_narrow_1x = true;
+bool g_runs = true;  // PS2_NATIVE_RUNS=0: PACKED vertex runs go one quadword at a time (packed_triangles)
 void read_options() {
     const auto flag = [](const char *name, bool def) {
         const std::string v = os::env(name);
@@ -82,6 +83,7 @@ void read_options() {
     g_opt.over3 = flag("PS2_NATIVE_OVER3", true);
     g_opt.exact_small = flag("PS2_NATIVE_EXACT_SMALL", false);
     g_narrow_1x = flag("PS2_NATIVE_WAKE_1X", true);
+    g_runs = flag("PS2_NATIVE_RUNS", true);
     g_opt.fast_down = flag("PS2_NATIVE_DOWNLOAD", true);
     g_xskip = std::atoi(os::env("PS2_NATIVE_XSKIP").c_str());
     if (const std::string v = os::env("PS2_NATIVE_SW_PRIMS"); !v.empty()) g_opt.sw_prims = static_cast<u32>(std::atoi(v.c_str()));
@@ -2539,6 +2541,95 @@ void write_packed(u32 reg, const u64 d[2]) {
     }
 }
 
+// A PACKED run of whole (STQ, RGBAQ, XYZF2 or XYZ2) loops for triangles, strips and fans: what write_packed, vertex and draw_prim do
+// for each of its quadwords, with what stays the same through the run (PRIM, TEX0, XYOFFSET, UV, FOG) taken once. Nearly every vertex of
+// the race comes this way (VU1's strips), about 175,000 a frame. False when the run is not of that kind: the caller goes one by one.
+bool packed_triangles(const u8 *data, u32 n, bool xyzf) {
+    const u32 attr = eff_prim(), prim = attr & 7u;
+    if (prim < 3 || prim > 5 || n < 3 || g_qn > 2 || g_xskip == 1 || !g_runs) return false;
+    const Context &c = R.ctx[(attr >> 9) & 1u];
+    const float ofx = static_cast<float>(c.xyoffset & 0xFFFFu), ofy = static_cast<float>((c.xyoffset >> 32) & 0xFFFFu);
+    const float tw = static_cast<float>(1u << std::min<u32>(static_cast<u32>(c.tex0 >> 26) & 0xFu, 10u)), th = static_cast<float>(1u << std::min<u32>(static_cast<u32>(c.tex0 >> 30) & 0xFu, 10u));
+    const bool tme = attr & 0x10u, fst = attr & 0x100u, iip = attr & 0x8u;
+    const u32 uv_u = static_cast<u32>(R.uv) & 0x3FFFu, uv_v = static_cast<u32>(R.uv >> 16) & 0x3FFFu;
+    const float fu = static_cast<float>(uv_u) / 16.0f, fv = static_cast<float>(uv_v) / 16.0f;
+    const u32 fog_now = static_cast<u32>(R.fog >> 56);
+    const auto queued = [&](const u8 *p) {  // one loop as vertex() keeps it
+        u32 w[12];
+        std::memcpy(w, p, 48);
+        QueuedVertex v;
+        v.x = static_cast<s32>(w[8] & 0xFFFFu), v.y = static_cast<s32>(w[9] & 0xFFFFu);
+        v.z = xyzf ? (w[10] >> 4) & 0xFFFFFFu : w[10];
+        v.f = static_cast<u8>(xyzf ? (w[11] >> 4) & 0xFFu : fog_now);
+        v.rgba = (w[4] & 0xFFu) | ((w[5] & 0xFFu) << 8) | ((w[6] & 0xFFu) << 16) | ((w[7] & 0xFFu) << 24);
+        std::memcpy(&v.s, &w[0], 4), std::memcpy(&v.t, &w[1], 4), std::memcpy(&v.q, &w[2], 4);
+        v.u = uv_u, v.v = uv_v;
+        return v;
+    };
+    const auto made = [&](const QueuedVertex &v) {  // and as draw_prim hands it to the card
+        GpuVertex g;
+        g.x = (static_cast<float>(v.x) - ofx) / 16.0f, g.y = (static_cast<float>(v.y) - ofy) / 16.0f;
+        g.z = v.z;
+        if (!tme) g.s = 0.0f, g.t = 0.0f, g.q = 1.0f;
+        else if (fst) g.s = fu, g.t = fv, g.q = 1.0f;
+        else g.s = v.s * tw, g.t = v.t * th, g.q = v.q;
+        g.rgba = v.rgba, g.fog = v.f;
+        return g;
+    };
+    GpuVertex cv[3];
+    int from[3] = {-1, -2, -3};  // where each queued vertex came from: a loop of the run, or -1 - k for g_q[k]
+    int qn = g_qn;
+    for (int k = 0; k < qn; ++k) cv[k] = made(g_q[k]);
+    bool first = true;
+    for (u32 j = 0; j < n; ++j) {
+        u32 w[12];
+        std::memcpy(w, data + static_cast<std::size_t>(j) * 48, 48);
+        GpuVertex &g = cv[qn];
+        from[qn++] = static_cast<int>(j);
+        g.x = (static_cast<float>(static_cast<s32>(w[8] & 0xFFFFu)) - ofx) / 16.0f, g.y = (static_cast<float>(static_cast<s32>(w[9] & 0xFFFFu)) - ofy) / 16.0f;
+        g.z = xyzf ? (w[10] >> 4) & 0xFFFFFFu : w[10];
+        if (!tme) g.s = 0.0f, g.t = 0.0f, g.q = 1.0f;
+        else if (fst) g.s = fu, g.t = fv, g.q = 1.0f;
+        else {
+            float s, t;
+            std::memcpy(&s, &w[0], 4), std::memcpy(&t, &w[1], 4), std::memcpy(&g.q, &w[2], 4);
+            g.s = s * tw, g.t = t * th;
+        }
+        g.rgba = (w[4] & 0xFFu) | ((w[5] & 0xFFu) << 8) | ((w[6] & 0xFFu) << 16) | ((w[7] & 0xFFu) << 24);
+        g.fog = xyzf ? (w[11] >> 4) & 0xFFu : fog_now;
+        if (qn < 3) continue;
+        if (!(w[11] & 0x8000u)) {
+            if (first || g_bv.size() >= 180000) [[unlikely]] {
+                if (!g_bv.empty() && (g_bvpp != 3 || g_bsprite || g_bv.size() >= 180000)) flush_batch();
+                g_bvpp = 3, g_bsprite = false, first = false;
+            }
+            if ((cv[1].x - cv[0].x) * (cv[2].y - cv[0].y) - (cv[2].x - cv[0].x) * (cv[1].y - cv[0].y) != 0.0f) {
+                GpuVertex *o = g_bv.grow(3);
+                o[0] = cv[0], o[1] = cv[1], o[2] = cv[2];
+                if (!iip) o[0].rgba = o[1].rgba = cv[2].rgba;
+                g_bounds_done = false, g_vbounds_done = !tme;
+                ++g_bprims;
+            }
+        }
+        switch (prim) {
+        case 4: cv[0] = cv[1], cv[1] = cv[2], from[0] = from[1], from[1] = from[2], qn = 2; break;
+        case 5: cv[1] = cv[2], from[1] = from[2], qn = 2; break;
+        default: qn = 0; break;
+        }
+    }
+    // the registers and the vertex queue as the last loop leaves them
+    const QueuedVertex old[3] = {g_q[0], g_q[1], g_q[2]};
+    for (int k = 0; k < qn; ++k) g_q[k] = from[k] < 0 ? old[-1 - from[k]] : queued(data + static_cast<std::size_t>(from[k]) * 48);
+    g_qn = qn;
+    const QueuedVertex last = queued(data + static_cast<std::size_t>(n - 1) * 48);
+    u32 qbits;
+    std::memcpy(&qbits, &last.q, 4);
+    std::memcpy(&R.st, data + static_cast<std::size_t>(n - 1) * 48, 8);
+    std::memcpy(&R.q, &qbits, 4);
+    R.rgbaq = last.rgba | (static_cast<u64>(qbits) << 32);
+    return true;
+}
+
 // ---------------------------------------------------------------------------------------------------------------- GIF packets
 struct Path {
     bool active = false;
@@ -2567,6 +2658,15 @@ void gif_transfer(int path, const u8 *data, u32 qwc) {
         }
         switch (p.flg) {
         case 0:
+            if (p.reg == 0 && p.nreg == 3 && ((p.regs & 0xFFFu) == 0x412u || (p.regs & 0xFFFu) == 0x512u)) {
+                const u32 n = std::min((qwc - i) / 3, p.nloop - p.loop);
+                if (packed_triangles(data + static_cast<std::size_t>(i) * 16, n, (p.regs & 0xF00u) == 0x400u)) {
+                    p.loop += n;
+                    i += n * 3 - 1;
+                    if (p.loop >= p.nloop) p.active = false;
+                    break;
+                }
+            }
             write_packed(static_cast<u32>(p.regs >> (p.reg * 4)) & 0xFu, d);
             if (++p.reg >= p.nreg) {
                 p.reg = 0;
