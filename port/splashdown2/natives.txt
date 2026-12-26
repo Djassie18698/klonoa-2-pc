@@ -83,5 +83,6 @@
 001C6580 PSXMpegDecoder::NextPicture()
 001C666C PSXMpegDecoder::NextPicture, where it returns (compare mode)
 001C7410 PSXMpegAudio::Send(to, from, bytes)
+003A90C0 sceCdStInit/StStart/StRead/StStop/StSeek: the stream call to the drive
 0038A0C8 sceMpegInit()
 0038A4E0 sceMpegReset(mpeg)

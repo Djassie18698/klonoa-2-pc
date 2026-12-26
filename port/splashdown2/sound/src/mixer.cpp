@@ -7,6 +7,7 @@
 
 #include <algorithm>
 #include <cstring>
+#include <utility>
 
 namespace sd2snd {
 
@@ -58,12 +59,30 @@ void Mixer::reset() {
 }
 
 void Mixer::set_volume(int core, int voice, int side, std::uint16_t value) {
+    if (tap && tap(core, static_cast<std::uint32_t>(voice * 0x10 + side * 2), value)) return;
     Voice &v = cores_[core].voices[voice];
     v.vol[side] = value;
     if (!(value & 0x8000u)) v.sweep[side].level = static_cast<std::int16_t>(value << 1);
 }
 std::uint16_t Mixer::volume(int core, int voice, int side) const { return cores_[core].voices[voice].vol[side]; }
-void Mixer::set_pitch(int core, int voice, std::uint16_t value) { cores_[core].voices[voice].pitch = value; }
+void Mixer::set_pitch(int core, int voice, std::uint16_t value) {
+    if (tap && tap(core, static_cast<std::uint32_t>(voice * 0x10 + 4), value)) return;
+    cores_[core].voices[voice].pitch = value;
+}
+
+void Mixer::apply(int core, std::uint32_t offset, std::uint32_t value) {
+    auto held = std::exchange(tap, nullptr);
+    if (offset < 0x180) {
+        const int voice = static_cast<int>(offset >> 4);
+        if ((offset & 0xFu) == 4) set_pitch(core, voice, static_cast<std::uint16_t>(value));
+        else set_volume(core, voice, (offset & 0xFu) >> 1, static_cast<std::uint16_t>(value));
+    } else if (offset == 0x18C) set_wet(core, value);
+    else if (offset == 0x1A0) key_on(core, value);
+    else if (offset == 0x1A4) key_off(core, value);
+    else if (offset == 0x1000 || offset == 0x1002) set_master_volume(core, static_cast<int>(offset - 0x1000) >> 1, static_cast<std::uint16_t>(value));
+    else if (offset == 0x1004) set_effect_volume(core, static_cast<std::int16_t>(value));
+    tap = std::move(held);
+}
 void Mixer::set_adsr(int core, int voice, std::uint16_t adsr1, std::uint16_t adsr2) {
     cores_[core].voices[voice].adsr1 = adsr1;
     cores_[core].voices[voice].adsr2 = adsr2;
@@ -107,11 +126,13 @@ void Mixer::start(Voice &v) {
 }
 
 void Mixer::key_on(int core, std::uint32_t mask) {
+    if (tap && tap(core, 0x1A0, mask)) return;
     for (int i = 0; i < kVoices; ++i)
         if (mask >> i & 1u) start(cores_[core].voices[i]);
 }
 
 void Mixer::key_off(int core, std::uint32_t mask) {
+    if (tap && tap(core, 0x1A4, mask)) return;
     for (int i = 0; i < kVoices; ++i) {
         Voice &v = cores_[core].voices[i];
         if ((mask >> i & 1u) && v.phase != kOff && v.phase != kRelease) {
@@ -131,6 +152,7 @@ std::uint32_t Mixer::ended(int core) const {
 bool Mixer::sounding(int core, int voice) const { return cores_[core].voices[voice].phase != kOff; }
 
 void Mixer::set_master_volume(int core, int side, std::uint16_t value) {
+    if (tap && tap(core, static_cast<std::uint32_t>(0x1000 + side * 2), value)) return;
     Core &k = cores_[core];
     k.mvol[side] = value;
     if (!(value & 0x8000u)) k.master[side].level = static_cast<std::int16_t>(value << 1);
@@ -231,7 +253,7 @@ std::int32_t Mixer::step(Voice &v) {
         v.block[0] = v.block[1];
         v.flags[0] = v.flags[1];
         enter_block(v);
-        if (v.phase == kOff) break;
+        if (v.phase == kOff) return 0;  // the sample that ends the sound is not heard on the emulated chip
     }
     return made;
 }
