@@ -1,6 +1,7 @@
 #include "gs.hpp"
 
 #include "backend.hpp"
+#include "capture.hpp"
 #include "gif.hpp"
 #include "queue.hpp"
 #include "raster.hpp"
@@ -802,6 +803,7 @@ void init() {
     if (built) return;
     build_tables();
     built = true;
+    capture::arm();
     // Run-ahead rewinds the CPU painter's own VRAM. A card's commands and private memory cannot be rolled back with it.
     if (g_options.run_ahead) return;
     const std::string chosen = os::env("PS2_GS");
@@ -847,6 +849,7 @@ void render_reset() {
     g_transfer_stale = false;
 #endif
     init();
+    if (capture::on()) [[unlikely]] capture::reset(true);
     std::memset(&g_state, 0, sizeof g_state);
     std::memset(g_memory, 0, sizeof g_memory);
     ++g_setup_generation;
@@ -859,6 +862,7 @@ void render_reset() {
 // A reset through CSR clears the drawing environment, not just the vertex queue,
 // as PCSX2 does: Downhill Domination's movie player leaves SCANMSK set for it.
 void soft_reset() {
+    if (capture::on()) [[unlikely]] capture::reset(false);
     std::uint32_t clut[512];
     std::memcpy(clut, g_state.clut, sizeof clut);
     std::memset(&g_state, 0, sizeof g_state);
@@ -942,6 +946,7 @@ void offset_set(int ctx, std::uint64_t value) {
 }
 
 void frame_start(std::uint64_t frame) {
+    if (capture::g_armed && !snapshot::speculating()) [[unlikely]] capture::frame(frame);
     if (spec() && !snapshot::speculating()) flush();
     g_frame = frame;
     g_number = 0;
@@ -2077,7 +2082,13 @@ int download_left() {
     return read >= d.qwords ? 0 : static_cast<int>(std::min<std::uint64_t>(d.qwords - read, 0x7FFFFFFF));
 }
 
+static void render_read_image_now(std::uint8_t *data, std::uint32_t qwords);
 void render_read_image(std::uint8_t *data, std::uint32_t qwords) {
+    render_read_image_now(data, qwords);
+    if (capture::on()) [[unlikely]] capture::read(data, qwords);
+}
+
+static void render_read_image_now(std::uint8_t *data, std::uint32_t qwords) {
     if (const Backend *b = backend()) {
         b->read_image(data, qwords);
         return;
@@ -2300,6 +2311,8 @@ bool present(const DisplayRegs &r) {
 }
 
 bool display(std::vector<std::uint32_t> &rgba, std::uint32_t &width, std::uint32_t &height) { return display(display_regs(), rgba, width, height); }
+
+std::uint32_t picture_lines(std::uint64_t disp, std::uint64_t smode2) { return display_height(disp, smode2); }
 
 bool display(const DisplayRegs &r, std::vector<std::uint32_t> &rgba, std::uint32_t &width, std::uint32_t &height) {
     if (const Backend *b = backend()) {
@@ -2998,6 +3011,158 @@ void state(ps2::state::Stream &s) {
     queue::post(queue::kState, 0, 0, &target, sizeof target);
     while (g_state_done.load() == seen) queue::wait(g_state_done, seen, queue::Wait::State);
     if (!g_state_error.empty()) throw std::runtime_error(g_state_error);
+}
+
+// The capture of a few frames' draw stream (capture.hpp).
+namespace capture {
+
+bool g_on = false, g_armed = false;
+static std::FILE *g_file = nullptr;
+static std::string g_name;
+static std::uint64_t g_from = 0, g_frames = 1;
+
+void arm() {
+    static bool read_once = false;
+    if (read_once) return;
+    read_once = true;
+    const std::string spec = os::env("PS2_GS_CAPTURE");
+    if (spec.empty()) return;
+    const std::size_t a = spec.rfind(',');
+    if (a == std::string::npos) return;
+    const std::size_t b = spec.rfind(',', a - 1);
+    // <file>,<frame> or <file>,<frame>,<count>: a file name may hold commas of its own before them
+    const auto number = [](const std::string &t) { return !t.empty() && t.find_first_not_of("0123456789") == std::string::npos; };
+    if (b != std::string::npos && number(spec.substr(b + 1, a - b - 1)) && number(spec.substr(a + 1))) {
+        g_name = spec.substr(0, b), g_from = std::strtoull(spec.c_str() + b + 1, nullptr, 10), g_frames = std::max<std::uint64_t>(std::strtoull(spec.c_str() + a + 1, nullptr, 10), 1);
+    } else if (number(spec.substr(a + 1))) {
+        g_name = spec.substr(0, a), g_from = std::strtoull(spec.c_str() + a + 1, nullptr, 10);
+    } else return;
+    g_armed = true;
+}
+
+static void put(std::uint32_t type, std::uint32_t arg0, std::uint32_t arg1, const void *data, std::uint32_t bytes, const void *more = nullptr, std::uint32_t more_bytes = 0) {
+    if (!g_file) return;
+    const Record r{type, arg0, arg1, bytes + more_bytes};
+    std::fwrite(&r, sizeof r, 1, g_file);
+    if (bytes) std::fwrite(data, 1, bytes, g_file);
+    if (more_bytes) std::fwrite(more, 1, more_bytes, g_file);
+    static const char zero[8] = {};
+    if (const std::uint32_t pad = (8 - ((bytes + more_bytes) & 7u)) & 7u) std::fwrite(zero, 1, pad, g_file);
+}
+
+// The whole graphics memory, whoever draws (drawing thread).
+static void fetch_all() {
+    if (const Backend *b = backend()) {
+        static State none;
+        Extras extras;
+        b->save(none, g_memory, extras);
+        return;
+    }
+#ifdef PS2_GPU
+    if (gpu_on() && !cpu_raster()) gpu::download(g_memory);
+#endif
+}
+
+void frame(std::uint64_t frame) {
+    if (!g_armed) return;
+    if (!g_on && frame >= g_from && frame < g_from + g_frames) {
+        g_file = os::open(g_name.c_str(), "wb");
+        if (!g_file) {
+            std::fprintf(stderr, "[gs-capture] cannot write %s\n", g_name.c_str());
+            g_armed = false;
+            return;
+        }
+        Start start{};
+        if (const Backend *b = backend()) {
+            if (!b->save(start.state, g_memory, start.extras)) std::fprintf(stderr, "[gs-capture] the renderer gave no state\n");
+        } else {
+#ifdef PS2_GPU
+            if (gpu_on()) {
+                std::vector<std::uint32_t> vram, clut;
+                std::uint32_t scale = 1;
+                gpu::download(g_memory);
+                gpu::read_state(vram, scale, clut);
+                if (!cpu_raster()) std::copy_n(clut.begin(), std::min<std::size_t>(clut.size(), 512), g_state.clut);
+            }
+#endif
+            painter_extras(start.extras);
+            start.state = g_state;
+        }
+        gif::capture_paths(start.paths);
+        for (int p = 1; p < 4; ++p)
+            if (start.paths[p].tag[0] & 0x7FFFu) std::fprintf(stderr, "[gs-capture] GIF path %d is in the middle of a packet at frame %llu\n", p, static_cast<unsigned long long>(frame));
+        if (start.extras.transfer) std::fprintf(stderr, "[gs-capture] an image transfer is under way at frame %llu\n", static_cast<unsigned long long>(frame));
+        start.regs = priv_regs(g_odd_field);
+        start.frame = frame;
+        std::fwrite(kMagic, 1, sizeof kMagic, g_file);
+        put(kState, 0, 0, &start, sizeof start, g_memory, kMemorySize);
+        g_on = true;
+        std::fprintf(stderr, "[gs-capture] frame %llu: writing %s\n", static_cast<unsigned long long>(frame), g_name.c_str());
+    }
+    if (!g_on) return;
+    const PrivRegs regs = priv_regs(g_odd_field);
+    put(kVsync, static_cast<std::uint32_t>(frame), 0, &regs, sizeof regs);
+    if (frame >= g_from + g_frames) {
+        put(kEnd, 0, 0, nullptr, 0);
+        std::fclose(g_file);
+        g_file = nullptr;
+        g_on = g_armed = false;
+        fetch_all();
+        if (std::FILE *f = os::open((g_name + ".vram").c_str(), "wb")) {
+            std::fwrite(g_memory, 1, kMemorySize, f);
+            std::fclose(f);
+        }
+        std::fprintf(stderr, "[gs-capture] frame %llu: done\n", static_cast<unsigned long long>(frame));
+    }
+}
+
+void transfer(int path, const std::uint8_t *data, std::uint32_t qwc) { put(kTransfer, static_cast<std::uint32_t>(path), qwc, data, qwc * 16); }
+void end_packet(int path, std::uint32_t address) { put(kEndPacket, static_cast<std::uint32_t>(path), address, nullptr, 0); }
+void gif_reset() { put(kGifReset, 0, 0, nullptr, 0); }
+void reset(bool power) { put(kReset, power, 0, nullptr, 0); }
+void read(const std::uint8_t *data, std::uint32_t qwords) { put(kRead, qwords, 0, data, qwords * 16); }
+
+void replay_load(const Start &start, const std::uint8_t *memory) {
+    render_reset();
+    gif::render_reset();
+    g_state = start.state;
+    std::memcpy(g_memory, memory, kMemorySize);
+    if (const Backend *b = backend()) {
+        b->load(g_state, g_memory, start.extras);
+        b->load_paths(start.paths);
+        return;
+    }
+    fill_painter(start.extras);
+}
+
+void replay_reset(bool power) {
+    if (power) render_reset();
+    else soft_reset();
+}
+
+void replay_vsync(const PrivRegs &regs) {
+    if (const Backend *b = backend()) {
+        g_backend_vsynced = false;
+        backend_vsync(*b, regs);
+        return;
+    }
+#ifdef PS2_GPU
+    if (gpu_on()) gpu::flush();
+#endif
+}
+
+void replay_fetch() { fetch_all(); }
+
+bool replay_picture(const PrivRegs &regs, std::vector<std::uint32_t> &rgba, std::uint32_t &width, std::uint32_t &height) {
+    if (const Backend *b = backend()) return b->picture(rgba, width, height);
+    return display(DisplayRegs{regs.pmode, regs.smode2, {regs.dispfb1, regs.dispfb2}, {regs.display1, regs.display2}}, rgba, width, height);
+}
+
+void replay_read(std::uint8_t *data, std::uint32_t qwords) {
+    exact_download();
+    render_read_image(data, qwords);
+}
+
 }
 
 }

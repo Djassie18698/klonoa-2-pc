@@ -121,6 +121,8 @@ struct DisplayRegs {
 };
 DisplayRegs display_regs();
 
+// Lines of the picture a DISPLAY register and SMODE2 give (gs.cpp, display_height): for a renderer that makes the picture itself.
+std::uint32_t picture_lines(std::uint64_t disp, std::uint64_t smode2);
 bool display(std::vector<std::uint32_t> &rgba, std::uint32_t &width, std::uint32_t &height);
 bool display(const DisplayRegs &regs, std::vector<std::uint32_t> &rgba, std::uint32_t &width, std::uint32_t &height);
 // Frame for hosts that draw it themselves, with interlaced fields blended like present(); may lag a frame.

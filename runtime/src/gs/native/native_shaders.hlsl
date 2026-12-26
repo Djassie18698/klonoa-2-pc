@@ -1,0 +1,291 @@
+// Splashdown 2's Direct3D 11 renderer (native_backend.cpp): the GS pixel pipeline in whole numbers, as runtime/src/gs/raster.cpp does it.
+
+cbuffer VSC : register(b0) {
+    float4 vs_scale;  // 2 / width, 2 / height of the target
+};
+
+struct VSIn {
+    float2 pos : POSITION;
+    uint z : ZVAL;
+    float3 stq : TEXCOORD0;
+    float4 col : COLOR0;
+    float4 fog : FOG;
+};
+
+struct VSOut {
+    float4 pos : SV_Position;
+    noperspective float3 stq : TEXCOORD0;
+    noperspective float4 col : COLOR0;
+    noperspective float fog : FOG;
+};
+
+VSOut vs_main(VSIn i) {
+    VSOut o;
+    // a GS pixel centre is a whole number, Direct3D's is half a pixel further
+    o.pos = float4((i.pos.x + 0.5) * vs_scale.x - 1.0, 1.0 - (i.pos.y + 0.5) * vs_scale.y, float(i.z) * (1.0 / 4294967296.0), 1.0);
+    o.stq = i.stq;
+    o.col = i.col * 255.0;
+    o.fog = i.fog.x * 255.0;
+    return o;
+}
+
+cbuffer PSC : register(b0) {
+    uint f_flags;  // 1 TME, 2 TCC, 4 FGE, 8 bilinear, 16 FBA, 32 DTHE, 64 COLCLAMP, 128 DATE, 256 DATM, 512 AEM, 1024 mip, 2048 LCM, 4096 PABE, 8192 only factors up to 1, 16384 only factors over 1
+    uint f_tfx;
+    uint f_atst;   // 0 no test; else the test (1 never .. 8 not equal: ATST + 1)
+    uint f_aref;
+    uint f_pass;   // 0 failures are dropped, 1 only the pixels that pass the alpha test, 2 only those that fail
+    uint f_blend;  // what goes out (kBlend*)
+    uint f_fix;
+    uint f_fbmask;
+    uint f_fogcol;
+    uint f_ta0;
+    uint f_ta1;
+    uint f_texkind;    // 0 decoded texture, 1 a 32-bit target, 2 the same read as 24 bit, 3 a 16-bit target
+    uint f_framekind;  // 0 32 bit, 1 24 bit, 2 16 bit
+    float f_zmax;
+    uint f_abcd;       // ALPHA A, B, C, D in two bits each
+    uint f_csel;       // the factor: 0 As, 1 Ad, 2 FIX
+    int f_tw;
+    int f_th;
+    uint f_wms;
+    uint f_wmt;
+    int4 f_region;     // MINU, MAXU, MINV, MAXV
+    int4 f_dimx[4];
+    int f_mxl;
+    int f_mmag;
+    int f_mmin;
+    int f_lodl;
+    int f_lodk16;
+    int f_levels;      // mip levels the bound texture has
+    int f_pad0;
+    int f_pad1;
+};
+
+Texture2D<float4> Tex : register(t0);
+Texture2D<float4> Dst : register(t1);
+
+struct PSOut {
+    float4 c0 : SV_Target0;
+    float4 c1 : SV_Target1;
+    float depth : SV_Depth;
+};
+
+int wrap_coord(int v, int size, uint mode, int lo, int hi) {
+    if (mode == 0) return v & (size - 1);
+    if (mode == 1) return clamp(v, 0, size - 1);
+    if (mode == 2) return clamp(v, lo, hi);
+    return (v & lo) | hi;
+}
+
+uint4 texel(int2 p, int level) {
+    int tw = max(f_tw - level, 0), th = max(f_th - level, 0);
+    p.x = wrap_coord(p.x, 1 << tw, f_wms, f_region.x >> level, f_region.y >> level);
+    p.y = wrap_coord(p.y, 1 << th, f_wmt, f_region.z >> level, f_region.w >> level);
+    uint4 c = uint4(Tex.Load(int3(p, level)) * 255.0 + 0.5);
+    bool aem = (f_flags & 512) != 0;
+    if (f_texkind == 2) c.a = (aem && c.r == 0 && c.g == 0 && c.b == 0) ? 0 : f_ta0;
+    else if (f_texkind == 3) c.a = c.a >= 128 ? f_ta1 : ((aem && c.r == 0 && c.g == 0 && c.b == 0) ? 0 : f_ta0);
+    return c;
+}
+
+// The GS weighs the four texels in whole sixteenths and cuts the fractions off (raster.cpp, sample_with).
+uint4 sample_level(float2 uv, int level, bool lin) {
+    if (!lin) return texel(int2(floor(uv)), level);
+    uv -= 0.5;
+    int2 p0 = int2(floor(uv));
+    int2 g = int2((uv - float2(p0)) * 16.0);
+    int4 c00 = int4(texel(p0, level)), c10 = int4(texel(p0 + int2(1, 0), level));
+    int4 c01 = int4(texel(p0 + int2(0, 1), level)), c11 = int4(texel(p0 + int2(1, 1), level));
+    int4 top = (c00 * (16 - g.x) + c10 * g.x) >> 4, bottom = (c01 * (16 - g.x) + c11 * g.x) >> 4;
+    return uint4((top * (16 - g.y) + bottom * g.y) >> 4);
+}
+
+static const uint kLodSteps[128] = {
+    0x00000000u, 0x01010000u, 0x03020100u, 0x04020100u, 0x06030201u, 0x07040201u, 0x08040201u, 0x0A050201u,
+    0x0B060301u, 0x0D070302u, 0x0E070402u, 0x0F080402u, 0x11090402u, 0x12090402u, 0x130A0502u, 0x140A0502u,
+    0x160B0603u, 0x170C0603u, 0x180C0603u, 0x1A0D0603u, 0x1B0E0703u, 0x1C0E0703u, 0x1D0F0703u, 0x1F100804u,
+    0x20100804u, 0x21110804u, 0x22110904u, 0x23120904u, 0x25130905u, 0x26130905u, 0x27140A05u, 0x28140A05u,
+    0x29150A05u, 0x2A150A05u, 0x2C160B05u, 0x2D170B05u, 0x2E170C06u, 0x2F180C06u, 0x30180C06u, 0x31190C06u,
+    0x32190D06u, 0x331A0D06u, 0x341A0D06u, 0x351B0D06u, 0x371C0E07u, 0x381C0E07u, 0x391D0E07u, 0x3A1D0E07u,
+    0x3B1E0F07u, 0x3C1E0F07u, 0x3D1F0F07u, 0x3E1F0F07u, 0x3F201008u, 0x40201008u, 0x41211008u, 0x42211008u,
+    0x43221108u, 0x44221108u, 0x45231108u, 0x46231108u, 0x47241209u, 0x48241209u, 0x49251209u, 0x4A251209u,
+    0x4B261309u, 0x4C261309u, 0x4D271309u, 0x4E271309u, 0x4F28140Au, 0x5028140Au, 0x5129140Au, 0x5129140Au,
+    0x5229150Au, 0x532A150Au, 0x542A150Au, 0x552B150Au, 0x562B160Bu, 0x572C160Bu, 0x582C160Bu, 0x592D160Bu,
+    0x5A2D170Bu, 0x5B2E170Bu, 0x5B2E170Bu, 0x5C2E170Bu, 0x5D2F170Cu, 0x5E2F170Cu, 0x5F30180Cu, 0x6030180Cu,
+    0x6131180Cu, 0x6131180Cu, 0x6231190Cu, 0x6332190Cu, 0x6432190Du, 0x6533190Du, 0x66331A0Du, 0x67341A0Du,
+    0x67341A0Du, 0x68341A0Du, 0x69351A0Du, 0x6A351A0Du, 0x6B361B0Du, 0x6B361B0Du, 0x6C361B0Du, 0x6D371B0Du,
+    0x6E371C0Eu, 0x6F381C0Eu, 0x6F381C0Eu, 0x70381C0Eu, 0x71391C0Eu, 0x72391C0Eu, 0x733A1D0Eu, 0x733A1D0Eu,
+    0x743A1D0Fu, 0x753B1D0Fu, 0x763B1E0Fu, 0x763B1D0Eu, 0x773C1E0Fu, 0x783C1E0Fu, 0x793D1E0Fu, 0x793D1E0Fu,
+    0x7A3D1F0Fu, 0x7B3E1F0Fu, 0x7C3E1F0Fu, 0x7C3E1F0Fu, 0x7D3F1F10u, 0x7E3F1F10u, 0x7F402010u, 0x7F402010u,
+};
+
+// raster.cpp, sample_mip and pick_level; lod.hpp
+uint4 sample_tex(float3 stq) {
+    float q = stq.z != 0.0 ? stq.z : 1.0;
+    float2 uv = stq.xy / q;
+    bool mag = f_mmag != 0;
+    if ((f_flags & 1024) == 0) return sample_level(uv, 0, (f_flags & 8) != 0);
+    int lod = f_lodk16;
+    if ((f_flags & 2048) == 0) {
+        uint bin = (asuint(q) >> 16) & 0x7FFF;
+        int exponent = int(bin >> 7) - 127;
+        int stepv = int((kLodSteps[bin & 127] >> (8 * uint(f_lodl))) & 255);
+        lod = f_lodk16 - (16 << f_lodl) * exponent - stepv;
+    }
+    if (lod <= 0) return sample_level(uv, 0, mag);
+    if (f_mmin < 2) return sample_level(uv, 0, (f_mmin & 1) != 0);
+    bool lin = f_mmin >= 4;
+    int capped = min(lod, 16 * min(f_mxl, f_levels - 1));
+    int level = (f_mmin & 1) == 0 ? (capped + 8) >> 4 : capped >> 4;
+    int frac = (f_mmin & 1) == 0 ? 0 : capped & 15;
+    uint4 c = sample_level(uv / float(1 << level), level, lin);
+    if (frac != 0) {
+        uint4 d = sample_level(uv / float(1 << (level + 1)), level + 1, lin);
+        c = (c * uint(16 - frac) + d * uint(frac)) >> 4;
+    }
+    return c;
+}
+
+PSOut ps_main(VSOut i) {
+    PSOut o;
+    int2 ip = int2(i.pos.xy);
+    int4 c = int4(floor(i.col + 0.01));
+    if (f_flags & 1) {
+        int4 t = int4(sample_tex(i.stq));
+        bool tcc = (f_flags & 2) != 0;
+        int a = c.a;
+        if (f_tfx == 0) {
+            c.rgb = min((t.rgb * c.rgb) >> 7, 255);
+            c.a = tcc ? min((t.a * a) >> 7, 255) : a;
+        } else if (f_tfx == 1) {
+            c.rgb = t.rgb;
+            c.a = tcc ? t.a : a;
+        } else if (f_tfx == 2) {
+            c.rgb = min(((t.rgb * c.rgb) >> 7) + a, 255);
+            c.a = tcc ? min(t.a + a, 255) : a;
+        } else {
+            c.rgb = min(((t.rgb * c.rgb) >> 7) + a, 255);
+            c.a = tcc ? t.a : a;
+        }
+    }
+    if (f_flags & 4) {
+        int f = int(floor(i.fog + 0.01));
+        int3 fc = int3(f_fogcol & 255, (f_fogcol >> 8) & 255, (f_fogcol >> 16) & 255);
+        c.rgb = (f * c.rgb + (255 - f) * fc) >> 8;
+    }
+    if (f_atst != 0) {
+        uint av = uint(c.a);
+        bool ok;
+        if (f_atst == 1) ok = false;
+        else if (f_atst == 2) ok = true;
+        else if (f_atst == 3) ok = av < f_aref;
+        else if (f_atst == 4) ok = av <= f_aref;
+        else if (f_atst == 5) ok = av == f_aref;
+        else if (f_atst == 6) ok = av >= f_aref;
+        else if (f_atst == 7) ok = av > f_aref;
+        else ok = av != f_aref;
+        if (f_pass == 2 ? ok : !ok) discard;
+    }
+    int factor = f_csel == 0 ? c.a : int(f_fix);
+    if ((f_flags & 8192) != 0 && factor > 128) discard;
+    if ((f_flags & 16384) != 0 && factor <= 128) discard;
+    int3 rgb = c.rgb;
+    float f1 = min(float(factor) / 128.0, 1.0);
+    if (f_blend == 1) rgb = min((c.rgb * factor) >> 7, 255);
+    else if (f_blend == 2) rgb = min(c.rgb + ((c.rgb * factor) >> 7), 255);
+    else if (f_blend == 3) rgb = max(c.rgb - ((c.rgb * factor) >> 7), 0);
+    else if (f_blend == 5) {
+        // the destination is read from a copy: the GS's own sum
+        int4 d = int4(Dst.Load(int3(ip, 0)) * 255.0 + 0.5);
+        int4 draw = d;
+        if (f_framekind == 1) d.a = 128;
+        if ((f_flags & 128) != 0 && ((d.a >= 128) != ((f_flags & 256) != 0))) discard;
+        uint abcd = f_abcd;
+        if (abcd != 0xFFFFFFFF && ((f_flags & 4096) == 0 || c.a >= 128)) {
+            int cc = f_csel == 0 ? c.a : f_csel == 1 ? d.a : int(f_fix);
+            uint sa = abcd & 3, sb = (abcd >> 2) & 3, sd = (abcd >> 6) & 3;
+            int3 av = sa == 0 ? c.rgb : sa == 1 ? d.rgb : int3(0, 0, 0);
+            int3 bv = sb == 0 ? c.rgb : sb == 1 ? d.rgb : int3(0, 0, 0);
+            int3 dv = sd == 0 ? c.rgb : sd == 1 ? d.rgb : int3(0, 0, 0);
+            rgb = (((av - bv) * cc) >> 7) + dv;
+            rgb = (f_flags & 64) ? clamp(rgb, 0, 255) : (rgb & 255);
+        }
+        int oa = c.a & 255;
+        if (f_flags & 16) oa |= 128;
+        if (f_framekind == 2) {
+            if (f_flags & 32) rgb = clamp(rgb + f_dimx[ip.y & 3][ip.x & 3], 0, 255);
+            rgb &= 0xF8;
+            oa &= 128;
+        }
+        uint src = uint(rgb.r) | (uint(rgb.g) << 8) | (uint(rgb.b) << 16) | (uint(oa) << 24);
+        uint old = uint(draw.r) | (uint(draw.g) << 8) | (uint(draw.b) << 16) | (uint(draw.a) << 24);
+        uint m = f_fbmask;
+        uint v = (src & ~m) | (old & m);
+        o.c0 = float4(float(v & 255), float((v >> 8) & 255), float((v >> 16) & 255), float(v >> 24)) / 255.0;
+        o.c1 = float4(0, 0, 0, 0);
+        float zs = min(floor(i.pos.z * 4294967296.0), f_zmax);
+        o.depth = zs / 4294967296.0;
+        return o;
+    }
+    int oa = c.a & 255;
+    if (f_flags & 16) oa |= 128;
+    if (f_framekind == 2) {
+        if (f_flags & 32) rgb = clamp(rgb + f_dimx[ip.y & 3][ip.x & 3], 0, 255);
+        rgb &= 0xF8;
+        oa &= 128;
+    }
+    o.c0 = float4(float3(rgb), float(oa)) / 255.0;
+    if (f_blend == 4) o.c0.rgb = float3(f1, f1, f1);
+    o.c1 = float4(f1, f1, f1, f1);
+    float z = min(floor(i.pos.z * 4294967296.0), f_zmax);
+    o.depth = z / 4294967296.0;
+    return o;
+}
+
+// ---- helpers: a rectangle of a target or of the window
+struct QuadOut {
+    float4 pos : SV_Position;
+    float2 uv : TEXCOORD0;
+};
+
+cbuffer QC : register(b0) {
+    float4 q_pos;  // left, top, right, bottom in clip space
+    float4 q_uv;   // the same corners in texels
+};
+
+QuadOut vs_quad(uint id : SV_VertexID) {
+    QuadOut o;
+    float2 t = float2(id & 1, id >> 1);
+    o.pos = float4(lerp(q_pos.x, q_pos.z, t.x), lerp(q_pos.y, q_pos.w, t.y), 0.0, 1.0);
+    o.uv = float2(lerp(q_uv.x, q_uv.z, t.x), lerp(q_uv.y, q_uv.w, t.y));
+    return o;
+}
+
+Texture2D<float> DepthTex : register(t0);
+Texture2D<uint> UintTex : register(t0);
+SamplerState LinearSampler : register(s0);
+
+// depth of a target as the whole number the GS keeps
+uint ps_depth_out(QuadOut i) : SV_Target0 {
+    float d = DepthTex.Load(int3(int2(i.pos.xy), 0));
+    return uint(min(d * 4294967296.0, 4294967040.0));
+}
+
+// and back: a whole number from graphics memory into a depth target
+float ps_depth_in(QuadOut i) : SV_Depth {
+    uint z = UintTex.Load(int3(int2(i.uv), 0));
+    return float(z) * (1.0 / 4294967296.0);
+}
+
+float4 ps_show(QuadOut i) : SV_Target0 {
+    float2 size;
+    Tex.GetDimensions(size.x, size.y);
+    return float4(Tex.SampleLevel(LinearSampler, i.uv / size, 0).rgb, 1.0);
+}
+
+float4 ps_overlay(QuadOut i) : SV_Target0 {
+    float2 size;
+    Tex.GetDimensions(size.x, size.y);
+    return Tex.SampleLevel(LinearSampler, i.uv / size, 0);
+}

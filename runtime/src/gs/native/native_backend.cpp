@@ -1,0 +1,2288 @@
+// Splashdown: Rides Gone Wild's own Direct3D 11 renderer (native_backend.hpp). One thread: every call comes on the drawing thread.
+#include "native_backend.hpp"
+
+#include "../gs.hpp"
+#include "ps2/os.hpp"
+
+#define WIN32_LEAN_AND_MEAN
+#define NOMINMAX
+#include <windows.h>
+#include <d3d11.h>
+#include <d3dcompiler.h>
+#include <dxgi.h>
+
+#include <algorithm>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <memory>
+#include <string>
+#include <unordered_map>
+#include <vector>
+
+extern const char kNativeHlsl[];
+
+namespace ps2::gs {
+void swizzle_tables(std::vector<std::uint32_t> &out);  // gs.cpp: the byte offset of each pixel in its page, for every pixel format
+}
+
+namespace ps2::gs::native {
+
+std::uint64_t g_record = 0;
+
+namespace {
+
+using u8 = std::uint8_t;
+using u16 = std::uint16_t;
+using u32 = std::uint32_t;
+using u64 = std::uint64_t;
+using s32 = std::int32_t;
+
+Counters g_n{};
+Counters counters_now() { return g_n; }
+
+// ---------------------------------------------------------------------------------------------------------------- switches
+struct Options {
+    bool log = false;        // PS2_NATIVE_LOG=1: a line for every buffer read back, loaded, and every texture taken from memory
+    bool dither = true;      // PS2_NATIVE_DITHER=0: no DIMX dither (the classic renderer has none)
+    bool exact_blend = false;  // PS2_NATIVE_BLEND=exact: every blend from a copy of the buffer, in the GS's own whole numbers
+    bool direct = true;      // PS2_NATIVE_DIRECT=0: never bind a buffer as a texture, always through graphics memory
+    bool dead = true;        // PS2_NATIVE_DEAD=0: never drop rows another buffer's clear covers, always write them back first
+    u32 sw_prims = 64;       // PS2_NATIVE_SW_PRIMS: a batch that reads the destination with up to this many primitives is drawn one by one
+    bool stats = false;      // PS2_NATIVE_STATS=1: the counters every 600 frames and at the end
+} g_opt;
+
+void read_options() {
+    const auto flag = [](const char *name, bool def) {
+        const std::string v = os::env(name);
+        return v.empty() ? def : v != "0";
+    };
+    g_opt.log = flag("PS2_NATIVE_LOG", false);
+    g_opt.dither = flag("PS2_NATIVE_DITHER", true);
+    g_opt.exact_blend = os::env("PS2_NATIVE_BLEND") == "exact";
+    g_opt.direct = flag("PS2_NATIVE_DIRECT", true);
+    g_opt.dead = flag("PS2_NATIVE_DEAD", true);
+    g_opt.stats = flag("PS2_NATIVE_STATS", false);
+    if (const std::string v = os::env("PS2_NATIVE_SW_PRIMS"); !v.empty()) g_opt.sw_prims = static_cast<u32>(std::atoi(v.c_str()));
+}
+
+#define NLOG(...)                                                                                                                                                                    \
+    do {                                                                                                                                                                             \
+        if (g_opt.log) [[unlikely]] {                                                                                                                                                \
+            std::fprintf(stderr, "[native] r%llu ", static_cast<unsigned long long>(g_record));                                                                                      \
+            std::fprintf(stderr, __VA_ARGS__);                                                                                                                                       \
+            std::fputc('\n', stderr);                                                                                                                                                \
+        }                                                                                                                                                                            \
+    } while (0)
+
+template <class T>
+void release(T *&p) {
+    if (p) p->Release();
+    p = nullptr;
+}
+
+// ---------------------------------------------------------------------------------------------------------------- the card
+ID3D11Device *g_dev = nullptr;
+ID3D11DeviceContext *g_ctx = nullptr;
+IDXGISwapChain *g_swap = nullptr;
+ID3D11RenderTargetView *g_back = nullptr;
+HWND g_hwnd = nullptr;
+u32 g_win_w = 0, g_win_h = 0;
+bool g_wide = false;
+
+ID3D11VertexShader *g_vs = nullptr, *g_vs_quad = nullptr;
+ID3D11PixelShader *g_ps = nullptr, *g_ps_depth_out = nullptr, *g_ps_depth_in = nullptr, *g_ps_show = nullptr, *g_ps_overlay = nullptr;
+ID3D11InputLayout *g_layout = nullptr;
+ID3D11Buffer *g_vb = nullptr, *g_cb_vs = nullptr, *g_cb_ps = nullptr, *g_cb_quad = nullptr;
+ID3D11RasterizerState *g_rs = nullptr, *g_rs_plain = nullptr;
+ID3D11SamplerState *g_linear = nullptr;
+ID3D11BlendState *g_blend_off = nullptr, *g_blend_none = nullptr, *g_blend_over = nullptr;
+ID3D11DepthStencilState *g_ds_off = nullptr, *g_ds_always = nullptr;
+
+constexpr u32 kMaxSide = 2048;
+ID3D11Texture2D *g_stage_rgba = nullptr, *g_stage_u32 = nullptr;                  // read back from here
+ID3D11Texture2D *g_zscratch = nullptr;                                             // R32_UINT: a depth buffer's rows on the way out or in
+ID3D11RenderTargetView *g_zscratch_rtv = nullptr;
+ID3D11ShaderResourceView *g_zscratch_srv = nullptr;
+ID3D11Texture2D *g_dstcopy = nullptr, *g_selfcopy = nullptr;                       // the destination for the shader; a buffer drawn from itself
+ID3D11ShaderResourceView *g_dstcopy_srv = nullptr, *g_selfcopy_srv = nullptr;
+ID3D11Texture2D *g_pic_tex = nullptr;                                              // the picture, when no buffer on the card is the shown one
+ID3D11ShaderResourceView *g_pic_srv = nullptr;
+u32 g_pic_w = 0, g_pic_h = 0;
+ID3D11Texture2D *g_overlay_tex = nullptr;
+ID3D11ShaderResourceView *g_overlay_srv = nullptr;
+u32 g_overlay_w = 0, g_overlay_h = 0, g_overlay_x = 0, g_overlay_y = 0;
+
+constexpr u32 kVbBytes = 16u << 20;
+u32 g_vb_at = 0;
+
+struct GpuVertex {
+    float x, y;
+    u32 z;
+    float s, t, q;
+    u32 rgba;
+    u32 fog;
+};
+static_assert(sizeof(GpuVertex) == 32);
+
+struct PsConst {
+    u32 flags, tfx, atst, aref;
+    u32 pass, blend, fix, fbmask;
+    u32 fogcol, ta0, ta1, texkind;
+    u32 framekind;
+    float zmax;
+    u32 abcd, csel;
+    s32 tw, th;
+    u32 wms, wmt;
+    s32 region[4];
+    s32 dimx[4][4];
+    s32 mxl, mmag, mmin, lodl;
+    s32 lodk16, levels, pad0, pad1;
+};
+static_assert(sizeof(PsConst) % 16 == 0);
+
+struct QuadConst {
+    float pos[4], uv[4];
+};
+
+// what is bound now, so that a batch only sets what changed; a helper pass forgets it all
+struct Bound {
+    bool valid = false;
+    ID3D11RenderTargetView *rtv = nullptr;
+    ID3D11DepthStencilView *dsv = nullptr;
+    ID3D11ShaderResourceView *srv0 = nullptr, *srv1 = nullptr;
+    ID3D11BlendState *blend = nullptr;
+    ID3D11DepthStencilState *ds = nullptr;
+    u32 vw = 0, vh = 0;
+    s32 sc[4] = {-1, -1, -1, -1};
+} g_bound;
+
+bool compile(const char *entry, const char *profile, ID3DBlob **out) {
+    ID3DBlob *errors = nullptr;
+    const HRESULT hr = D3DCompile(kNativeHlsl, std::strlen(kNativeHlsl), "native_shaders.hlsl", nullptr, nullptr, entry, profile, D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, out, &errors);
+    if (FAILED(hr)) {
+        std::fprintf(stderr, "[native] shader %s: %s\n", entry, errors ? static_cast<const char *>(errors->GetBufferPointer()) : "no message");
+        if (errors) errors->Release();
+        return false;
+    }
+    if (errors) errors->Release();
+    return true;
+}
+
+ID3D11Texture2D *make_texture(u32 w, u32 h, DXGI_FORMAT format, UINT bind, D3D11_USAGE usage = D3D11_USAGE_DEFAULT, UINT cpu = 0) {
+    D3D11_TEXTURE2D_DESC d{};
+    d.Width = w, d.Height = h, d.MipLevels = 1, d.ArraySize = 1, d.Format = format, d.SampleDesc.Count = 1, d.Usage = usage, d.BindFlags = bind, d.CPUAccessFlags = cpu;
+    ID3D11Texture2D *t = nullptr;
+    if (FAILED(g_dev->CreateTexture2D(&d, nullptr, &t))) std::fprintf(stderr, "[native] no texture of %ux%u\n", w, h);
+    return t;
+}
+
+ID3D11BlendState *make_blend(bool on, D3D11_BLEND src, D3D11_BLEND dst, D3D11_BLEND_OP op, u8 mask) {
+    D3D11_BLEND_DESC d{};
+    auto &t = d.RenderTarget[0];
+    t.BlendEnable = on;
+    t.SrcBlend = src, t.DestBlend = dst, t.BlendOp = op;
+    t.SrcBlendAlpha = D3D11_BLEND_ONE, t.DestBlendAlpha = D3D11_BLEND_ZERO, t.BlendOpAlpha = D3D11_BLEND_OP_ADD;
+    t.RenderTargetWriteMask = mask;
+    ID3D11BlendState *s = nullptr;
+    g_dev->CreateBlendState(&d, &s);
+    return s;
+}
+
+std::unordered_map<u32, ID3D11BlendState *> g_blends;
+ID3D11BlendState *blend_state(bool on, D3D11_BLEND src, D3D11_BLEND dst, D3D11_BLEND_OP op, u8 mask) {
+    const u32 key = (on ? 1u : 0u) | (static_cast<u32>(src) << 1) | (static_cast<u32>(dst) << 7) | (static_cast<u32>(op) << 13) | (static_cast<u32>(mask) << 17);
+    auto it = g_blends.find(key);
+    if (it != g_blends.end()) return it->second;
+    return g_blends[key] = make_blend(on, src, dst, op, mask);
+}
+
+ID3D11DepthStencilState *g_ds_states[4][2] = {};  // ZTST (never is not drawn), write
+ID3D11DepthStencilState *depth_state(int ztst, bool write) {
+    ID3D11DepthStencilState *&s = g_ds_states[ztst & 3][write];
+    if (s) return s;
+    D3D11_DEPTH_STENCIL_DESC d{};
+    d.DepthEnable = true;
+    d.DepthWriteMask = write ? D3D11_DEPTH_WRITE_MASK_ALL : D3D11_DEPTH_WRITE_MASK_ZERO;
+    d.DepthFunc = ztst == 2 ? D3D11_COMPARISON_GREATER_EQUAL : ztst == 3 ? D3D11_COMPARISON_GREATER : D3D11_COMPARISON_ALWAYS;
+    g_dev->CreateDepthStencilState(&d, &s);
+    return s;
+}
+
+void make_back() {
+    release(g_back);
+    if (!g_swap) return;
+    ID3D11Texture2D *t = nullptr;
+    if (SUCCEEDED(g_swap->GetBuffer(0, __uuidof(ID3D11Texture2D), reinterpret_cast<void **>(&t)))) {
+        g_dev->CreateRenderTargetView(t, nullptr, &g_back);
+        t->Release();
+    }
+}
+
+bool open_device() {
+    const D3D_FEATURE_LEVEL want[] = {D3D_FEATURE_LEVEL_11_0};
+    D3D_FEATURE_LEVEL got{};
+    UINT flags = 0;
+    if (!os::env("PS2_NATIVE_DEBUG").empty()) flags |= D3D11_CREATE_DEVICE_DEBUG;
+    if (FAILED(D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, flags, want, 1, D3D11_SDK_VERSION, &g_dev, &got, &g_ctx))) {
+        std::fprintf(stderr, "[native] no Direct3D 11 device\n");
+        return false;
+    }
+    if (g_hwnd) {
+        IDXGIDevice *dxgi = nullptr;
+        IDXGIAdapter *adapter = nullptr;
+        IDXGIFactory *factory = nullptr;
+        g_dev->QueryInterface(__uuidof(IDXGIDevice), reinterpret_cast<void **>(&dxgi));
+        if (dxgi) dxgi->GetAdapter(&adapter);
+        if (adapter) adapter->GetParent(__uuidof(IDXGIFactory), reinterpret_cast<void **>(&factory));
+        if (factory) {
+            DXGI_SWAP_CHAIN_DESC d{};
+            d.BufferCount = 2;
+            d.BufferDesc.Width = g_win_w, d.BufferDesc.Height = g_win_h, d.BufferDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+            d.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
+            d.OutputWindow = g_hwnd;
+            d.SampleDesc.Count = 1;
+            d.Windowed = TRUE;
+            d.SwapEffect = DXGI_SWAP_EFFECT_DISCARD;
+            if (FAILED(factory->CreateSwapChain(g_dev, &d, &g_swap))) std::fprintf(stderr, "[native] no swap chain for the window\n");
+            else factory->MakeWindowAssociation(g_hwnd, DXGI_MWA_NO_ALT_ENTER);
+        }
+        release(factory), release(adapter), release(dxgi);
+        make_back();
+    }
+    ID3DBlob *b = nullptr;
+    if (!compile("vs_main", "vs_5_0", &b)) return false;
+    g_dev->CreateVertexShader(b->GetBufferPointer(), b->GetBufferSize(), nullptr, &g_vs);
+    const D3D11_INPUT_ELEMENT_DESC elements[] = {
+        {"POSITION", 0, DXGI_FORMAT_R32G32_FLOAT, 0, 0, D3D11_INPUT_PER_VERTEX_DATA, 0},  {"ZVAL", 0, DXGI_FORMAT_R32_UINT, 0, 8, D3D11_INPUT_PER_VERTEX_DATA, 0},
+        {"TEXCOORD", 0, DXGI_FORMAT_R32G32B32_FLOAT, 0, 12, D3D11_INPUT_PER_VERTEX_DATA, 0}, {"COLOR", 0, DXGI_FORMAT_R8G8B8A8_UNORM, 0, 24, D3D11_INPUT_PER_VERTEX_DATA, 0},
+        {"FOG", 0, DXGI_FORMAT_R8G8B8A8_UNORM, 0, 28, D3D11_INPUT_PER_VERTEX_DATA, 0},
+    };
+    g_dev->CreateInputLayout(elements, 5, b->GetBufferPointer(), b->GetBufferSize(), &g_layout);
+    b->Release();
+    if (!compile("vs_quad", "vs_5_0", &b)) return false;
+    g_dev->CreateVertexShader(b->GetBufferPointer(), b->GetBufferSize(), nullptr, &g_vs_quad);
+    b->Release();
+    const struct {
+        const char *entry;
+        ID3D11PixelShader **to;
+    } pixel[] = {{"ps_main", &g_ps}, {"ps_depth_out", &g_ps_depth_out}, {"ps_depth_in", &g_ps_depth_in}, {"ps_show", &g_ps_show}, {"ps_overlay", &g_ps_overlay}};
+    for (const auto &p : pixel) {
+        if (!compile(p.entry, "ps_5_0", &b)) return false;
+        g_dev->CreatePixelShader(b->GetBufferPointer(), b->GetBufferSize(), nullptr, p.to);
+        b->Release();
+    }
+    D3D11_BUFFER_DESC bd{};
+    bd.ByteWidth = kVbBytes, bd.Usage = D3D11_USAGE_DYNAMIC, bd.BindFlags = D3D11_BIND_VERTEX_BUFFER, bd.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
+    g_dev->CreateBuffer(&bd, nullptr, &g_vb);
+    bd.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
+    bd.ByteWidth = 16;
+    g_dev->CreateBuffer(&bd, nullptr, &g_cb_vs);
+    bd.ByteWidth = sizeof(PsConst);
+    g_dev->CreateBuffer(&bd, nullptr, &g_cb_ps);
+    bd.ByteWidth = sizeof(QuadConst);
+    g_dev->CreateBuffer(&bd, nullptr, &g_cb_quad);
+    D3D11_RASTERIZER_DESC rd{};
+    rd.FillMode = D3D11_FILL_SOLID, rd.CullMode = D3D11_CULL_NONE, rd.DepthClipEnable = FALSE, rd.ScissorEnable = TRUE;
+    g_dev->CreateRasterizerState(&rd, &g_rs);
+    rd.ScissorEnable = FALSE;
+    g_dev->CreateRasterizerState(&rd, &g_rs_plain);
+    D3D11_SAMPLER_DESC sd{};
+    sd.Filter = D3D11_FILTER_MIN_MAG_LINEAR_MIP_POINT;
+    sd.AddressU = sd.AddressV = sd.AddressW = D3D11_TEXTURE_ADDRESS_CLAMP;
+    sd.MaxLOD = D3D11_FLOAT32_MAX;
+    g_dev->CreateSamplerState(&sd, &g_linear);
+    g_blend_off = make_blend(false, D3D11_BLEND_ONE, D3D11_BLEND_ZERO, D3D11_BLEND_OP_ADD, 15);
+    g_blend_none = make_blend(false, D3D11_BLEND_ONE, D3D11_BLEND_ZERO, D3D11_BLEND_OP_ADD, 0);
+    g_blend_over = make_blend(true, D3D11_BLEND_SRC_ALPHA, D3D11_BLEND_INV_SRC_ALPHA, D3D11_BLEND_OP_ADD, 15);
+    D3D11_DEPTH_STENCIL_DESC dd{};
+    g_dev->CreateDepthStencilState(&dd, &g_ds_off);
+    dd.DepthEnable = true, dd.DepthWriteMask = D3D11_DEPTH_WRITE_MASK_ALL, dd.DepthFunc = D3D11_COMPARISON_ALWAYS;
+    g_dev->CreateDepthStencilState(&dd, &g_ds_always);
+    g_stage_rgba = make_texture(kMaxSide, kMaxSide, DXGI_FORMAT_R8G8B8A8_UNORM, 0, D3D11_USAGE_STAGING, D3D11_CPU_ACCESS_READ);
+    g_stage_u32 = make_texture(kMaxSide, kMaxSide, DXGI_FORMAT_R32_UINT, 0, D3D11_USAGE_STAGING, D3D11_CPU_ACCESS_READ);
+    g_zscratch = make_texture(kMaxSide, kMaxSide, DXGI_FORMAT_R32_UINT, D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE);
+    g_dstcopy = make_texture(kMaxSide, kMaxSide, DXGI_FORMAT_R8G8B8A8_UNORM, D3D11_BIND_SHADER_RESOURCE);
+    g_selfcopy = make_texture(kMaxSide, kMaxSide, DXGI_FORMAT_R8G8B8A8_UNORM, D3D11_BIND_SHADER_RESOURCE);
+    if (!g_stage_rgba || !g_stage_u32 || !g_zscratch || !g_dstcopy || !g_selfcopy) return false;
+    g_dev->CreateRenderTargetView(g_zscratch, nullptr, &g_zscratch_rtv);
+    g_dev->CreateShaderResourceView(g_zscratch, nullptr, &g_zscratch_srv);
+    g_dev->CreateShaderResourceView(g_dstcopy, nullptr, &g_dstcopy_srv);
+    g_dev->CreateShaderResourceView(g_selfcopy, nullptr, &g_selfcopy_srv);
+    return g_vs && g_ps && g_layout && g_vb && g_cb_ps;
+}
+
+// a helper pass: a rectangle with one of the small pixel shaders. Leaves nothing bound that a batch relies on.
+void quad_pass(ID3D11RenderTargetView *rtv, ID3D11DepthStencilView *dsv, u32 tw, u32 th, ID3D11PixelShader *ps, ID3D11ShaderResourceView *srv, const QuadConst &qc, ID3D11BlendState *blend,
+               ID3D11DepthStencilState *ds) {
+    g_bound.valid = false;
+    ID3D11ShaderResourceView *none[2] = {nullptr, nullptr};
+    g_ctx->PSSetShaderResources(0, 2, none);
+    g_ctx->OMSetRenderTargets(1, &rtv, dsv);
+    const D3D11_VIEWPORT vp{0, 0, static_cast<float>(tw), static_cast<float>(th), 0, 1};
+    g_ctx->RSSetViewports(1, &vp);
+    g_ctx->RSSetState(g_rs_plain);
+    g_ctx->OMSetBlendState(blend, nullptr, 0xFFFFFFFF);
+    g_ctx->OMSetDepthStencilState(ds, 0);
+    D3D11_MAPPED_SUBRESOURCE m{};
+    if (SUCCEEDED(g_ctx->Map(g_cb_quad, 0, D3D11_MAP_WRITE_DISCARD, 0, &m))) {
+        std::memcpy(m.pData, &qc, sizeof qc);
+        g_ctx->Unmap(g_cb_quad, 0);
+    }
+    g_ctx->IASetInputLayout(nullptr);
+    g_ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
+    g_ctx->VSSetShader(g_vs_quad, nullptr, 0);
+    g_ctx->VSSetConstantBuffers(0, 1, &g_cb_quad);
+    g_ctx->PSSetShader(ps, nullptr, 0);
+    g_ctx->PSSetShaderResources(0, 1, &srv);
+    g_ctx->PSSetSamplers(0, 1, &g_linear);
+    g_ctx->Draw(4, 0);
+    g_ctx->PSSetShaderResources(0, 2, none);
+    ID3D11RenderTargetView *no_rtv = nullptr;
+    g_ctx->OMSetRenderTargets(1, &no_rtv, nullptr);
+}
+
+// ---------------------------------------------------------------------------------------------------------------- graphics memory
+u8 *g_mem = nullptr;
+std::vector<u32> g_swizzle;
+const u32 *g_off[6] = {};  // by layout: CT32, CT16, CT16S, Z32, Z16, Z16S
+const u32 *g_off8 = nullptr, *g_off4 = nullptr;
+constexpr u32 kMemMask = kMemorySize - 1;
+
+enum Layout { kC32 = 0, kC16, kC16S, kZ32, kZ16, kZ16S };
+bool half_layout(int l) { return l != kC32 && l != kZ32; }
+
+void build_tables() {
+    g_mem = memory();
+    swizzle_tables(g_swizzle);
+    const u32 *p = g_swizzle.data();
+    g_off[kC32] = p, p += 32 * 64;
+    g_off[kZ32] = p, p += 32 * 64;
+    g_off[kC16] = p, p += 64 * 64;
+    g_off[kC16S] = p, p += 64 * 64;
+    g_off[kZ16] = p, p += 64 * 64;
+    g_off[kZ16S] = p, p += 64 * 64;
+    g_off8 = p, p += 64 * 128;
+    g_off4 = p;
+}
+
+inline u32 bwp(u32 bw) { return bw ? bw : 1; }
+// byte address of a pixel of a 32-bit or 16-bit layout
+inline u32 addr(int layout, u32 bp, u32 bw, u32 x, u32 y) {
+    if (half_layout(layout)) return (bp * 256 + ((x >> 6) + (y >> 6) * bwp(bw)) * 8192 + g_off[layout][(y & 63) * 64 + (x & 63)]) & kMemMask;
+    return (bp * 256 + ((x >> 6) + (y >> 5) * bwp(bw)) * 8192 + g_off[layout][(y & 31) * 64 + (x & 63)]) & kMemMask;
+}
+inline u32 get32(u32 a) {
+    u32 v;
+    std::memcpy(&v, g_mem + a, 4);
+    return v;
+}
+inline void put32(u32 a, u32 v) { std::memcpy(g_mem + a, &v, 4); }
+inline u32 get16(u32 a) {
+    u16 v;
+    std::memcpy(&v, g_mem + a, 2);
+    return v;
+}
+inline void put16(u32 a, u32 v) {
+    const u16 w = static_cast<u16>(v);
+    std::memcpy(g_mem + a, &w, 2);
+}
+
+int color_layout(u32 psm) { return psm == PSMCT16 ? kC16 : psm == PSMCT16S ? kC16S : kC32; }
+int depth_layout(u32 psm) { return psm == PSMZ16 ? kZ16 : psm == PSMZ16S ? kZ16S : kZ32; }
+u32 psm_bits(u32 psm) {
+    switch (psm) {
+    case PSMCT24: case PSMZ24: return 24;
+    case PSMCT16: case PSMCT16S: case PSMZ16: case PSMZ16S: return 16;
+    case PSMT8: case PSMT8H: return 8;
+    case PSMT4: case PSMT4HL: case PSMT4HH: return 4;
+    default: return 32;
+    }
+}
+
+// The 256-byte blocks of graphics memory, each with the count of changes when it last changed: a texture taken from memory is good
+// while none of its blocks changed.
+u32 g_block_gen[16384] = {};
+u32 g_gen = 1;
+
+// the blocks a rectangle of a buffer in format psm lies in
+void rect_blocks(u32 psm, u32 bp, u32 bw, u32 x0, u32 y0, u32 w, u32 h, std::vector<u32> &out) {
+    out.clear();
+    if (!w || !h) return;
+    u32 bwx, bhy, pw, ph;  // block and page size in pixels
+    switch (psm) {
+    case PSMT8: bwx = 16, bhy = 16, pw = 128, ph = 64; break;
+    case PSMT4: bwx = 32, bhy = 16, pw = 128, ph = 128; break;
+    case PSMCT16: case PSMCT16S: case PSMZ16: case PSMZ16S: bwx = 16, bhy = 8, pw = 64, ph = 64; break;
+    default: bwx = 8, bhy = 8, pw = 64, ph = 32; break;
+    }
+    const u32 per_row = std::max<u32>(1, bw * 64 / pw);
+    for (u32 y = y0 / bhy * bhy; y < y0 + h; y += bhy)
+        for (u32 x = x0 / bwx * bwx; x < x0 + w; x += bwx) {
+            u32 a = bp * 256 + ((x / pw) + (y / ph) * per_row) * 8192;
+            switch (psm) {
+            case PSMT8: a += g_off8[(y & 63) * 128 + (x & 127)]; break;
+            case PSMT4: a += g_off4[(y & 127) * 128 + (x & 127)] / 2; break;
+            case PSMCT16: a += g_off[kC16][(y & 63) * 64 + (x & 63)]; break;
+            case PSMCT16S: a += g_off[kC16S][(y & 63) * 64 + (x & 63)]; break;
+            case PSMZ16: a += g_off[kZ16][(y & 63) * 64 + (x & 63)]; break;
+            case PSMZ16S: a += g_off[kZ16S][(y & 63) * 64 + (x & 63)]; break;
+            case PSMZ32: case PSMZ24: a += g_off[kZ32][(y & 31) * 64 + (x & 63)]; break;
+            default: a += g_off[kC32][(y & 31) * 64 + (x & 63)]; break;
+            }
+            out.push_back((a & kMemMask) >> 8);
+        }
+}
+
+void touch_blocks(const std::vector<u32> &blocks) {
+    ++g_gen;
+    for (const u32 b : blocks) g_block_gen[b] = g_gen;
+}
+void touch_bytes(u32 a, u32 b) {
+    ++g_gen;
+    for (u32 k = a >> 8; k < (b + 255) >> 8; ++k) g_block_gen[k & 16383] = g_gen;
+}
+
+// first and one past the last byte of the pages a rectangle lies in (not wrapped: b may pass the end of memory)
+void rect_bytes(u32 psm, u32 bp, u32 bw, u32 x0, u32 y0, u32 w, u32 h, u32 &a, u32 &b) {
+    const u32 bits = psm_bits(psm);
+    const bool direct8 = psm == PSMT8, direct4 = psm == PSMT4;
+    const u32 pw = direct8 || direct4 ? 128 : 64, ph = direct4 ? 128 : (direct8 || bits == 16) ? 64 : 32;
+    const u32 per_row = std::max<u32>(1, bw * 64 / pw);
+    a = bp * 256 + ((x0 / pw) + (y0 / ph) * per_row) * 8192;
+    b = bp * 256 + (((x0 + w - 1) / pw) + ((y0 + h - 1) / ph) * per_row + 1) * 8192;
+    if (y0 / ph != (y0 + h - 1) / ph) a = bp * 256 + (y0 / ph) * per_row * 8192;  // more than one row of pages: from the row's start
+}
+
+// ---------------------------------------------------------------------------------------------------------------- buffers on the card
+// A frame or depth buffer the game draws into. Its rows of pages (32 pixels high, 64 in the 16-bit formats) are each either on the card
+// (`have`), and then perhaps newer there than in graphics memory (`dirty`), or only in graphics memory.
+struct Target {
+    bool depth = false;
+    u32 bp = 0, bw = 0;
+    int layout = kC32;
+    u32 psm = 0;
+    u32 w = 0, h = 0;
+    ID3D11Texture2D *tex = nullptr;
+    ID3D11RenderTargetView *rtv = nullptr;
+    ID3D11DepthStencilView *dsv = nullptr;
+    ID3D11ShaderResourceView *srv = nullptr;
+    u64 have = 0, dirty = 0;
+    bool z32 = false;  // a 32-bit depth format was drawn: all four bytes go back to memory
+    u64 used = 0;      // the frame it was last drawn into or read
+    u32 row_height() const { return half_layout(layout) ? 64 : 32; }
+    u32 row_bytes() const { return bwp(bw) * 8192; }
+    u32 base() const { return bp * 256; }
+    u32 rows() const { return std::min<u32>(h / row_height(), 64); }
+};
+std::vector<std::unique_ptr<Target>> g_targets;
+u64 g_frame = 0;
+
+u64 row_mask(s32 r0, s32 r1) {  // r0 to r1, both counted
+    r0 = std::max(r0, 0), r1 = std::min(r1, 63);
+    if (r0 > r1) return 0;
+    const u64 upto = r1 == 63 ? ~0ull : (1ull << (r1 + 1)) - 1;
+    return upto & ~((1ull << r0) - 1);
+}
+// the rows of t that share bytes with [a, b)
+u64 rows_touching(const Target &t, u32 a, u32 b) {
+    const u32 base = t.base(), rb = t.row_bytes();
+    if (b <= base) return 0;
+    const s32 r0 = a <= base ? 0 : static_cast<s32>((a - base) / rb), r1 = static_cast<s32>((b - 1 - base) / rb);
+    return row_mask(r0, r1) & row_mask(0, static_cast<s32>(t.rows()) - 1);
+}
+// the rows of t that lie wholly in [a, b)
+u64 rows_within(const Target &t, u32 a, u32 b) {
+    const u32 base = t.base(), rb = t.row_bytes();
+    if (b <= base) return 0;
+    const s32 r0 = a <= base ? 0 : static_cast<s32>((a - base + rb - 1) / rb), r1 = static_cast<s32>((b - base) / rb) - 1;
+    return row_mask(r0, r1) & row_mask(0, static_cast<s32>(t.rows()) - 1);
+}
+void rows_span(u64 rows, s32 &r0, s32 &r1) {
+    r0 = static_cast<s32>(__builtin_ctzll(rows));
+    r1 = 63 - static_cast<s32>(__builtin_clzll(rows));
+}
+void rows_bytes(const Target &t, u64 rows, u32 &a, u32 &b) {
+    s32 r0, r1;
+    rows_span(rows, r0, r1);
+    a = t.base() + static_cast<u32>(r0) * t.row_bytes();
+    b = t.base() + static_cast<u32>(r1 + 1) * t.row_bytes();
+}
+
+void free_target(Target &t) {
+    release(t.rtv), release(t.dsv), release(t.srv), release(t.tex);
+}
+
+bool alloc_target(Target &t, u32 h) {
+    free_target(t);
+    t.w = bwp(t.bw) * 64, t.h = h;
+    if (t.depth) {
+        t.tex = make_texture(t.w, t.h, DXGI_FORMAT_R32_TYPELESS, D3D11_BIND_DEPTH_STENCIL | D3D11_BIND_SHADER_RESOURCE);
+        if (!t.tex) return false;
+        D3D11_DEPTH_STENCIL_VIEW_DESC dv{};
+        dv.Format = DXGI_FORMAT_D32_FLOAT, dv.ViewDimension = D3D11_DSV_DIMENSION_TEXTURE2D;
+        g_dev->CreateDepthStencilView(t.tex, &dv, &t.dsv);
+        D3D11_SHADER_RESOURCE_VIEW_DESC sv{};
+        sv.Format = DXGI_FORMAT_R32_FLOAT, sv.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D, sv.Texture2D.MipLevels = 1;
+        g_dev->CreateShaderResourceView(t.tex, &sv, &t.srv);
+    } else {
+        t.tex = make_texture(t.w, t.h, DXGI_FORMAT_R8G8B8A8_UNORM, D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE);
+        if (!t.tex) return false;
+        g_dev->CreateRenderTargetView(t.tex, nullptr, &t.rtv);
+        g_dev->CreateShaderResourceView(t.tex, nullptr, &t.srv);
+    }
+    t.have = t.dirty = 0;
+    return true;
+}
+
+void map_failed(const char *what) { std::fprintf(stderr, "[native] %s: the card gave no memory\n", what); }
+
+// Rows of a buffer from the card into graphics memory.
+void flush_rows(Target &t, u64 rows) {
+    rows &= t.dirty;
+    if (!rows) return;
+    s32 r0, r1;
+    rows_span(rows, r0, r1);
+    const u32 rh = t.row_height(), y0 = static_cast<u32>(r0) * rh, y1 = std::min<u32>(static_cast<u32>(r1 + 1) * rh, t.h);
+    g_n.readbacks++, g_n.readback_pixels += static_cast<u64>(t.w) * (y1 - y0);
+    NLOG("back %s %X bw %u layout %d rows %d-%d", t.depth ? "depth" : "colour", t.bp, t.bw, t.layout, r0, r1);
+    ID3D11Texture2D *stage = t.depth ? g_stage_u32 : g_stage_rgba;
+    const D3D11_BOX box{0, y0, 0, t.w, y1, 1};
+    if (t.depth) {
+        // through a whole-number copy: a depth texture cannot be copied in part
+        QuadConst qc{{-1.0f, 1.0f - 2.0f * static_cast<float>(y0) / kMaxSide, -1.0f + 2.0f * static_cast<float>(t.w) / kMaxSide, 1.0f - 2.0f * static_cast<float>(y1) / kMaxSide}, {0, 0, 0, 0}};
+        quad_pass(g_zscratch_rtv, nullptr, kMaxSide, kMaxSide, g_ps_depth_out, t.srv, qc, g_blend_off, g_ds_off);
+        g_ctx->CopySubresourceRegion(stage, 0, 0, 0, 0, g_zscratch, 0, &box);
+    } else {
+        g_ctx->CopySubresourceRegion(stage, 0, 0, 0, 0, t.tex, 0, &box);
+    }
+    D3D11_MAPPED_SUBRESOURCE m{};
+    if (FAILED(g_ctx->Map(stage, 0, D3D11_MAP_READ, 0, &m))) {
+        map_failed("read back");
+        return;
+    }
+    const bool is16 = half_layout(t.layout);
+    for (s32 r = r0; r <= r1; ++r) {
+        if (!((rows >> r) & 1)) continue;
+        for (u32 y = static_cast<u32>(r) * rh; y < std::min<u32>(static_cast<u32>(r + 1) * rh, t.h); ++y) {
+            const u32 *src = reinterpret_cast<const u32 *>(static_cast<const u8 *>(m.pData) + static_cast<std::size_t>(y - y0) * m.RowPitch);
+            if (!is16) {
+                const bool keep_top = t.depth && !t.z32;
+                for (u32 x = 0; x < t.w; ++x) {
+                    const u32 a = addr(t.layout, t.bp, t.bw, x, y);
+                    put32(a, keep_top ? (get32(a) & 0xFF000000u) | (src[x] & 0xFFFFFFu) : src[x]);
+                }
+            } else if (t.depth) {
+                for (u32 x = 0; x < t.w; ++x) put16(addr(t.layout, t.bp, t.bw, x, y), std::min<u32>(src[x], 0xFFFFu));
+            } else {
+                for (u32 x = 0; x < t.w; ++x) {
+                    const u32 c = src[x];
+                    put16(addr(t.layout, t.bp, t.bw, x, y), ((c >> 3) & 0x1Fu) | (((c >> 11) & 0x1Fu) << 5) | (((c >> 19) & 0x1Fu) << 10) | ((c & 0x80000000u) ? 0x8000u : 0u));
+                }
+            }
+        }
+    }
+    g_ctx->Unmap(stage, 0);
+    t.dirty &= ~rows;
+    u32 a, b;
+    rows_bytes(t, rows, a, b);
+    touch_bytes(a, b);
+}
+
+// What any buffer on the card has newer than graphics memory in [a, b): into memory.
+void sync_bytes(u32 a, u32 b) {
+    for (auto &t : g_targets)
+        if (t->dirty)
+            if (const u64 rows = rows_touching(*t, a, b) & t->dirty) flush_rows(*t, rows);
+}
+void sync_all() {
+    for (auto &t : g_targets) flush_rows(*t, t->dirty);
+}
+
+// Graphics memory in [a, b) changed (an upload, a copy): no buffer on the card has those rows any more. Call sync_bytes first.
+void forget_bytes(u32 a, u32 b) {
+    for (auto &t : g_targets) t->have &= ~rows_touching(*t, a, b);
+}
+
+std::vector<u32> g_scratch;
+
+// Rows of a buffer from graphics memory onto the card.
+void load_rows(Target &t, u64 rows) {
+    rows &= ~t.have & row_mask(0, static_cast<s32>(t.rows()) - 1);
+    if (!rows) return;
+    u32 a, b;
+    rows_bytes(t, rows, a, b);
+    sync_bytes(a, b);
+    s32 r0, r1;
+    rows_span(rows, r0, r1);
+    const u32 rh = t.row_height(), y0 = static_cast<u32>(r0) * rh, y1 = std::min<u32>(static_cast<u32>(r1 + 1) * rh, t.h);
+    g_n.loads++, g_n.load_pixels += static_cast<u64>(t.w) * (y1 - y0);
+    NLOG("load %s %X bw %u layout %d rows %d-%d", t.depth ? "depth" : "colour", t.bp, t.bw, t.layout, r0, r1);
+    g_scratch.resize(static_cast<std::size_t>(t.w) * (y1 - y0));
+    const bool is16 = half_layout(t.layout);
+    for (u32 y = y0; y < y1; ++y) {
+        u32 *dst = g_scratch.data() + static_cast<std::size_t>(y - y0) * t.w;
+        if (!is16) {
+            const u32 mask = t.depth && t.psm == PSMZ24 ? 0xFFFFFFu : 0xFFFFFFFFu;
+            for (u32 x = 0; x < t.w; ++x) dst[x] = get32(addr(t.layout, t.bp, t.bw, x, y)) & mask;
+        } else if (t.depth) {
+            for (u32 x = 0; x < t.w; ++x) dst[x] = get16(addr(t.layout, t.bp, t.bw, x, y));
+        } else {
+            for (u32 x = 0; x < t.w; ++x) {
+                const u32 c = get16(addr(t.layout, t.bp, t.bw, x, y));
+                dst[x] = ((c & 0x1Fu) << 3) | ((c & 0x3E0u) << 6) | ((c & 0x7C00u) << 9) | ((c & 0x8000u) ? 0x80000000u : 0u);
+            }
+        }
+    }
+    const D3D11_BOX box{0, y0, 0, t.w, y1, 1};
+    if (t.depth) {
+        g_ctx->UpdateSubresource(g_zscratch, 0, &box, g_scratch.data(), t.w * 4, 0);
+        // rows that are not asked for inside the span keep what they have: one rectangle per run of rows
+        for (s32 r = r0; r <= r1;) {
+            if (!((rows >> r) & 1)) {
+                ++r;
+                continue;
+            }
+            s32 e = r;
+            while (e < r1 && ((rows >> (e + 1)) & 1)) ++e;
+            const float top = static_cast<float>(static_cast<u32>(r) * rh), bottom = static_cast<float>(std::min<u32>(static_cast<u32>(e + 1) * rh, t.h));
+            QuadConst qc{{-1.0f, 1.0f - 2.0f * top / static_cast<float>(t.h), 1.0f, 1.0f - 2.0f * bottom / static_cast<float>(t.h)}, {0, top, static_cast<float>(t.w), bottom}};
+            quad_pass(nullptr, t.dsv, t.w, t.h, g_ps_depth_in, g_zscratch_srv, qc, g_blend_none, g_ds_always);
+            r = e + 1;
+        }
+    } else {
+        for (s32 r = r0; r <= r1; ++r) {
+            if (!((rows >> r) & 1)) continue;
+            const u32 top = static_cast<u32>(r) * rh, bottom = std::min<u32>(top + rh, t.h);
+            const D3D11_BOX row{0, top, 0, t.w, bottom, 1};
+            g_ctx->UpdateSubresource(t.tex, 0, &row, g_scratch.data() + static_cast<std::size_t>(top - y0) * t.w, t.w * 4, 0);
+        }
+    }
+    t.have |= rows;
+}
+
+Target *find_target(bool depth, u32 bp, u32 bw, int layout) {
+    for (auto &t : g_targets)
+        if (t->depth == depth && t->bp == bp && t->bw == bw && t->layout == layout) return t.get();
+    return nullptr;
+}
+
+Target *get_target(bool depth, u32 bp, u32 bw, int layout, u32 need_h) {
+    Target *t = find_target(depth, bp, bw, layout);
+    const u32 want = need_h > 1024 ? kMaxSide : 1024;
+    if (!t) {
+        g_targets.push_back(std::make_unique<Target>());
+        t = g_targets.back().get();
+        t->depth = depth, t->bp = bp, t->bw = bw, t->layout = layout;
+        if (!alloc_target(*t, want)) {
+            g_targets.pop_back();
+            return nullptr;
+        }
+        NLOG("new %s %X bw %u layout %d", depth ? "depth" : "colour", bp, bw, layout);
+    } else if (t->h < want) {
+        flush_rows(*t, t->dirty);
+        if (!alloc_target(*t, want)) return nullptr;
+    }
+    t->used = g_frame;
+    return t;
+}
+
+void drop_targets() {
+    for (auto &t : g_targets) free_target(*t);
+    g_targets.clear();
+    g_bound.valid = false;
+}
+
+// Before a batch draws into rows of t. `cover`: the rows among them that the batch writes every pixel of.
+void prepare_rows(Target &t, u64 rows, u64 cover, bool writes) {
+    rows &= row_mask(0, static_cast<s32>(t.rows()) - 1);
+    cover &= rows;
+    if (!rows) return;
+    if (writes) {
+        u32 a, b;
+        rows_bytes(t, rows, a, b);
+        for (auto &o : g_targets) {
+            if (o.get() == &t) continue;
+            const u64 over = rows_touching(*o, a, b);
+            if (!over) continue;
+            if (u64 lost = over & o->dirty) {
+                // what the batch writes every byte of is dead in the other buffer; the rest of its rows goes to memory first
+                u64 dead = 0;
+                if (g_opt.dead && cover) {
+                    for (s32 r = 0; r < 64; ++r) {
+                        if (!((lost >> r) & 1)) continue;
+                        const u32 ra = o->base() + static_cast<u32>(r) * o->row_bytes(), rb = ra + o->row_bytes();
+                        const u64 mine = rows_touching(t, ra, rb);
+                        if (mine && !(mine & ~cover) && ra >= t.base() + static_cast<u32>(__builtin_ctzll(mine)) * t.row_bytes() &&
+                            rb <= t.base() + static_cast<u32>(64 - __builtin_clzll(mine)) * t.row_bytes())
+                            dead |= 1ull << r;
+                    }
+                }
+                g_n.dead_rows += static_cast<u64>(__builtin_popcountll(dead));
+                o->dirty &= ~dead;
+                lost &= ~dead;
+                if (lost) flush_rows(*o, lost);
+            }
+            o->have &= ~over;
+        }
+    }
+    if (const u64 need = rows & ~cover & ~t.have) load_rows(t, need);
+    t.have |= rows;
+    if (writes) t.dirty |= rows;
+}
+
+// ---------------------------------------------------------------------------------------------------------------- registers
+struct Regs {
+    u64 prim = 0, prmode = 0, prmodecont = 1, rgbaq = 0, st = 0, uv = 0, fog = 0, texclut = 0, scanmsk = 0, texa = 0, fogcol = 0, dimx = 0, dthe = 0, colclamp = 1, pabe = 0;
+    u64 bitbltbuf = 0, trxpos = 0, trxreg = 0, trxdir = 3;
+    Context ctx[2] = {};
+    float q = 1.0f;
+} R;
+u32 g_clut[512] = {};
+u32 g_clut_cbp[2] = {~0u, ~0u};
+u64 g_clut_hash = 0;
+
+inline u64 mix(u64 h, u64 v) {
+    h ^= v + 0x9E3779B97F4A7C15ull + (h << 6) + (h >> 2);
+    h *= 0xFF51AFD7ED558CCDull;
+    return h ^ (h >> 32);
+}
+u64 hash_bytes(const u8 *p, std::size_t n, u64 h) {
+    for (; n >= 8; n -= 8, p += 8) {
+        u64 v;
+        std::memcpy(&v, p, 8);
+        h = mix(h, v);
+    }
+    u64 v = 0;
+    if (n) std::memcpy(&v, p, n), h = mix(h, v);
+    return h;
+}
+
+inline u32 eff_prim() { return static_cast<u32>((R.prmodecont & 1u) ? R.prim : (R.prim & 7u) | (R.prmode & ~7ull)); }
+
+// ---------------------------------------------------------------------------------------------------------------- textures from memory
+struct TexEntry {
+    ID3D11Texture2D *tex = nullptr;
+    ID3D11ShaderResourceView *srv = nullptr;
+    u32 levels = 1;
+    u32 max_alpha = 255;  // the largest alpha any of its texels has
+    u64 used = 0;
+};
+std::unordered_map<u64, TexEntry> g_textures;  // by what they were made from, contents included
+
+struct TexBinding {
+    TexEntry *entry = nullptr;
+    u32 checked = 0;
+    std::vector<u32> blocks;
+};
+std::unordered_map<u64, TexBinding> g_bindings;  // by the registers alone
+
+u32 expand16(u32 c, u32 ta0, u32 ta1, bool aem) {
+    const u32 r = (c & 0x1Fu) << 3, g = ((c >> 5) & 0x1Fu) << 3, b = ((c >> 10) & 0x1Fu) << 3;
+    const u32 a = (c & 0x8000u) ? ta1 : (aem && !(c & 0x7FFFu)) ? 0u : ta0;
+    return r | (g << 8) | (b << 16) | (a << 24);
+}
+
+// One level of a texture out of graphics memory, as the colours the pixel pipeline starts from (raster.cpp, fetch).
+void decode_level(u32 psm, u32 bp, u32 bw, u32 w, u32 h, u32 cpsm, u32 csa, u32 *out) {
+    const u32 ta0 = static_cast<u32>(R.texa) & 0xFFu, ta1 = static_cast<u32>(R.texa >> 32) & 0xFFu;
+    const bool aem = (R.texa >> 15) & 1u;
+    const bool clut32 = cpsm == PSMCT32 || cpsm == PSMCT24;
+    g_n.decodes++, g_n.decode_pixels += static_cast<u64>(w) * h;
+    for (u32 y = 0; y < h; ++y)
+        for (u32 x = 0; x < w; ++x) {
+            u32 c;
+            switch (psm) {
+            case PSMCT32: c = get32(addr(kC32, bp, bw, x, y)); break;
+            case PSMZ32: c = get32(addr(kZ32, bp, bw, x, y)); break;
+            case PSMCT24: c = get32(addr(kC32, bp, bw, x, y)) & 0xFFFFFFu, c |= ((aem && !c) ? 0u : ta0) << 24; break;
+            case PSMZ24: c = get32(addr(kZ32, bp, bw, x, y)) & 0xFFFFFFu, c |= ((aem && !c) ? 0u : ta0) << 24; break;
+            case PSMCT16: c = expand16(get16(addr(kC16, bp, bw, x, y)), ta0, ta1, aem); break;
+            case PSMCT16S: c = expand16(get16(addr(kC16S, bp, bw, x, y)), ta0, ta1, aem); break;
+            case PSMZ16: c = expand16(get16(addr(kZ16, bp, bw, x, y)), ta0, ta1, aem); break;
+            case PSMZ16S: c = expand16(get16(addr(kZ16S, bp, bw, x, y)), ta0, ta1, aem); break;
+            case PSMT8: case PSMT8H: {
+                const u32 e = g_clut[read_pixel(psm, bp, bw, x, y) & 255u];
+                c = clut32 ? e : expand16(e, ta0, ta1, aem);
+                break;
+            }
+            case PSMT4: case PSMT4HL: case PSMT4HH: {
+                const u32 e = g_clut[((csa & 15u) * 16u + (read_pixel(psm, bp, bw, x, y) & 15u)) & 511u];
+                c = clut32 ? e : expand16(e, ta0, ta1, aem);
+                break;
+            }
+            default: c = get32(addr(kC32, bp, bw, x, y)); break;
+            }
+            out[static_cast<std::size_t>(y) * w + x] = c;
+        }
+}
+
+bool indexed(u32 psm) { return psm == PSMT8 || psm == PSMT4 || psm == PSMT8H || psm == PSMT4HL || psm == PSMT4HH; }
+// the format the texture's bytes lie in, for the blocks it covers
+u32 storage_psm(u32 psm) {
+    switch (psm) {
+    case PSMT8H: case PSMT4HL: case PSMT4HH: case PSMCT24: return PSMCT32;
+    case PSMZ24: return PSMZ32;
+    default: return psm;
+    }
+}
+
+struct TexSource {
+    u32 bp[7], bw[7];
+    u32 psm, tw, th, cpsm, csa;
+    u32 w, h;      // of level 0 as decoded: 2^TW by 2^TH cut to the buffer's width and to the rows that are used
+    u32 levels;
+};
+
+std::vector<u32> g_blocks_tmp, g_decoded;
+
+ID3D11ShaderResourceView *memory_texture(const TexSource &src, u32 &levels_out, u32 &max_alpha) {
+    u64 sig = 0x5D2;
+    sig = mix(sig, src.psm | (src.tw << 8) | (src.th << 12) | (src.cpsm << 16) | (src.csa << 20) | (src.levels << 26));
+    sig = mix(sig, src.w | (static_cast<u64>(src.h) << 32));
+    for (u32 n = 0; n < src.levels; ++n) sig = mix(sig, src.bp[n] | (static_cast<u64>(src.bw[n]) << 32));
+    if (indexed(src.psm)) sig = mix(sig, g_clut_hash);
+    const u32 bits = psm_bits(src.psm);
+    if (bits == 24 || bits == 16 || (indexed(src.psm) && src.cpsm != PSMCT32 && src.cpsm != PSMCT24)) sig = mix(sig, R.texa);
+    TexBinding &b = g_bindings[sig];
+    if (b.entry && b.checked == g_gen) {
+        b.entry->used = g_frame;
+        levels_out = b.entry->levels;
+        max_alpha = b.entry->max_alpha;
+        g_n.tex_hits++;
+        return b.entry->srv;
+    }
+    const u32 store = storage_psm(src.psm);
+    if (b.blocks.empty()) {
+        for (u32 n = 0; n < src.levels; ++n) {
+            rect_blocks(store, src.bp[n], src.bw[n], 0, 0, std::max(src.w >> n, 1u), std::max(src.h >> n, 1u), g_blocks_tmp);
+            b.blocks.insert(b.blocks.end(), g_blocks_tmp.begin(), g_blocks_tmp.end());
+        }
+    }
+    // what a buffer on the card has newer than memory comes back first
+    for (u32 n = 0; n < src.levels; ++n) {
+        u32 a, e;
+        rect_bytes(store, src.bp[n], src.bw[n], 0, 0, std::max(src.w >> n, 1u), std::max(src.h >> n, 1u), a, e);
+        sync_bytes(a, e);
+    }
+    if (b.entry) {
+        u32 newest = 0;
+        for (const u32 k : b.blocks) newest = std::max(newest, g_block_gen[k]);
+        if (newest <= b.checked) {
+            b.checked = g_gen;
+            b.entry->used = g_frame;
+            levels_out = b.entry->levels;
+            max_alpha = b.entry->max_alpha;
+            g_n.tex_hits++;
+            return b.entry->srv;
+        }
+    }
+    u64 h = sig;
+    for (const u32 k : b.blocks) h = hash_bytes(g_mem + (static_cast<std::size_t>(k) << 8), 256, h);
+    auto it = g_textures.find(h);
+    if (it == g_textures.end()) {
+        std::size_t total = 0;
+        for (u32 n = 0; n < src.levels; ++n) total += static_cast<std::size_t>(std::max(src.w >> n, 1u)) * std::max(src.h >> n, 1u);
+        g_decoded.resize(total);
+        D3D11_SUBRESOURCE_DATA init[7] = {};
+        std::size_t at = 0;
+        for (u32 n = 0; n < src.levels; ++n) {
+            const u32 w = std::max(src.w >> n, 1u), hh = std::max(src.h >> n, 1u);
+            decode_level(src.psm, src.bp[n], src.bw[n], w, hh, src.cpsm, src.csa, g_decoded.data() + at);
+            init[n].pSysMem = g_decoded.data() + at, init[n].SysMemPitch = w * 4;
+            at += static_cast<std::size_t>(w) * hh;
+        }
+        D3D11_TEXTURE2D_DESC d{};
+        d.Width = src.w, d.Height = src.h, d.MipLevels = src.levels, d.ArraySize = 1, d.Format = DXGI_FORMAT_R8G8B8A8_UNORM, d.SampleDesc.Count = 1;
+        d.Usage = D3D11_USAGE_IMMUTABLE, d.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+        TexEntry e;
+        if (FAILED(g_dev->CreateTexture2D(&d, init, &e.tex))) return nullptr;
+        g_dev->CreateShaderResourceView(e.tex, nullptr, &e.srv);
+        e.levels = src.levels;
+        e.max_alpha = 0;
+        for (const u32 c : g_decoded) e.max_alpha = std::max(e.max_alpha, c >> 24);
+        it = g_textures.emplace(h, e).first;
+        NLOG("texture %X bw %u psm %02X %ux%u levels %u from memory", src.bp[0], src.bw[0], src.psm, src.w, src.h, src.levels);
+    } else {
+        g_n.tex_hits++;
+    }
+    b.entry = &it->second;
+    b.checked = g_gen;
+    it->second.used = g_frame;
+    levels_out = it->second.levels;
+    max_alpha = it->second.max_alpha;
+    return it->second.srv;
+}
+
+void drop_textures() {
+    for (auto &t : g_textures) release(t.second.srv), release(t.second.tex);
+    g_textures.clear();
+    g_bindings.clear();
+}
+
+// textures nothing drew with for two seconds go
+void age_textures() {
+    if (g_frame % 64) return;
+    bool any = false;
+    for (auto it = g_textures.begin(); it != g_textures.end();) {
+        if (g_frame - it->second.used > 120) {
+            release(it->second.srv), release(it->second.tex);
+            it = g_textures.erase(it);
+            any = true;
+        } else ++it;
+    }
+    if (any) g_bindings.clear();  // they point at entries
+}
+
+// The colours a TEX0 loads (gs.cpp, read_clut and load_clut).
+void load_clut(u64 tex0) {
+    const u32 cld = static_cast<u32>(tex0 >> 61) & 7u, cbp = static_cast<u32>(tex0 >> 37) & 0x3FFFu;
+    switch (cld) {
+    case 0: return;
+    case 1: break;
+    case 2: g_clut_cbp[0] = cbp; break;
+    case 3: g_clut_cbp[1] = cbp; break;
+    case 4:
+        if (g_clut_cbp[0] == cbp) return;
+        g_clut_cbp[0] = cbp;
+        break;
+    case 5:
+        if (g_clut_cbp[1] == cbp) return;
+        g_clut_cbp[1] = cbp;
+        break;
+    default: return;
+    }
+    const u32 psm = static_cast<u32>(tex0 >> 20) & 0x3Fu;
+    const u32 cpsm_raw = static_cast<u32>(tex0 >> 51) & 0xFu;
+    const u32 cpsm = (cpsm_raw == 0 || cpsm_raw == PSMCT24) ? static_cast<u32>(PSMCT32) : cpsm_raw;
+    const u32 csm = static_cast<u32>(tex0 >> 55) & 1u, csa = static_cast<u32>(tex0 >> 56) & 0x1Fu;
+    const bool eight = psm == PSMT8 || psm == PSMT8H;
+    const u32 entries = eight ? 256u : 16u, texclut = static_cast<u32>(R.texclut);
+    const u32 cbw = csm ? texclut & 0x3Fu : 1u;
+    {
+        u32 a, b;
+        if (csm) rect_bytes(cpsm, cbp, cbw, ((texclut >> 6) & 0x3Fu) * 16, (texclut >> 12) & 0x3FFu, entries, 1, a, b);
+        else rect_bytes(cpsm, cbp, 1, 0, 0, 16, 16, a, b);
+        sync_bytes(a, b);
+    }
+    for (u32 i = 0; i < entries; ++i) {
+        u32 x, y, slot;
+        if (csm) {
+            x = ((texclut >> 6) & 0x3Fu) * 16 + i, y = (texclut >> 12) & 0x3FFu;
+            slot = (csa * 16 + i) & 511u;
+        } else if (eight) {
+            const u32 j = (i & ~0x18u) | ((i & 0x08u) << 1) | ((i & 0x10u) >> 1);
+            x = j & 15u, y = j >> 4, slot = i;
+        } else {
+            x = i & 7u, y = i >> 3, slot = ((csa & 15u) * 16u + i) & 255u;
+        }
+        g_clut[slot] = read_pixel(cpsm, cbp, cbw, x, y);
+    }
+    g_clut_hash = hash_bytes(reinterpret_cast<const u8 *>(g_clut), sizeof g_clut, 0xC1);
+}
+
+// ---------------------------------------------------------------------------------------------------------------- image transfers
+struct Transfer {
+    bool active = false;
+    u32 x = 0, y = 0;
+    u8 part[4] = {};
+    u32 part_bytes = 0;
+    bool synced = false;
+} g_xfer;
+
+void flush_batch();
+
+void transfer_rect(bool dest, u32 &bp, u32 &bw, u32 &psm, u32 &x, u32 &y, u32 &w, u32 &h) {
+    const int s = dest ? 32 : 0;
+    bp = static_cast<u32>(R.bitbltbuf >> s) & 0x3FFFu, bw = static_cast<u32>(R.bitbltbuf >> (s + 16)) & 0x3Fu, psm = static_cast<u32>(R.bitbltbuf >> (s + 24)) & 0x3Fu;
+    x = static_cast<u32>(R.trxpos >> s) & 0x7FFu, y = static_cast<u32>(R.trxpos >> (s + 16)) & 0x7FFu;
+    w = static_cast<u32>(R.trxreg) & 0xFFFu, h = static_cast<u32>(R.trxreg >> 32) & 0xFFFu;
+}
+
+// memory in a rectangle is about to change: what the card has newer comes back first, and no buffer has those rows after
+void claim_rect(u32 psm, u32 bp, u32 bw, u32 x, u32 y, u32 w, u32 h) {
+    if (!w || !h) return;
+    u32 a, b;
+    rect_bytes(storage_psm(psm), bp, bw, x, y, w, h, a, b);
+    sync_bytes(a, b);
+    forget_bytes(a, b);
+    rect_blocks(storage_psm(psm), bp, bw, x, y, w, h, g_blocks_tmp);
+    touch_blocks(g_blocks_tmp);
+}
+
+void local_copy() {
+    u32 sbp, sbw, spsm, sx, sy, w, h, dbp, dbw, dpsm, dx, dy;
+    transfer_rect(false, sbp, sbw, spsm, sx, sy, w, h);
+    transfer_rect(true, dbp, dbw, dpsm, dx, dy, w, h);
+    if (!w || !h) return;
+    u32 a, b;
+    rect_bytes(storage_psm(spsm), sbp, sbw, sx, sy, w, h, a, b);
+    sync_bytes(a, b);
+    claim_rect(dpsm, dbp, dbw, dx, dy, w, h);
+    const u32 dir = static_cast<u32>(R.trxpos >> 59) & 3u;
+    std::vector<u32> pixels(static_cast<std::size_t>(w) * h);
+    for (u32 y = 0; y < h; ++y)
+        for (u32 x = 0; x < w; ++x) pixels[static_cast<std::size_t>(y) * w + x] = read_pixel(spsm, sbp, sbw, (sx + x) & 0x7FFu, (sy + y) & 0x7FFu);
+    (void)dir;  // the copy is made from a snapshot, so the scan order does not show
+    for (u32 y = 0; y < h; ++y)
+        for (u32 x = 0; x < w; ++x) write_pixel(dpsm, dbp, dbw, (dx + x) & 0x7FFu, (dy + y) & 0x7FFu, pixels[static_cast<std::size_t>(y) * w + x]);
+}
+
+void start_transfer(u64 value) {
+    flush_batch();
+    R.trxdir = value;
+    g_xfer = Transfer{};
+    const u32 dir = static_cast<u32>(value) & 3u;
+    if (dir == 0) {
+        g_xfer.active = true;
+        u32 bp, bw, psm, x, y, w, h;
+        transfer_rect(true, bp, bw, psm, x, y, w, h);
+        claim_rect(psm, bp, bw, x, y, w, h);
+        g_n.uploads++, g_n.upload_pixels += static_cast<u64>(w) * h;
+    } else if (dir == 1) {
+        g_xfer.active = true;
+    } else if (dir == 2) {
+        local_copy();
+    }
+}
+
+void image_data(const u8 *data, std::size_t bytes) {
+    if (!g_xfer.active || (R.trxdir & 3u) != 0) return;
+    flush_batch();
+    u32 bp, bw, psm, dx, dy, w, h;
+    transfer_rect(true, bp, bw, psm, dx, dy, w, h);
+    if (!w || !h) {
+        g_xfer.active = false;
+        return;
+    }
+    const u32 bits = psm_bits(psm);
+    const u32 y_first = g_xfer.y;
+    const auto pixel = [&](u32 v) {
+        const u32 x = (dx + g_xfer.x) & 0x7FFu, y = (dy + g_xfer.y) & 0x7FFu;
+        if (psm == PSMCT32) put32(addr(kC32, bp, bw, x, y), v);
+        else write_pixel(psm, bp, bw, x, y, v);
+        if (++g_xfer.x >= w) {
+            g_xfer.x = 0;
+            if (++g_xfer.y >= h) g_xfer.active = false;
+        }
+    };
+    if (bits == 24) {
+        for (std::size_t i = 0; i < bytes && g_xfer.active; ++i) {
+            g_xfer.part[g_xfer.part_bytes++] = data[i];
+            if (g_xfer.part_bytes == 3) {
+                pixel(g_xfer.part[0] | (g_xfer.part[1] << 8) | (g_xfer.part[2] << 16));
+                g_xfer.part_bytes = 0;
+            }
+        }
+    } else {
+        for (std::size_t bit = 0; bit + bits <= bytes * 8 && g_xfer.active; bit += bits) {
+            u32 v = 0;
+            if (bits == 4) v = (data[bit / 8] >> (bit & 4)) & 15u;
+            else std::memcpy(&v, data + bit / 8, bits / 8);
+            pixel(v);
+        }
+    }
+    // the rows that came, should something have drawn from the rectangle between two parts of the upload
+    const u32 y_last = std::min(g_xfer.active ? g_xfer.y : h - 1, h - 1);
+    rect_blocks(storage_psm(psm), bp, bw, dx, dy + y_first, w, y_last - y_first + 1, g_blocks_tmp);
+    touch_blocks(g_blocks_tmp);
+}
+
+void read_image(u8 *data, u32 qwords) {
+    const std::size_t bytes = static_cast<std::size_t>(qwords) * 16;
+    std::memset(data, 0, bytes);
+    g_n.downloads++;
+    if (!g_xfer.active || (R.trxdir & 3u) != 1) return;
+    flush_batch();
+    u32 bp, bw, psm, sx, sy, w, h;
+    transfer_rect(false, bp, bw, psm, sx, sy, w, h);
+    if (!w || !h) return;
+    if (!g_xfer.synced) {
+        u32 a, b;
+        rect_bytes(storage_psm(psm), bp, bw, sx, sy, w, h, a, b);
+        sync_bytes(a, b);
+        g_xfer.synced = true;
+    }
+    const u32 bits = psm_bits(psm);
+    const auto next = [&]() {
+        const u32 v = read_pixel(psm, bp, bw, (sx + g_xfer.x) & 0x7FFu, (sy + g_xfer.y) & 0x7FFu);
+        if (++g_xfer.x >= w) {
+            g_xfer.x = 0;
+            if (++g_xfer.y >= h) g_xfer.active = false;
+        }
+        return v;
+    };
+    if (bits == 24) {
+        for (std::size_t i = 0; i < bytes && (g_xfer.active || g_xfer.part_bytes); ++i) {
+            if (!g_xfer.part_bytes) {
+                const u32 v = next();
+                g_xfer.part[0] = static_cast<u8>(v), g_xfer.part[1] = static_cast<u8>(v >> 8), g_xfer.part[2] = static_cast<u8>(v >> 16);
+                g_xfer.part_bytes = 3;
+            }
+            data[i] = g_xfer.part[3 - g_xfer.part_bytes--];
+        }
+        return;
+    }
+    for (std::size_t bit = 0; bit + bits <= bytes * 8 && g_xfer.active; bit += bits) {
+        const u32 v = next();
+        if (bits == 4) data[bit / 8] |= static_cast<u8>((v & 15u) << (bit & 4));
+        else std::memcpy(data + bit / 8, &v, bits / 8);
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------------- the batch
+struct QueuedVertex {
+    s32 x, y;
+    u32 z, rgba;
+    float s, t, q;
+    u32 u, v;
+    u8 f;
+};
+QueuedVertex g_q[3];
+int g_qn = 0;
+
+std::vector<GpuVertex> g_bv;  // triangles, three vertices each
+u32 g_bprims = 0, g_bvpp = 3;   // primitives in it, and vertices each has (3, or 6: a sprite, a point, a line)
+bool g_bsprite = false;
+u32 g_bamax = 0;  // the largest alpha of its vertices
+float g_bx0, g_by0, g_bx1, g_by1, g_bu0, g_bv0, g_bu1, g_bv1;
+
+void reset_batch() {
+    g_bv.clear();
+    g_bprims = 0;
+    g_bamax = 0;
+    g_bx0 = g_by0 = g_bu0 = g_bv0 = 1e30f;
+    g_bx1 = g_by1 = g_bu1 = g_bv1 = -1e30f;
+}
+
+void bind_draw(ID3D11RenderTargetView *rtv, ID3D11DepthStencilView *dsv, u32 w, u32 h, const s32 sc[4], ID3D11ShaderResourceView *srv0, ID3D11ShaderResourceView *srv1, ID3D11BlendState *blend,
+               ID3D11DepthStencilState *ds) {
+    Bound &b = g_bound;
+    if (!b.valid) {
+        const UINT stride = sizeof(GpuVertex), offset = 0;
+        g_ctx->IASetInputLayout(g_layout);
+        g_ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+        g_ctx->IASetVertexBuffers(0, 1, &g_vb, &stride, &offset);
+        g_ctx->VSSetShader(g_vs, nullptr, 0);
+        g_ctx->VSSetConstantBuffers(0, 1, &g_cb_vs);
+        g_ctx->PSSetShader(g_ps, nullptr, 0);
+        g_ctx->PSSetConstantBuffers(0, 1, &g_cb_ps);
+        g_ctx->RSSetState(g_rs);
+        ID3D11ShaderResourceView *none[2] = {nullptr, nullptr};
+        g_ctx->PSSetShaderResources(0, 2, none);
+        b = Bound{};
+        b.valid = true;
+        b.rtv = reinterpret_cast<ID3D11RenderTargetView *>(~std::uintptr_t{0});
+    }
+    if (b.rtv != rtv || b.dsv != dsv) {
+        // a texture that becomes the target is taken out of its texture slot by Direct3D: set the slots again below
+        ID3D11ShaderResourceView *none[2] = {nullptr, nullptr};
+        g_ctx->PSSetShaderResources(0, 2, none);
+        b.srv0 = b.srv1 = nullptr;
+        g_ctx->OMSetRenderTargets(1, &rtv, dsv);
+        b.rtv = rtv, b.dsv = dsv;
+    }
+    if (b.vw != w || b.vh != h) {
+        const D3D11_VIEWPORT vp{0, 0, static_cast<float>(w), static_cast<float>(h), 0, 1};
+        g_ctx->RSSetViewports(1, &vp);
+        D3D11_MAPPED_SUBRESOURCE m{};
+        if (SUCCEEDED(g_ctx->Map(g_cb_vs, 0, D3D11_MAP_WRITE_DISCARD, 0, &m))) {
+            const float scale[4] = {2.0f / static_cast<float>(w), 2.0f / static_cast<float>(h), 0, 0};
+            std::memcpy(m.pData, scale, sizeof scale);
+            g_ctx->Unmap(g_cb_vs, 0);
+        }
+        b.vw = w, b.vh = h;
+    }
+    if (std::memcmp(b.sc, sc, sizeof b.sc)) {
+        const D3D11_RECT r{sc[0], sc[1], sc[2], sc[3]};
+        g_ctx->RSSetScissorRects(1, &r);
+        std::memcpy(b.sc, sc, sizeof b.sc);
+    }
+    if (b.srv0 != srv0) g_ctx->PSSetShaderResources(0, 1, &srv0), b.srv0 = srv0;
+    if (b.srv1 != srv1) g_ctx->PSSetShaderResources(1, 1, &srv1), b.srv1 = srv1;
+    if (b.blend != blend) g_ctx->OMSetBlendState(blend, nullptr, 0xFFFFFFFF), b.blend = blend;
+    if (b.ds != ds) g_ctx->OMSetDepthStencilState(ds, 0), b.ds = ds;
+}
+
+void set_ps_const(const PsConst &pc) {
+    D3D11_MAPPED_SUBRESOURCE m{};
+    if (SUCCEEDED(g_ctx->Map(g_cb_ps, 0, D3D11_MAP_WRITE_DISCARD, 0, &m))) {
+        std::memcpy(m.pData, &pc, sizeof pc);
+        g_ctx->Unmap(g_cb_ps, 0);
+    }
+}
+
+// the batch's vertices into the vertex buffer; returns the index of its first vertex
+u32 upload_vertices() {
+    const u32 bytes = static_cast<u32>(g_bv.size() * sizeof(GpuVertex));
+    D3D11_MAP how = D3D11_MAP_WRITE_NO_OVERWRITE;
+    if (g_vb_at + bytes > kVbBytes) g_vb_at = 0, how = D3D11_MAP_WRITE_DISCARD;
+    D3D11_MAPPED_SUBRESOURCE m{};
+    if (FAILED(g_ctx->Map(g_vb, 0, how, 0, &m))) return 0;
+    std::memcpy(static_cast<u8 *>(m.pData) + g_vb_at, g_bv.data(), bytes);
+    g_ctx->Unmap(g_vb, 0);
+    const u32 first = g_vb_at / sizeof(GpuVertex);
+    g_vb_at += bytes;
+    return first;
+}
+
+// How ALPHA goes onto the card's own blending, where it can. C is As or FIX here: the factor is the pixel shader's second colour.
+struct HwBlend {
+    u32 mode;  // what the shader puts out: 0 Cs, 1 Cs*f, 2 Cs*(1+f), 3 Cs*(1-f), 4 f
+    D3D11_BLEND src, dst;
+    D3D11_BLEND_OP op;
+};
+bool hw_blend(u32 a, u32 b, u32 d, HwBlend &out) {
+    const D3D11_BLEND one = D3D11_BLEND_ONE, zero = D3D11_BLEND_ZERO, f = D3D11_BLEND_SRC1_COLOR, nf = D3D11_BLEND_INV_SRC1_COLOR;
+    const D3D11_BLEND_OP add = D3D11_BLEND_OP_ADD, sub = D3D11_BLEND_OP_SUBTRACT, rsub = D3D11_BLEND_OP_REV_SUBTRACT;
+    if (a == b) {
+        out = d == 0 ? HwBlend{0, one, zero, add} : d == 1 ? HwBlend{0, zero, one, add} : HwBlend{0, zero, zero, add};
+        return true;
+    }
+    switch (a * 9 + b * 3 + d) {
+    case 0 * 9 + 1 * 3 + 0: out = {2, one, f, sub}; return true;
+    case 0 * 9 + 1 * 3 + 1: out = {0, f, nf, add}; return true;
+    case 0 * 9 + 1 * 3 + 2: out = {1, one, f, sub}; return true;
+    case 0 * 9 + 2 * 3 + 0: out = {2, one, zero, add}; return true;
+    case 0 * 9 + 2 * 3 + 1: out = {1, one, one, add}; return true;
+    case 0 * 9 + 2 * 3 + 2: out = {1, one, zero, add}; return true;
+    case 1 * 9 + 0 * 3 + 0: out = {0, nf, f, add}; return true;
+    case 1 * 9 + 0 * 3 + 2: out = {1, one, f, rsub}; return true;
+    case 1 * 9 + 2 * 3 + 0: out = {0, one, f, add}; return true;
+    case 1 * 9 + 2 * 3 + 1: out = {4, D3D11_BLEND_DEST_COLOR, one, add}; return true;
+    case 1 * 9 + 2 * 3 + 2: out = {0, zero, f, add}; return true;
+    case 2 * 9 + 0 * 3 + 0: out = {3, one, zero, add}; return true;
+    case 2 * 9 + 0 * 3 + 1: out = {1, one, one, rsub}; return true;
+    case 2 * 9 + 0 * 3 + 2: out = {0, zero, zero, add}; return true;
+    case 2 * 9 + 1 * 3 + 0: out = {0, one, f, sub}; return true;
+    case 2 * 9 + 1 * 3 + 1: out = {0, zero, nf, add}; return true;
+    case 2 * 9 + 1 * 3 + 2: out = {0, zero, zero, add}; return true;
+    default: return false;  // Cd*(1+f) - Cs*f
+    }
+}
+
+struct TexUse {
+    ID3D11ShaderResourceView *srv = nullptr;
+    u32 kind = 0, levels = 1, max_alpha = 255;
+};
+
+bool resolve_texture(const Context &c, const Target *drawn, TexUse &out) {
+    const u32 tbp = static_cast<u32>(c.tex0) & 0x3FFFu, tbw = static_cast<u32>(c.tex0 >> 14) & 0x3Fu, psm = static_cast<u32>(c.tex0 >> 20) & 0x3Fu;
+    const u32 tw = std::min<u32>(static_cast<u32>(c.tex0 >> 26) & 0xFu, 10u), th = std::min<u32>(static_cast<u32>(c.tex0 >> 30) & 0xFu, 10u);
+    const u32 wmt = static_cast<u32>(c.clamp >> 2) & 3u;
+    const s32 size_h = 1 << th;
+    // the rows of the texture the batch can read
+    s32 ylo = 0, yhi = size_h - 1;
+    if (wmt < 2 && g_bv0 <= g_bv1 && std::isfinite(g_bv0) && std::isfinite(g_bv1) && g_bv0 > -4096.0f && g_bv1 < 8192.0f) {
+        const s32 lo = static_cast<s32>(std::floor(g_bv0)) - 1, hi = static_cast<s32>(std::floor(g_bv1)) + 1;
+        if (wmt == 1 || (lo >= 0 && hi < size_h)) ylo = std::clamp(lo, 0, size_h - 1), yhi = std::clamp(hi, 0, size_h - 1);
+    }
+    if (g_opt.direct) {
+        int layout = -1;
+        u32 kind = 0;
+        if (psm == PSMCT32) layout = kC32, kind = 1;
+        else if (psm == PSMCT24) layout = kC32, kind = 2;
+        else if (psm == PSMCT16) layout = kC16, kind = 3;
+        else if (psm == PSMCT16S) layout = kC16S, kind = 3;
+        if (layout >= 0) {
+            if (Target *t = find_target(false, tbp, tbw, layout)) {
+                const s32 rh = static_cast<s32>(t->row_height());
+                const u64 rows = row_mask(ylo / rh, yhi / rh) & row_mask(0, static_cast<s32>(t->rows()) - 1);
+                load_rows(*t, rows);
+                t->used = g_frame;
+                g_n.direct++;
+                out.kind = kind, out.levels = 1;
+                out.max_alpha = kind == 2 ? static_cast<u32>(R.texa) & 0xFFu : kind == 3 ? std::max(static_cast<u32>(R.texa) & 0xFFu, static_cast<u32>(R.texa >> 32) & 0xFFu) : 255u;
+                if (t == drawn) {
+                    // a buffer drawn from itself: from a copy of the rows it reads
+                    g_n.feedback++;
+                    if (rows) {
+                        s32 r0, r1;
+                        rows_span(rows, r0, r1);
+                        const D3D11_BOX box{0, static_cast<UINT>(r0 * rh), 0, t->w, std::min<UINT>(static_cast<UINT>((r1 + 1) * rh), t->h), 1};
+                        g_ctx->CopySubresourceRegion(g_selfcopy, 0, 0, box.top, 0, t->tex, 0, &box);
+                    }
+                    out.srv = g_selfcopy_srv;
+                } else {
+                    out.srv = t->srv;
+                }
+                return true;
+            }
+        }
+    }
+    TexSource src{};
+    mip_levels(c, src.bp, src.bw);
+    src.psm = psm, src.tw = tw, src.th = th;
+    src.cpsm = static_cast<u32>(c.tex0 >> 51) & 0xFu, src.csa = static_cast<u32>(c.tex0 >> 56) & 0x1Fu;
+    src.w = std::min<u32>(1u << tw, bwp(tbw) * 64);
+    src.h = 1u << th;
+    if (src.h > 256) src.h = std::min<u32>(src.h, (static_cast<u32>(yhi) + 64) & ~63u);
+    const u32 mxl = std::min<u32>(static_cast<u32>(c.tex1 >> 2) & 7u, 6u), mmag = static_cast<u32>(c.tex1 >> 5) & 1u, mmin = static_cast<u32>(c.tex1 >> 6) & 7u;
+    const bool min_linear = mmin == 1 || mmin >= 4;
+    const bool mip = mmag != static_cast<u32>(min_linear) || (mxl > 0 && mmin >= 2);
+    src.levels = 1;
+    if (mip && mmin >= 2 && src.w == (1u << tw) && src.h == (1u << th)) src.levels = std::min(mxl, std::min(tw, th)) + 1;
+    out.kind = 0;
+    out.srv = memory_texture(src, out.levels, out.max_alpha);
+    return out.srv != nullptr;
+}
+
+std::unordered_map<u32, std::pair<u64, u64>> g_blend_use;
+
+void draw_batch() {
+    const u32 attr = eff_prim();
+    const Context &c = R.ctx[(attr >> 9) & 1u];
+    const bool tme = attr & 0x10u, fge = attr & 0x20u, abe = attr & 0x40u;
+    const u32 fbp = (static_cast<u32>(c.frame) & 0x1FFu) * 32u, fbw = static_cast<u32>(c.frame >> 16) & 0x3Fu, fpsm = static_cast<u32>(c.frame >> 24) & 0x3Fu;
+    const u32 fbmsk = static_cast<u32>(c.frame >> 32);
+    const u32 zbp = (static_cast<u32>(c.zbuf) & 0x1FFu) * 32u, zpsm = 0x30u | (static_cast<u32>(c.zbuf >> 24) & 0xFu);
+    const bool zmsk = (c.zbuf >> 32) & 1u;
+    const bool ate = c.test & 1u, date = (c.test >> 14) & 1u, datm = (c.test >> 15) & 1u, zte = (c.test >> 16) & 1u;
+    const u32 atst = static_cast<u32>(c.test >> 1) & 7u, aref = static_cast<u32>(c.test >> 4) & 0xFFu, afail = static_cast<u32>(c.test >> 12) & 3u;
+    const u32 ztst = zte ? static_cast<u32>(c.test >> 17) & 3u : 1u;
+    if (ztst == 0) return;
+    const bool at_never = ate && atst == 0, at_always = !ate || atst == 1;
+
+    bool wfb = true, wz = !zmsk && zte, walpha = true;
+    if (at_never) {
+        if (afail == 0) return;
+        if (afail == 1) wz = false;
+        else if (afail == 2) wfb = false;
+        else wz = false, walpha = false;
+    }
+    const u32 framekind = (fpsm == PSMCT16 || fpsm == PSMCT16S) ? 2u : fpsm == PSMCT24 ? 1u : 0u;
+    u32 mask = fbmsk;
+    if (framekind == 1 || !walpha) mask |= 0xFF000000u;
+    const u32 bits_used = framekind == 2 ? 0x80F8F8F8u : 0xFFFFFFFFu;
+    mask &= bits_used;
+    if (mask == bits_used) wfb = false;
+    if (!wfb && !wz) return;
+
+    // where it draws
+    const s32 scx0 = static_cast<s32>(c.scissor & 0x7FFu), scx1 = static_cast<s32>((c.scissor >> 16) & 0x7FFu) + 1;
+    const s32 scy0 = static_cast<s32>((c.scissor >> 32) & 0x7FFu), scy1 = static_cast<s32>((c.scissor >> 48) & 0x7FFu) + 1;
+    const s32 tex_w = static_cast<s32>(bwp(fbw) * 64);
+    const s32 x0 = std::max({static_cast<s32>(std::ceil(std::max(g_bx0, -4096.0f))), scx0, 0}), x1 = std::min({static_cast<s32>(std::ceil(std::min(g_bx1, 8192.0f))), scx1, tex_w});
+    const s32 y0 = std::max({static_cast<s32>(std::ceil(std::max(g_by0, -4096.0f))), scy0, 0}), y1 = std::min({static_cast<s32>(std::ceil(std::min(g_by1, 8192.0f))), scy1, static_cast<s32>(kMaxSide)});
+    if (x0 >= x1 || y0 >= y1) return;
+
+    // the blend
+    const u32 ba = static_cast<u32>(c.alpha) & 3u, bb = static_cast<u32>(c.alpha >> 2) & 3u, bc = static_cast<u32>(c.alpha >> 4) & 3u, bd = static_cast<u32>(c.alpha >> 6) & 3u;
+    const u32 fix = static_cast<u32>(c.alpha >> 32) & 0xFFu;
+    bool need_dst = false, two = false;
+    HwBlend hb{0, D3D11_BLEND_ONE, D3D11_BLEND_ZERO, D3D11_BLEND_OP_ADD};
+    bool blending = false;
+    u8 cmask = 0;
+    if (wfb) {
+        for (int ch = 0; ch < 4; ++ch) {
+            const u32 used = (bits_used >> (ch * 8)) & 0xFFu, m = (mask >> (ch * 8)) & 0xFFu;
+            if (!m) cmask |= static_cast<u8>(1 << ch);
+            else if (m != used) need_dst = true;  // some bits of a channel: only the shader can do that
+        }
+        if (date) need_dst = true;
+        if (abe) {
+            blending = true;
+            const bool reads_dst = ba == 1 || bb == 1 || bd == 1 || bc == 1;
+            if (ba == bb && bd != 1) blending = bd == 2;  // Cs as it is, or black
+            if ((R.pabe & 1u) || !(R.colclamp & 1u)) need_dst = true;
+            else if (framekind == 2 && reads_dst) need_dst = true;  // the 5-bit cut comes after the sum
+            else if (g_opt.exact_blend && reads_dst) need_dst = true;
+            else if (bc == 1 && ba != bb) {
+                // the factor is the destination's alpha, which the card counts to 255 where the GS counts to 128: the sum twice
+                if (framekind == 0 && ba == 0 && bb == 2 && bd == 1) hb = {0, D3D11_BLEND_DEST_ALPHA, D3D11_BLEND_ONE, D3D11_BLEND_OP_ADD}, two = true;
+                else if (framekind == 0 && ba == 2 && bb == 0 && bd == 1) hb = {0, D3D11_BLEND_DEST_ALPHA, D3D11_BLEND_ONE, D3D11_BLEND_OP_REV_SUBTRACT}, two = true;
+                else need_dst = true;
+                if (two && g_bprims <= g_opt.sw_prims) need_dst = true, two = false;  // few enough to do it exactly, one by one
+            } else if (!hw_blend(ba, bb, bd, hb)) need_dst = true;
+            else if (hb.mode == 2 && hb.op != D3D11_BLEND_OP_ADD) need_dst = true;  // Cs*(1+f) would be cut to 255 before Cd*f is taken off
+        }
+    }
+
+    // the texture first: it may need rows another buffer has, before this batch's writes make them stale
+    Target *tc = nullptr, *tz = nullptr;
+    const bool z_used = wz || ztst >= 2;
+    const u32 need_h = static_cast<u32>(y1);
+    if (wfb) tc = get_target(false, fbp, fbw, color_layout(fpsm), need_h);
+    if (z_used) tz = get_target(true, zbp, fbw, depth_layout(zpsm), need_h);
+    if (tc && tz && tc->h != tz->h) {
+        Target *low = tc->h < tz->h ? tc : tz;
+        flush_rows(*low, low->dirty);
+        alloc_target(*low, kMaxSide);
+    }
+    if (!tc && !tz) return;
+    if (tc) tc->psm = fpsm;
+    if (tz) {
+        tz->psm = zpsm;
+        if (wz && zpsm == PSMZ32) tz->z32 = true;
+    }
+    TexUse tex;
+    if (tme && wfb && !resolve_texture(c, tc, tex)) {
+        g_n.unsupported++;
+        return;
+    }
+
+    // The card's blend factor ends at 1 where the GS's goes to 255/128. Where this batch's factor can be larger: its pixels with a
+    // larger factor are drawn apart, from a copy of the buffer (or the whole batch is, one primitive at a time, when it is small).
+    bool over = false;
+    if (blending && !need_dst && !two) {
+        const bool limited = hb.mode == 4 || hb.src == D3D11_BLEND_SRC1_COLOR || hb.src == D3D11_BLEND_INV_SRC1_COLOR || hb.dst == D3D11_BLEND_SRC1_COLOR || hb.dst == D3D11_BLEND_INV_SRC1_COLOR;
+        u32 bound = fix;
+        if (bc == 0) {
+            const u32 av = g_bamax, at = tex.max_alpha, tfx = static_cast<u32>(c.tex0 >> 35) & 3u;
+            const bool tcc = (c.tex0 >> 34) & 1u;
+            bound = !tme || !tcc ? av : tfx == 0 ? std::min(255u, (at * av) >> 7) : tfx == 2 ? std::min(255u, at + av) : at;
+        }
+        if (limited && bound > 128) {
+            if (g_bprims <= g_opt.sw_prims) need_dst = true;
+            else over = true, g_n.over_batches++;
+        }
+    }
+
+    // rows, and the ones a single sprite writes whole
+    u64 cover_c = 0, cover_z = 0;
+    if (g_bprims == 1 && g_bsprite && x0 <= 0 && x1 >= tex_w && static_cast<u32>(R.scanmsk & 3u) < 2 && ztst == 1 && !date) {
+        if (tc && framekind != 1 && mask == 0 && !need_dst && (!abe || !blending || (ba != 1 && bb != 1 && bd != 1 && bc != 1)) && (at_always || afail == 1)) {
+            const s32 rh = static_cast<s32>(tc->row_height());
+            cover_c = row_mask((y0 + rh - 1) / rh, y1 / rh - 1);
+        }
+        if (tz && wz && zpsm != PSMZ24 && (at_always || afail == 2)) {
+            const s32 rh = static_cast<s32>(tz->row_height());
+            cover_z = row_mask((y0 + rh - 1) / rh, y1 / rh - 1);
+        }
+        if (cover_c || cover_z) g_n.clears++;
+    }
+    if (tc) {
+        const s32 rh = static_cast<s32>(tc->row_height());
+        prepare_rows(*tc, row_mask(y0 / rh, (y1 - 1) / rh), cover_c, true);
+    }
+    if (tz) {
+        const s32 rh = static_cast<s32>(tz->row_height());
+        prepare_rows(*tz, row_mask(y0 / rh, (y1 - 1) / rh), cover_z, wz);
+    }
+
+    // passes: the alpha test's ways to fail need the failing pixels drawn on their own
+    struct Pass {
+        u32 atst, pass;
+        bool zwrite;
+        u8 cmask;
+        u32 mask_more;
+    } passes[2];
+    int np = 0;
+    const u32 test = at_always || at_never ? 0u : atst + 1u;
+    if (!test) passes[np++] = {0, 0, wz, cmask, 0};
+    else if (afail == 0) passes[np++] = {test, 0, wz, cmask, 0};
+    else if (afail == 1) {
+        if (!wz) passes[np++] = {0, 0, false, cmask, 0};
+        else passes[np++] = {test, 1, true, cmask, 0}, passes[np++] = {test, 2, false, cmask, 0};
+    } else if (afail == 2) {
+        if (!wfb) passes[np++] = {0, 0, wz, 0, 0};
+        else {
+            passes[np++] = {test, 1, wz, cmask, 0};
+            if (wz) passes[np++] = {test, 2, true, 0, 0};
+        }
+    } else {
+        if (!wz && !(cmask & 8) && !need_dst) passes[np++] = {0, 0, false, cmask, 0};
+        else passes[np++] = {test, 1, wz, cmask, 0}, passes[np++] = {test, 2, false, static_cast<u8>(cmask & 7), 0xFF000000u};
+    }
+
+    PsConst pc{};
+    pc.flags = (tme && wfb ? 1u : 0u) | (((c.tex0 >> 34) & 1u) ? 2u : 0u) | (fge ? 4u : 0u) | ((c.fba & 1u) && framekind != 1 ? 16u : 0u) | ((R.dthe & 1u) && g_opt.dither ? 32u : 0u) |
+               ((R.colclamp & 1u) ? 64u : 0u) | (date ? 128u : 0u) | (datm ? 256u : 0u) | (((R.texa >> 15) & 1u) ? 512u : 0u) | ((R.pabe & 1u) ? 4096u : 0u);
+    pc.tfx = static_cast<u32>(c.tex0 >> 35) & 3u;
+    pc.aref = aref;
+    pc.fix = fix;
+    pc.fogcol = static_cast<u32>(R.fogcol) & 0xFFFFFFu;
+    pc.ta0 = static_cast<u32>(R.texa) & 0xFFu, pc.ta1 = static_cast<u32>(R.texa >> 32) & 0xFFu;
+    pc.texkind = tex.kind;
+    pc.framekind = framekind;
+    pc.zmax = zpsm == PSMZ24 ? 16777215.0f : (zpsm == PSMZ16 || zpsm == PSMZ16S) ? 65535.0f : 4294967040.0f;
+    pc.abcd = abe ? (ba | (bb << 2) | (bc << 4) | (bd << 6)) : 0xFFFFFFFFu;
+    pc.csel = bc;
+    pc.tw = static_cast<s32>(std::min<u32>(static_cast<u32>(c.tex0 >> 26) & 0xFu, 10u)), pc.th = static_cast<s32>(std::min<u32>(static_cast<u32>(c.tex0 >> 30) & 0xFu, 10u));
+    pc.wms = static_cast<u32>(c.clamp) & 3u, pc.wmt = static_cast<u32>(c.clamp >> 2) & 3u;
+    pc.region[0] = static_cast<s32>((c.clamp >> 4) & 0x3FFu), pc.region[1] = static_cast<s32>((c.clamp >> 14) & 0x3FFu);
+    pc.region[2] = static_cast<s32>((c.clamp >> 24) & 0x3FFu), pc.region[3] = static_cast<s32>((c.clamp >> 34) & 0x3FFu);
+    for (int i = 0; i < 16; ++i) {
+        const s32 v = static_cast<s32>((R.dimx >> (i * 4)) & 7u);
+        pc.dimx[i / 4][i % 4] = v >= 4 ? v - 8 : v;
+    }
+    pc.mxl = static_cast<s32>(std::min<u32>(static_cast<u32>(c.tex1 >> 2) & 7u, 6u));
+    pc.mmag = static_cast<s32>((c.tex1 >> 5) & 1u), pc.mmin = static_cast<s32>((c.tex1 >> 6) & 7u);
+    pc.lodl = static_cast<s32>((c.tex1 >> 19) & 3u);
+    pc.lodk16 = static_cast<s32>(static_cast<u32>(c.tex1 >> 32) << 20) >> 20;
+    pc.levels = static_cast<s32>(tex.levels);
+    {
+        const bool min_linear = pc.mmin == 1 || pc.mmin >= 4;
+        const bool mip = pc.mmag != static_cast<s32>(min_linear) || (pc.mxl > 0 && pc.mmin >= 2);
+        if (mip) pc.flags |= 1024u;
+        else if (pc.mmag) pc.flags |= 8u;
+        if (c.tex1 & 1u) pc.flags |= 2048u;
+    }
+
+    if (g_opt.stats) [[unlikely]] {
+        // which blends the game uses and how each is done: 0 none, 1 the card's, 2 twice with the destination's alpha, 3 in the shader
+        const u32 how = !wfb ? 9u : need_dst ? 3u : two ? 2u : blending ? 1u : 0u;
+        const u32 key = (abe ? ba | (bb << 2) | (bc << 4) | (bd << 6) : 0x100u) | (how << 12) | (framekind << 16) | ((mask & 0xFFFFFFu ? 1u : 0u) << 20) | ((mask >> 24 ? 1u : 0u) << 21) |
+                        ((bc == 2 && abe ? fix : 0u) << 24);
+        auto &e = g_blend_use[key];
+        e.first++, e.second += g_bprims;
+    }
+    const u32 first = upload_vertices();
+    const u32 count = static_cast<u32>(g_bv.size());
+    Target *size_of = tc ? tc : tz;
+    const s32 sc[4] = {std::max(scx0, 0), std::max(scy0, 0), std::min(scx1, static_cast<s32>(size_of->w)), std::min(scy1, static_cast<s32>(size_of->h))};
+    g_n.batches++, g_n.prims += g_bprims;
+    for (int p = 0; p < np; ++p) {
+        const Pass &ps = passes[p];
+        pc.atst = ps.atst, pc.pass = ps.pass;
+        ID3D11DepthStencilState *ds = tz ? depth_state(static_cast<int>(ztst), ps.zwrite) : g_ds_off;
+        ID3D11RenderTargetView *rtv = tc ? tc->rtv : nullptr;
+        ID3D11DepthStencilView *dsv = tz ? tz->dsv : nullptr;
+        if (need_dst && ps.cmask) {
+            // the shader reads the destination from a copy and puts out the finished pixel
+            pc.blend = 5;
+            pc.fbmask = (mask | ps.mask_more) | ~bits_used;
+            set_ps_const(pc);
+            bind_draw(rtv, dsv, size_of->w, size_of->h, sc, tex.srv, g_dstcopy_srv, g_blend_off, ds);
+            g_n.sw_batches++;
+            if (g_bprims <= g_opt.sw_prims) {
+                for (u32 k = 0; k < g_bprims; ++k) {
+                    float px0 = 1e30f, py0 = 1e30f, px1 = -1e30f, py1 = -1e30f;
+                    for (u32 i = 0; i < g_bvpp; ++i) {
+                        const GpuVertex &v = g_bv[k * g_bvpp + i];
+                        px0 = std::min(px0, v.x), py0 = std::min(py0, v.y), px1 = std::max(px1, v.x), py1 = std::max(py1, v.y);
+                    }
+                    const s32 bx0 = std::max(static_cast<s32>(std::ceil(std::max(px0, -4096.0f))), sc[0]), bx1 = std::min(static_cast<s32>(std::ceil(std::min(px1, 8192.0f))), sc[2]);
+                    const s32 by0 = std::max(static_cast<s32>(std::ceil(std::max(py0, -4096.0f))), sc[1]), by1 = std::min(static_cast<s32>(std::ceil(std::min(py1, 8192.0f))), sc[3]);
+                    if (bx0 >= bx1 || by0 >= by1) continue;
+                    const D3D11_BOX box{static_cast<UINT>(bx0), static_cast<UINT>(by0), 0, static_cast<UINT>(bx1), static_cast<UINT>(by1), 1};
+                    g_ctx->CopySubresourceRegion(g_dstcopy, 0, box.left, box.top, 0, tc->tex, 0, &box);
+                    g_ctx->Draw(g_bvpp, first + k * g_bvpp);
+                    g_n.draws++;
+                }
+            } else {
+                g_n.sw_inexact++;
+                const D3D11_BOX box{static_cast<UINT>(std::max(x0, sc[0])), static_cast<UINT>(std::max(y0, sc[1])), 0, static_cast<UINT>(std::min(x1, sc[2])), static_cast<UINT>(std::min(y1, sc[3])), 1};
+                if (box.left < box.right && box.top < box.bottom) {
+                    g_ctx->CopySubresourceRegion(g_dstcopy, 0, box.left, box.top, 0, tc->tex, 0, &box);
+                    g_ctx->Draw(count, first);
+                    g_n.draws++;
+                }
+            }
+            continue;
+        }
+        pc.blend = blending ? hb.mode : 0;
+        pc.fbmask = 0;
+        if (over && ps.cmask) {
+            // the pixels whose factor the card can take, then the others with the GS's own sum from a copy
+            const u32 flags = pc.flags;
+            pc.flags = flags | 8192u;
+            set_ps_const(pc);
+            bind_draw(rtv, dsv, size_of->w, size_of->h, sc, tex.srv, nullptr, blend_state(true, hb.src, hb.dst, hb.op, ps.cmask), ds);
+            g_ctx->Draw(count, first);
+            pc.flags = flags | 16384u;
+            pc.blend = 5;
+            pc.fbmask = (mask | ps.mask_more) | ~bits_used;
+            set_ps_const(pc);
+            const D3D11_BOX box{static_cast<UINT>(std::max(x0, sc[0])), static_cast<UINT>(std::max(y0, sc[1])), 0, static_cast<UINT>(std::min(x1, sc[2])), static_cast<UINT>(std::min(y1, sc[3])), 1};
+            if (box.left < box.right && box.top < box.bottom) {
+                bind_draw(rtv, dsv, size_of->w, size_of->h, sc, tex.srv, nullptr, g_blend_off, ds);
+                g_ctx->CopySubresourceRegion(g_dstcopy, 0, box.left, box.top, 0, tc->tex, 0, &box);
+                bind_draw(rtv, dsv, size_of->w, size_of->h, sc, tex.srv, g_dstcopy_srv, g_blend_off, ds);
+                g_ctx->Draw(count, first);
+            }
+            g_n.draws += 2;
+            pc.flags = flags;
+            continue;
+        }
+        set_ps_const(pc);
+        if (!ps.cmask) {
+            bind_draw(rtv, dsv, size_of->w, size_of->h, sc, tex.srv, nullptr, g_blend_none, ds);
+            g_ctx->Draw(count, first);
+            g_n.draws++;
+        } else if (two) {
+            g_n.two_pass++;
+            bind_draw(rtv, dsv, size_of->w, size_of->h, sc, tex.srv, nullptr, blend_state(true, hb.src, hb.dst, hb.op, ps.cmask & 7), tz ? depth_state(static_cast<int>(ztst), false) : g_ds_off);
+            g_ctx->Draw(count, first);
+            bind_draw(rtv, dsv, size_of->w, size_of->h, sc, tex.srv, nullptr, blend_state(true, hb.src, hb.dst, hb.op, ps.cmask), ds);
+            g_ctx->Draw(count, first);
+            g_n.draws += 2;
+        } else {
+            bind_draw(rtv, dsv, size_of->w, size_of->h, sc, tex.srv, nullptr, blend_state(blending, hb.src, hb.dst, hb.op, ps.cmask), ds);
+            g_ctx->Draw(count, first);
+            g_n.draws++;
+        }
+    }
+}
+
+void flush_batch() {
+    if (g_bv.empty()) return;
+    draw_batch();
+    reset_batch();
+}
+
+// ---------------------------------------------------------------------------------------------------------------- registers and vertices
+u64 g_lines = 0, g_points = 0;
+
+void add_vertex(float x, float y, u32 z, float s, float t, float q, u32 rgba, u8 f) {
+    g_bv.push_back(GpuVertex{x, y, z, s, t, q, rgba, f});
+    g_bamax = std::max(g_bamax, rgba >> 24);
+    g_bx0 = std::min(g_bx0, x), g_bx1 = std::max(g_bx1, x), g_by0 = std::min(g_by0, y), g_by1 = std::max(g_by1, y);
+}
+
+void draw_prim() {
+    const u32 attr = eff_prim(), prim = attr & 7u;
+    const Context &c = R.ctx[(attr >> 9) & 1u];
+    const bool tme = attr & 0x10u, fst = attr & 0x100u, iip = attr & 0x8u;
+    const float ofx = static_cast<float>(c.xyoffset & 0xFFFFu), ofy = static_cast<float>((c.xyoffset >> 32) & 0xFFFFu);
+    const float tw = static_cast<float>(1u << std::min<u32>(static_cast<u32>(c.tex0 >> 26) & 0xFu, 10u)), th = static_cast<float>(1u << std::min<u32>(static_cast<u32>(c.tex0 >> 30) & 0xFu, 10u));
+    const u32 cls = prim == 6 ? 1u : prim >= 3 ? 0u : 2u;
+    const u32 vpp = cls == 0 ? 3u : 6u;
+    if (!g_bv.empty() && (g_bvpp != vpp || g_bsprite != (cls == 1) || g_bv.size() >= 180000)) flush_batch();
+    g_bvpp = vpp, g_bsprite = cls == 1;
+    const auto px = [&](const QueuedVertex &v) { return (static_cast<float>(v.x) - ofx) / 16.0f; };
+    const auto py = [&](const QueuedVertex &v) { return (static_cast<float>(v.y) - ofy) / 16.0f; };
+    const auto ts = [&](const QueuedVertex &v) { return !tme ? 0.0f : fst ? static_cast<float>(v.u) / 16.0f : v.s * tw; };
+    const auto tt = [&](const QueuedVertex &v) { return !tme ? 0.0f : fst ? static_cast<float>(v.v) / 16.0f : v.t * th; };
+    const auto tq = [&](const QueuedVertex &v) { return !tme || fst ? 1.0f : v.q; };
+    const auto bbox_uv = [&](float s, float t, float q) {
+        const float d = q != 0.0f ? q : 1.0f;
+        const float u = s / d, v = t / d;
+        g_bu0 = std::min(g_bu0, u), g_bu1 = std::max(g_bu1, u), g_bv0 = std::min(g_bv0, v), g_bv1 = std::max(g_bv1, v);
+    };
+    if (cls == 0) {
+        const QueuedVertex *v = g_q;
+        const float x0 = px(v[0]), y0 = py(v[0]), x1 = px(v[1]), y1 = py(v[1]), x2 = px(v[2]), y2 = py(v[2]);
+        if ((x1 - x0) * (y2 - y0) - (x2 - x0) * (y1 - y0) == 0.0f) return;
+        for (int i = 0; i < 3; ++i) {
+            const float s = ts(v[i]), t = tt(v[i]), q = tq(v[i]);
+            add_vertex(px(v[i]), py(v[i]), v[i].z, s, t, q, iip ? v[i].rgba : v[2].rgba, v[i].f);
+            if (tme) bbox_uv(s, t, q);
+        }
+        ++g_bprims;
+        return;
+    }
+    if (cls == 1) {
+        const QueuedVertex &a = g_q[0], &b = g_q[1];
+        const float x0 = px(a), y0 = py(a), x1 = px(b), y1 = py(b);
+        const float q = tq(b);
+        const float s0 = ts(a), t0 = tt(a), s1 = ts(b), t1 = tt(b);
+        // the texture coordinate at a pixel is counted from the first corner, whichever side that is on
+        const float xs[2] = {x0, x1}, ys[2] = {y0, y1}, ss[2] = {s0, s1}, tts[2] = {t0, t1};
+        const int order[6][2] = {{0, 0}, {1, 0}, {0, 1}, {0, 1}, {1, 0}, {1, 1}};
+        for (const auto &o : order) add_vertex(xs[o[0]], ys[o[1]], b.z, ss[o[0]], tts[o[1]], q, b.rgba, b.f);
+        if (tme) bbox_uv(s0, t0, q), bbox_uv(s1, t1, q);
+        ++g_bprims;
+        return;
+    }
+    // points and lines: rectangles one pixel thick. Not what the GS's line walk gives in every pixel; they are counted.
+    float x0, y0, x1, y1;
+    const QueuedVertex &a = g_q[0], &b = prim == 0 ? g_q[0] : g_q[1];
+    if (prim == 0) {
+        x0 = std::trunc(px(a)), y0 = std::trunc(py(a)), x1 = x0 + 1.0f, y1 = y0 + 1.0f;
+        ++g_points;
+        const u32 rgba = a.rgba;
+        const float s = ts(a), t = tt(a), q = tq(a);
+        const float xs[2] = {x0, x1}, ys[2] = {y0, y1};
+        const int order[6][2] = {{0, 0}, {1, 0}, {0, 1}, {0, 1}, {1, 0}, {1, 1}};
+        for (const auto &o : order) add_vertex(xs[o[0]], ys[o[1]], a.z, s, t, q, rgba, a.f);
+        if (tme) bbox_uv(s, t, q);
+        ++g_bprims;
+        return;
+    }
+    if (a.x == b.x && a.y == b.y) return;
+    ++g_lines;
+    x0 = px(a), y0 = py(a), x1 = px(b), y1 = py(b);
+    const bool xmajor = std::fabs(x1 - x0) >= std::fabs(y1 - y0);
+    const float hx = xmajor ? 0.0f : 0.5f, hy = xmajor ? 0.5f : 0.0f;
+    const u32 ca = iip ? a.rgba : b.rgba;
+    const struct {
+        float x, y;
+        const QueuedVertex *v;
+        u32 c;
+    } corner[4] = {{x0 - hx, y0 - hy, &a, ca}, {x0 + hx, y0 + hy, &a, ca}, {x1 - hx, y1 - hy, &b, b.rgba}, {x1 + hx, y1 + hy, &b, b.rgba}};
+    const int order[6] = {0, 1, 2, 2, 1, 3};
+    for (const int o : order) {
+        const QueuedVertex &v = *corner[o].v;
+        const float s = ts(v), t = tt(v), q = tq(v);
+        add_vertex(corner[o].x, corner[o].y, v.z, s, t, q, corner[o].c, v.f);
+        if (tme) bbox_uv(s, t, q);
+    }
+    ++g_bprims;
+}
+
+void vertex(u32 x, u32 y, u32 z, u8 f, bool draw) {
+    if (g_qn >= 3) g_qn = 2;
+    QueuedVertex &v = g_q[g_qn++];
+    v.x = static_cast<s32>(x), v.y = static_cast<s32>(y), v.z = z, v.f = f;
+    v.rgba = static_cast<u32>(R.rgbaq);
+    const u32 qbits = static_cast<u32>(R.rgbaq >> 32), sbits = static_cast<u32>(R.st), tbits = static_cast<u32>(R.st >> 32);
+    std::memcpy(&v.q, &qbits, 4), std::memcpy(&v.s, &sbits, 4), std::memcpy(&v.t, &tbits, 4);
+    v.u = static_cast<u32>(R.uv) & 0x3FFFu, v.v = static_cast<u32>(R.uv >> 16) & 0x3FFFu;
+    const u32 prim = static_cast<u32>(R.prim) & 7u;
+    const int needed = prim == 0 ? 1 : (prim == 1 || prim == 2 || prim == 6) ? 2 : prim == 7 ? 1 : 3;
+    if (g_qn < needed) return;
+    if (draw && prim != 7) draw_prim();
+    switch (prim) {
+    case 2: g_q[0] = g_q[1], g_qn = 1; break;
+    case 4: g_q[0] = g_q[1], g_q[1] = g_q[2], g_qn = 2; break;
+    case 5: g_q[1] = g_q[2], g_qn = 2; break;
+    default: g_qn = 0; break;
+    }
+}
+
+struct ClutKey {
+    u32 cbp = ~0u, bits = ~0u, texclut = ~0u, checked = 0;
+} g_clut_key;
+
+void tex0_clut(u64 tex0) {
+    const u32 cld = static_cast<u32>(tex0 >> 61) & 7u;
+    if (cld == 0) return;
+    const u32 cbp = static_cast<u32>(tex0 >> 37) & 0x3FFFu;
+    if ((cld == 4 && g_clut_cbp[0] == cbp) || (cld == 5 && g_clut_cbp[1] == cbp) || cld > 5) return;
+    // the same load as the last one, from bytes that did not change since: nothing to do
+    const u32 psm = static_cast<u32>(tex0 >> 20) & 0x3Fu;
+    const bool eight = psm == PSMT8 || psm == PSMT8H;
+    const u32 bits = (static_cast<u32>(tex0 >> 51) & 0x7FFu) | (eight ? 0x1000u : 0u);  // CPSM, CSM, CSA
+    const u32 texclut = (tex0 >> 55) & 1u ? static_cast<u32>(R.texclut) : 0u;
+    if (g_clut_key.cbp == cbp && g_clut_key.bits == bits && g_clut_key.texclut == texclut) {
+        bool dirty = false;
+        for (const auto &t : g_targets)
+            if (t->dirty && (rows_touching(*t, cbp * 256, cbp * 256 + 8192) & t->dirty)) dirty = true;
+        u32 newest = 0;
+        for (u32 k = 0; k < 32; ++k) newest = std::max(newest, g_block_gen[(cbp + k) & 16383]);
+        if (!dirty && newest <= g_clut_key.checked && (texclut == 0)) {
+            if (cld == 2 || cld == 4) g_clut_cbp[0] = cbp;
+            if (cld == 3 || cld == 5) g_clut_cbp[1] = cbp;
+            return;
+        }
+    }
+    const u64 before = g_clut_hash;
+    u32 old[512];
+    std::memcpy(old, g_clut, sizeof old);
+    load_clut(tex0);
+    if (g_clut_hash != before) {
+        // the batch so far was made with the colours before
+        if (!g_bv.empty()) {
+            u32 now[512];
+            std::memcpy(now, g_clut, sizeof now);
+            std::memcpy(g_clut, old, sizeof old);
+            const u64 h = g_clut_hash;
+            g_clut_hash = before;
+            flush_batch();
+            std::memcpy(g_clut, now, sizeof now);
+            g_clut_hash = h;
+        }
+    }
+    g_clut_key = {cbp, bits, texclut, g_gen};
+}
+
+void write_reg(u32 reg, u64 value) {
+    const auto set = [&](u64 &to) {
+        if (to != value) {
+            flush_batch();
+            to = value;
+        }
+    };
+    switch (reg) {
+    case 0x00:
+        if ((R.prmodecont & 1u) && ((R.prim ^ value) & 0x7F8u)) flush_batch();
+        R.prim = value;
+        g_qn = 0;
+        break;
+    case 0x01: R.rgbaq = value; break;
+    case 0x02: R.st = value; break;
+    case 0x03: R.uv = value; break;
+    case 0x04: vertex(static_cast<u32>(value) & 0xFFFFu, static_cast<u32>(value >> 16) & 0xFFFFu, static_cast<u32>(value >> 32) & 0xFFFFFFu, static_cast<u8>(value >> 56), true); break;
+    case 0x05: vertex(static_cast<u32>(value) & 0xFFFFu, static_cast<u32>(value >> 16) & 0xFFFFu, static_cast<u32>(value >> 32), static_cast<u8>(R.fog >> 56), true); break;
+    case 0x06: case 0x07:
+        set(R.ctx[reg - 6].tex0);
+        tex0_clut(value);
+        break;
+    case 0x08: case 0x09: set(R.ctx[reg - 8].clamp); break;
+    case 0x0A: R.fog = value; break;
+    case 0x0C: vertex(static_cast<u32>(value) & 0xFFFFu, static_cast<u32>(value >> 16) & 0xFFFFu, static_cast<u32>(value >> 32) & 0xFFFFFFu, static_cast<u8>(value >> 56), false); break;
+    case 0x0D: vertex(static_cast<u32>(value) & 0xFFFFu, static_cast<u32>(value >> 16) & 0xFFFFu, static_cast<u32>(value >> 32), static_cast<u8>(R.fog >> 56), false); break;
+    case 0x14: case 0x15: set(R.ctx[reg - 0x14].tex1); break;
+    case 0x16: case 0x17: {
+        Context &c = R.ctx[reg - 0x16];
+        const u64 mask = 0xFFFFFFE0'03F00000ull;
+        const u64 next = (c.tex0 & ~mask) | (value & mask);
+        if (next != c.tex0) flush_batch(), c.tex0 = next;
+        tex0_clut(c.tex0);
+        break;
+    }
+    case 0x18: case 0x19: R.ctx[reg - 0x18].xyoffset = value; break;  // taken at each vertex kick
+    case 0x1A: set(R.prmodecont); break;
+    case 0x1B: set(R.prmode); break;
+    case 0x1C: set(R.texclut); break;
+    case 0x22: set(R.scanmsk); break;
+    case 0x34: case 0x35: set(R.ctx[reg - 0x34].miptbp1); break;
+    case 0x36: case 0x37: set(R.ctx[reg - 0x36].miptbp2); break;
+    case 0x3B: set(R.texa); break;
+    case 0x3D: set(R.fogcol); break;
+    case 0x3F: flush_batch(); break;
+    case 0x40: case 0x41: set(R.ctx[reg - 0x40].scissor); break;
+    case 0x42: case 0x43: set(R.ctx[reg - 0x42].alpha); break;
+    case 0x44: set(R.dimx); break;
+    case 0x45: set(R.dthe); break;
+    case 0x46: set(R.colclamp); break;
+    case 0x47: case 0x48: set(R.ctx[reg - 0x47].test); break;
+    case 0x49: set(R.pabe); break;
+    case 0x4A: case 0x4B: set(R.ctx[reg - 0x4A].fba); break;
+    case 0x4C: case 0x4D: set(R.ctx[reg - 0x4C].frame); break;
+    case 0x4E: case 0x4F: set(R.ctx[reg - 0x4E].zbuf); break;
+    case 0x50: R.bitbltbuf = value; break;
+    case 0x51: R.trxpos = value; break;
+    case 0x52: R.trxreg = value; break;
+    case 0x53: start_transfer(value); break;
+    case 0x54: image_data(reinterpret_cast<const u8 *>(&value), 8); break;
+    default: break;
+    }
+}
+
+void write_packed(u32 reg, const u64 d[2]) {
+    const u32 w0 = static_cast<u32>(d[0]), w1 = static_cast<u32>(d[0] >> 32), w2 = static_cast<u32>(d[1]), w3 = static_cast<u32>(d[1] >> 32);
+    switch (reg) {
+    case 0x0: write_reg(0x00, d[0] & 0x7FFu); break;
+    case 0x1: {
+        u32 qbits;
+        std::memcpy(&qbits, &R.q, 4);
+        R.rgbaq = (w0 & 0xFFu) | ((w1 & 0xFFu) << 8) | ((w2 & 0xFFu) << 16) | ((w3 & 0xFFu) << 24) | (static_cast<u64>(qbits) << 32);
+        break;
+    }
+    case 0x2:
+        R.st = d[0];
+        std::memcpy(&R.q, &w2, 4);
+        break;
+    case 0x3: R.uv = (w0 & 0x3FFFu) | ((w1 & 0x3FFFu) << 16); break;
+    case 0x4: vertex(w0 & 0xFFFFu, w1 & 0xFFFFu, (w2 >> 4) & 0xFFFFFFu, static_cast<u8>((w3 >> 4) & 0xFFu), !((d[1] >> 47) & 1u)); break;
+    case 0x5: vertex(w0 & 0xFFFFu, w1 & 0xFFFFu, w2, static_cast<u8>(R.fog >> 56), !((d[1] >> 47) & 1u)); break;
+    case 0xA: R.fog = static_cast<u64>((w3 >> 4) & 0xFFu) << 56; break;
+    case 0xC: vertex(w0 & 0xFFFFu, w1 & 0xFFFFu, (w2 >> 4) & 0xFFFFFFu, static_cast<u8>((w3 >> 4) & 0xFFu), false); break;
+    case 0xD: vertex(w0 & 0xFFFFu, w1 & 0xFFFFu, w2, static_cast<u8>(R.fog >> 56), false); break;
+    case 0xE: write_reg(static_cast<u32>(d[1] & 0xFFu), d[0]); break;
+    case 0xF: case 0xB: break;
+    default: write_reg(reg, d[0]); break;
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------------- GIF packets
+struct Path {
+    bool active = false;
+    u32 nloop = 0, loop = 0, nreg = 0, reg = 0, flg = 0;
+    u64 regs = 0;
+    bool eop = false;
+} g_paths[4];
+
+void gif_transfer(int path, const u8 *data, u32 qwc) {
+    Path &p = g_paths[path & 3];
+    for (u32 i = 0; i < qwc; ++i) {
+        u64 d[2];
+        std::memcpy(d, data + static_cast<std::size_t>(i) * 16, 16);
+        if (!p.active) {
+            p.nloop = static_cast<u32>(d[0]) & 0x7FFFu;
+            p.eop = (d[0] >> 15) & 1u;
+            p.flg = static_cast<u32>(d[0] >> 58) & 3u;
+            p.nreg = static_cast<u32>(d[0] >> 60) & 0xFu;
+            if (!p.nreg) p.nreg = 16;
+            p.regs = d[1];
+            p.loop = p.reg = 0;
+            R.q = 1.0f;
+            if (((d[0] >> 46) & 1u) && p.flg == 0) write_reg(0x00, (d[0] >> 47) & 0x7FFu);
+            p.active = p.nloop != 0;
+            continue;
+        }
+        switch (p.flg) {
+        case 0:
+            write_packed(static_cast<u32>(p.regs >> (p.reg * 4)) & 0xFu, d);
+            if (++p.reg >= p.nreg) {
+                p.reg = 0;
+                if (++p.loop >= p.nloop) p.active = false;
+            }
+            break;
+        case 1:
+            for (int half = 0; half < 2 && p.active; ++half) {
+                const u32 r = static_cast<u32>(p.regs >> (p.reg * 4)) & 0xFu;
+                if (r != 0xE && r != 0xF) write_reg(r, d[half]);  // gs.cpp: REGLIST has no A+D
+                if (++p.reg >= p.nreg) {
+                    p.reg = 0;
+                    if (++p.loop >= p.nloop) p.active = false;
+                }
+            }
+            break;
+        default: {
+            const u32 run = std::min(qwc - i, p.nloop - p.loop);
+            image_data(data + static_cast<std::size_t>(i) * 16, static_cast<std::size_t>(run) * 16);
+            p.loop += run;
+            i += run - 1;
+            if (p.loop >= p.nloop) p.active = false;
+            break;
+        }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------------- the picture
+PrivRegs g_regs{};
+bool g_have_regs = false;
+u64 g_presented = 0;
+LARGE_INTEGER g_freq{};
+double g_busy_ms = 0.0;
+
+struct Shown {
+    bool ok = false;
+    u32 fbp = 0, fbw = 0, psm = 0, dbx = 0, dby = 0, w = 0, h = 0;
+    bool halved = false;
+};
+Shown shown() {
+    Shown s;
+    const PrivRegs &r = g_regs;
+    const int circuit = (r.pmode & 2u) ? 1 : (r.pmode & 1u) ? 0 : -1;
+    if (circuit < 0 || !g_have_regs) return s;
+    const u64 fb = circuit ? r.dispfb2 : r.dispfb1, disp = circuit ? r.display2 : r.display1;
+    s.fbp = (static_cast<u32>(fb) & 0x1FFu) * 32, s.fbw = static_cast<u32>(fb >> 9) & 0x3Fu, s.psm = static_cast<u32>(fb >> 15) & 0x1Fu;
+    s.dbx = static_cast<u32>(fb >> 32) & 0x7FFu, s.dby = static_cast<u32>(fb >> 43) & 0x7FFu;
+    const u32 magh = (static_cast<u32>(disp >> 23) & 0xFu) + 1;
+    s.w = ((static_cast<u32>(disp >> 32) & 0xFFFu) + 1) / magh;
+    s.h = picture_lines(disp, r.smode2);
+    s.halved = (r.smode2 & 3u) == 3u;
+    s.ok = s.w && s.h && s.w <= 2048 && s.h <= 2048;
+    return s;
+}
+
+// As gs.cpp's display(), from graphics memory. The second read circuit's rectangle over the first (DisplayOverlay) is not merged.
+bool picture(std::vector<u32> &rgba, u32 &width, u32 &height) {
+    flush_batch();
+    const Shown s = shown();
+    if (!s.ok) return false;
+    width = s.w, height = s.h;
+    const u32 rows = s.halved ? (s.h + 1) / 2 : s.h;
+    u32 a, b;
+    rect_bytes(storage_psm(s.psm), s.fbp, s.fbw, s.dbx, s.dby, s.w, rows, a, b);
+    sync_bytes(a, b);
+    rgba.resize(static_cast<std::size_t>(width) * height);
+    for (u32 y = 0; y < height; ++y)
+        for (u32 x = 0; x < width; ++x) {
+            u32 c = read_pixel(s.psm, s.fbp, s.fbw, s.dbx + x, s.dby + (s.halved ? y / 2 : y));
+            if (s.psm == PSMCT16 || s.psm == PSMCT16S) c = ((c & 0x1Fu) << 3) | ((c & 0x3E0u) << 6) | ((c & 0x7C00u) << 9);
+            rgba[static_cast<std::size_t>(y) * width + x] = c | 0xFF000000u;
+        }
+    return true;
+}
+
+void present() {
+    if (!g_swap || !g_back) return;
+    const Shown s = shown();
+    const float clear[4] = {0, 0, 0, 1};
+    g_ctx->ClearRenderTargetView(g_back, clear);
+    if (s.ok) {
+        ID3D11ShaderResourceView *srv = nullptr;
+        float u0 = 0, v0 = 0, u1 = 0, v1 = 0;
+        const int layout = color_layout(s.psm);
+        Target *t = g_opt.direct ? find_target(false, s.fbp, s.fbw, layout) : nullptr;
+        const u32 src_rows = s.halved ? (s.h + 1) / 2 : s.h;
+        if (t) {
+            const s32 rh = static_cast<s32>(t->row_height());
+            const u64 rows = row_mask(static_cast<s32>(s.dby) / rh, static_cast<s32>(s.dby + src_rows - 1) / rh) & row_mask(0, static_cast<s32>(t->rows()) - 1);
+            load_rows(*t, rows);
+            srv = t->srv;
+            u0 = static_cast<float>(s.dbx), v0 = static_cast<float>(s.dby), u1 = u0 + static_cast<float>(s.w), v1 = v0 + static_cast<float>(src_rows);
+        } else {
+            static std::vector<u32> pixels;
+            u32 w = 0, h = 0;
+            if (picture(pixels, w, h)) {
+                if (!g_pic_tex || g_pic_w != w || g_pic_h != h) {
+                    release(g_pic_srv), release(g_pic_tex);
+                    g_pic_tex = make_texture(w, h, DXGI_FORMAT_R8G8B8A8_UNORM, D3D11_BIND_SHADER_RESOURCE);
+                    if (g_pic_tex) g_dev->CreateShaderResourceView(g_pic_tex, nullptr, &g_pic_srv);
+                    g_pic_w = w, g_pic_h = h;
+                }
+                if (g_pic_tex) g_ctx->UpdateSubresource(g_pic_tex, 0, nullptr, pixels.data(), w * 4, 0);
+                srv = g_pic_srv;
+                u1 = static_cast<float>(w), v1 = static_cast<float>(h);
+            }
+        }
+        if (srv) {
+            // the picture in the window at 4:3 (16:9 when wide), bars around it
+            const float aspect = g_wide ? 16.0f / 9.0f : 4.0f / 3.0f;
+            float sx = 1.0f, sy = 1.0f;
+            const float win = static_cast<float>(g_win_w) / static_cast<float>(std::max(g_win_h, 1u));
+            if (win > aspect) sx = aspect / win;
+            else sy = win / aspect;
+            const QuadConst qc{{-sx, sy, sx, -sy}, {u0, v0, u1, v1}};
+            quad_pass(g_back, nullptr, g_win_w, g_win_h, g_ps_show, srv, qc, g_blend_off, g_ds_off);
+        }
+    }
+    if (g_overlay_srv) {
+        const float l = -1.0f + 2.0f * static_cast<float>(g_overlay_x) / static_cast<float>(g_win_w), t = 1.0f - 2.0f * static_cast<float>(g_overlay_y) / static_cast<float>(g_win_h);
+        const QuadConst qc{{l, t, l + 2.0f * static_cast<float>(g_overlay_w) / static_cast<float>(g_win_w), t - 2.0f * static_cast<float>(g_overlay_h) / static_cast<float>(g_win_h)},
+                           {0, 0, static_cast<float>(g_overlay_w), static_cast<float>(g_overlay_h)}};
+        quad_pass(g_back, nullptr, g_win_w, g_win_h, g_ps_overlay, g_overlay_srv, qc, g_blend_over, g_ds_off);
+    }
+    g_swap->Present(0, 0);
+    ++g_presented;
+}
+
+void print_stats(const char *when) {
+    const Counters &n = g_n;
+    const auto u = [](u64 v) { return static_cast<unsigned long long>(v); };
+    std::fprintf(stderr,
+                 "[native] %s frame %llu: batches %llu draws %llu prims %llu | read back %llu (%llu px) loaded %llu (%llu px) dead rows %llu clears %llu | textures made %llu (%llu px) hits %llu "
+                 "direct %llu self %llu | uploads %llu (%llu px) downloads %llu | shader-blend batches %llu (%llu not one by one) two-pass %llu factor over 1 %llu unsupported %llu | lines %llu points %llu | "
+                 "targets %zu textures %zu\n",
+                 when, u(g_frame), u(n.batches), u(n.draws), u(n.prims), u(n.readbacks), u(n.readback_pixels), u(n.loads), u(n.load_pixels), u(n.dead_rows), u(n.clears), u(n.decodes),
+                 u(n.decode_pixels), u(n.tex_hits), u(n.direct), u(n.feedback), u(n.uploads), u(n.upload_pixels), u(n.downloads), u(n.sw_batches), u(n.sw_inexact), u(n.two_pass), u(n.over_batches), u(n.unsupported),
+                 u(g_lines), u(g_points), g_targets.size(), g_textures.size());
+    if (std::strcmp(when, "at")) {
+        std::vector<std::pair<u32, std::pair<u64, u64>>> use(g_blend_use.begin(), g_blend_use.end());
+        std::sort(use.begin(), use.end(), [](const auto &x, const auto &y) { return x.second.second > y.second.second; });
+        for (const auto &e : use) {
+            const u32 k = e.first;
+            if (k & 0x100u) std::fprintf(stderr, "[native]   no blend      ");
+            else std::fprintf(stderr, "[native]   blend %u%u%u%u fix %02X", k & 3u, (k >> 2) & 3u, (k >> 4) & 3u, (k >> 6) & 3u, k >> 24);
+            std::fprintf(stderr, " frame %s%s%s how %u: %llu batches, %llu primitives\n", ((k >> 16) & 3u) == 2 ? "16" : ((k >> 16) & 3u) == 1 ? "24" : "32", (k >> 20) & 1u ? " rgb-mask" : "",
+                         (k >> 21) & 1u ? " a-mask" : "", (k >> 12) & 15u, u(e.second.first), u(e.second.second));
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------------- the renderer's calls
+struct Busy {
+    LARGE_INTEGER t0;
+    Busy() { QueryPerformanceCounter(&t0); }
+    ~Busy() {
+        LARGE_INTEGER t1;
+        QueryPerformanceCounter(&t1);
+        g_busy_ms += static_cast<double>(t1.QuadPart - t0.QuadPart) * 1000.0 / static_cast<double>(g_freq.QuadPart);
+    }
+};
+
+bool b_open(const BackendOptions &) {
+    read_options();
+    QueryPerformanceFrequency(&g_freq);
+    build_tables();
+    if (!open_device()) return false;
+    reset_batch();
+    std::fprintf(stderr, "[native] Splashdown's Direct3D 11 renderer, 1x%s\n", g_swap ? ", in the window" : "");
+    return true;
+}
+
+void b_transfer(int path, const u8 *data, u32 qwc) {
+    Busy busy;
+    gif_transfer(path, data, qwc);
+}
+void b_end_packet(int path) { g_paths[path & 3] = Path{}; }
+void b_gif_reset() {
+    for (Path &p : g_paths) p = Path{};
+}
+
+void b_reset(bool power_on) {
+    flush_batch();
+    if (power_on) {
+        for (auto &t : g_targets) t->have = t->dirty = 0;
+        std::memset(g_mem, 0, kMemorySize);
+        touch_bytes(0, kMemorySize);
+        R = Regs{};
+        std::memset(g_clut, 0, sizeof g_clut);
+        g_clut_cbp[0] = g_clut_cbp[1] = ~0u;
+        g_clut_hash = 0;
+        g_clut_key = ClutKey{};
+        g_xfer = Transfer{};
+    } else {
+        // through CSR: the drawing environment too (gs.cpp, soft_reset)
+        std::memset(static_cast<void *>(&R), 0, sizeof R);
+    }
+    g_qn = 0;
+}
+
+void b_vsync(const PrivRegs &regs) {
+    Busy busy;
+    flush_batch();
+    g_regs = regs, g_have_regs = true;
+    present();
+    ++g_frame;
+    age_textures();
+    // a buffer nothing drew into for a while gives its memory back
+    if (g_frame % 64 == 0)
+        for (std::size_t i = 0; i < g_targets.size();) {
+            Target &t = *g_targets[i];
+            if (g_frame - t.used > 300) {
+                flush_rows(t, t.dirty);
+                free_target(t);
+                g_targets.erase(g_targets.begin() + static_cast<std::ptrdiff_t>(i));
+                g_bound.valid = false;
+            } else ++i;
+        }
+    if (g_opt.stats && g_frame % 600 == 0) print_stats("at");
+}
+
+void b_read_image(u8 *data, u32 qwords) {
+    Busy busy;
+    read_image(data, qwords);
+}
+
+bool b_trip_save(u32, u64, u64, u64, u32) { return false; }
+bool b_trip_restore(u32, int, u32) { return false; }
+bool b_trip_read(u32, u8 *, u32) { return false; }
+void b_transfer_registers(u64 &buf, u64 &pos, u64 &reg) { buf = R.bitbltbuf, pos = R.trxpos, reg = R.trxreg; }
+
+bool b_picture(std::vector<u32> &rgba, u32 &width, u32 &height) {
+    Busy busy;
+    return picture(rgba, width, height);
+}
+
+bool b_set_window(int kind, void *, u64, void *surface, u32 width, u32 height) {
+    if (kind != 3 || !surface) return false;
+    g_hwnd = static_cast<HWND>(surface);
+    g_win_w = std::max(width, 1u), g_win_h = std::max(height, 1u);
+    return true;
+}
+
+void b_resize_window(u32 width, u32 height) {
+    if (!g_swap || !width || !height || (width == g_win_w && height == g_win_h)) return;
+    g_bound.valid = false;
+    ID3D11RenderTargetView *none = nullptr;
+    g_ctx->OMSetRenderTargets(1, &none, nullptr);
+    release(g_back);
+    g_swap->ResizeBuffers(0, width, height, DXGI_FORMAT_UNKNOWN, 0);
+    g_win_w = width, g_win_h = height;
+    make_back();
+}
+
+void b_present_again() { present(); }
+
+void b_overlay(const u32 *rgba, u32 width, u32 height, u32 x, u32 y) {
+    if (!g_dev) return;
+    if (!rgba || !width || !height) {
+        release(g_overlay_srv), release(g_overlay_tex);
+        return;
+    }
+    if (!g_overlay_tex || g_overlay_w != width || g_overlay_h != height) {
+        release(g_overlay_srv), release(g_overlay_tex);
+        g_overlay_tex = make_texture(width, height, DXGI_FORMAT_R8G8B8A8_UNORM, D3D11_BIND_SHADER_RESOURCE);
+        if (g_overlay_tex) g_dev->CreateShaderResourceView(g_overlay_tex, nullptr, &g_overlay_srv);
+        g_overlay_w = width, g_overlay_h = height;
+    }
+    if (g_overlay_tex) g_ctx->UpdateSubresource(g_overlay_tex, 0, nullptr, rgba, width * 4, 0);
+    g_overlay_x = x, g_overlay_y = y;
+}
+
+u32 b_set_scale(u32) { return 1; }
+void b_set_widescreen(bool wide) { g_wide = wide; }
+void b_wait_idle() {
+    flush_batch();
+    if (g_ctx) g_ctx->Flush();
+}
+
+void b_load(const State &state, const u8 *mem, const Extras &extras) {
+    reset_batch();
+    for (auto &t : g_targets) t->have = t->dirty = 0;
+    if (mem != g_mem) std::memcpy(g_mem, mem, kMemorySize);
+    touch_bytes(0, kMemorySize);
+    R.prim = state.prim, R.prmode = state.prmode, R.prmodecont = state.prmodecont, R.rgbaq = state.rgbaq, R.st = state.st, R.uv = state.uv, R.fog = state.fog;
+    R.texclut = state.texclut, R.scanmsk = state.scanmsk, R.texa = state.texa, R.fogcol = state.fogcol, R.dimx = state.dimx, R.dthe = state.dthe, R.colclamp = state.colclamp;
+    R.pabe = state.pabe, R.bitbltbuf = state.bitbltbuf, R.trxpos = state.trxpos, R.trxreg = state.trxreg, R.trxdir = state.trxdir;
+    R.ctx[0] = state.ctx[0], R.ctx[1] = state.ctx[1];
+    R.q = state.q;
+    g_qn = std::clamp(state.count, 0, 3);
+    for (int i = 0; i < g_qn; ++i) {
+        const Vertex &v = state.queue[i];
+        g_q[i] = QueuedVertex{static_cast<s32>(v.x), static_cast<s32>(v.y), v.z, static_cast<u32>(v.r) | (static_cast<u32>(v.g) << 8) | (static_cast<u32>(v.b) << 16) | (static_cast<u32>(v.a) << 24),
+                              v.s, v.t, v.q, v.u, v.v, v.f};
+    }
+    g_clut_key = ClutKey{};
+    g_clut_cbp[0] = extras.clut_cbp[0], g_clut_cbp[1] = extras.clut_cbp[1];
+    if (extras.clut) {
+        std::memcpy(g_clut, state.clut, sizeof g_clut);
+        g_clut_hash = hash_bytes(reinterpret_cast<const u8 *>(g_clut), sizeof g_clut, 0xC1);
+    } else {
+        // the colours the chip had are not in the state: those the last TEX0 names, read again
+        const u32 cbp[2] = {g_clut_cbp[0], g_clut_cbp[1]};
+        const u64 tex0 = R.ctx[(eff_prim() >> 9) & 1u].tex0;
+        load_clut((tex0 & ~(7ull << 61)) | (1ull << 61));
+        g_clut_cbp[0] = cbp[0], g_clut_cbp[1] = cbp[1];
+    }
+    g_xfer = Transfer{};
+    g_xfer.active = extras.transfer;
+    g_xfer.x = extras.x, g_xfer.y = extras.y, g_xfer.part_bytes = extras.part_bytes;
+    std::memcpy(g_xfer.part, extras.part, 4);
+}
+
+bool b_save(State &state, u8 *mem, Extras &extras) {
+    flush_batch();
+    sync_all();
+    if (mem != g_mem) std::memcpy(mem, g_mem, kMemorySize);
+    state.prim = R.prim, state.prmode = R.prmode, state.prmodecont = R.prmodecont, state.rgbaq = R.rgbaq, state.st = R.st, state.uv = R.uv, state.fog = R.fog;
+    state.texclut = R.texclut, state.scanmsk = R.scanmsk, state.texa = R.texa, state.fogcol = R.fogcol, state.dimx = R.dimx, state.dthe = R.dthe, state.colclamp = R.colclamp;
+    state.pabe = R.pabe, state.bitbltbuf = R.bitbltbuf, state.trxpos = R.trxpos, state.trxreg = R.trxreg, state.trxdir = R.trxdir;
+    state.ctx[0] = R.ctx[0], state.ctx[1] = R.ctx[1];
+    state.q = R.q;
+    state.count = g_qn;
+    for (int i = 0; i < g_qn; ++i) {
+        const QueuedVertex &q = g_q[i];
+        Vertex &v = state.queue[i];
+        v.x = static_cast<u32>(q.x), v.y = static_cast<u32>(q.y), v.z = q.z;
+        v.r = static_cast<u8>(q.rgba), v.g = static_cast<u8>(q.rgba >> 8), v.b = static_cast<u8>(q.rgba >> 16), v.a = static_cast<u8>(q.rgba >> 24);
+        v.q = q.q, v.s = q.s, v.t = q.t, v.u = q.u, v.v = q.v, v.f = q.f;
+    }
+    std::memcpy(state.clut, g_clut, sizeof g_clut);
+    extras = Extras{};
+    extras.clut = true;
+    extras.clut_cbp[0] = g_clut_cbp[0], extras.clut_cbp[1] = g_clut_cbp[1];
+    extras.transfer = g_xfer.active;
+    extras.x = g_xfer.x, extras.y = g_xfer.y, extras.part_bytes = g_xfer.part_bytes;
+    std::memcpy(extras.part, g_xfer.part, 4);
+    return true;
+}
+
+void b_load_paths(const PathState (&paths)[4]) {
+    for (int i = 0; i < 4; ++i) {
+        Path &p = g_paths[i];
+        p = Path{};
+        const u64 tag = paths[i].tag[0];
+        const u32 left = static_cast<u32>(tag) & 0x7FFFu;
+        if (!left) continue;
+        p.active = true;
+        p.nloop = left, p.loop = 0;
+        p.eop = (tag >> 15) & 1u;
+        p.flg = static_cast<u32>(tag >> 58) & 3u;
+        p.nreg = static_cast<u32>(tag >> 60) & 0xFu;
+        if (!p.nreg) p.nreg = 16;
+        p.regs = paths[i].tag[1];
+        p.reg = paths[i].reg;
+    }
+}
+
+BackendStats b_stats() {
+    BackendStats s;
+    static double last = 0.0;
+    s.chip_ms = g_busy_ms - last;
+    last = g_busy_ms;
+    s.draws = g_n.draws, s.reads = g_n.downloads;
+    return s;
+}
+double b_busy_ms() { return g_busy_ms; }
+
+void b_close() {
+    if (!g_dev) return;
+    if (g_opt.stats) print_stats("end,");
+    drop_targets();
+    drop_textures();
+    if (g_ctx) g_ctx->ClearState();
+    release(g_back), release(g_swap);
+}
+
+const Backend kBackend = {
+    "native",       b_open,       b_transfer,      b_end_packet,     b_gif_reset, b_reset,     b_vsync,          b_read_image, b_trip_save, b_trip_restore, b_trip_read, b_transfer_registers,
+    b_picture,      b_set_window, b_resize_window, b_present_again,  b_overlay,   1,           b_set_scale,      b_set_widescreen, b_wait_idle, b_load,     b_save,      b_load_paths,
+    b_stats,        b_busy_ms,    b_close,
+};
+
+}
+
+const Backend &backend() { return kBackend; }
+Counters counters() { return counters_now(); }
+
+}

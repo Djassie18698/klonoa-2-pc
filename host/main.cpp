@@ -9,6 +9,12 @@
 #include "ps2/iop_live.hpp"
 #include "ps2/vu_live.hpp"
 #include "switch_file.hpp"
+#ifdef PS2_GS_NATIVE
+#include "../runtime/src/gs/backend.hpp"
+#include "../runtime/src/gs/native/native_backend.hpp"
+#include <cstdlib>
+#include <cstring>
+#endif
 #ifdef PS2_GS_PCSX2
 #include "../runtime/src/gs/backend.hpp"
 #include "../runtime/src/gs/pcsx2/pcsx2_gs.hpp"
@@ -765,9 +771,18 @@ int main(int argc, char **argv) {
     start_card_helper();
 #endif
     ps2::crash::enter_thread(ps2::crash::Thread::Main);
-#ifdef PS2_GS_PCSX2
-    ps2::gs::offer(ps2::gs::pcsx2::backend());  // PS2_GS=pcsx2 takes it
+    bool native_gs = false;
+#ifdef PS2_GS_NATIVE
+    // PS2_GS=native: the game's own Direct3D 11 renderer (runtime/src/gs/native). One renderer can be offered, so it takes PCSX2's place then.
+    if (const char *gs = std::getenv("PS2_GS"); gs && std::strcmp(gs, "native") == 0) {
+        ps2::gs::offer(ps2::gs::native::backend());
+        native_gs = true;
+    }
 #endif
+#ifdef PS2_GS_PCSX2
+    if (!native_gs) ps2::gs::offer(ps2::gs::pcsx2::backend());  // PS2_GS=pcsx2 takes it
+#endif
+    (void)native_gs;
 #ifdef _WIN32
     // The runtime uses short SDL/condition-variable waits; request 1 ms timer granularity for Windows pacing.
     timeBeginPeriod(1);
