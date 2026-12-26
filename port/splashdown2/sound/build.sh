@@ -4,7 +4,7 @@
 #   sh build.sh [output folder]      (default: build/sd2snd-tools of this source tree)
 set -e
 HERE=$(cd "$(dirname "$0")" && pwd)
-P=/i/Recomps/ps2-native-recomp/tools/portable
+P="$HERE/../../../tools/portable"
 export PATH="$P/llvm-mingw/bin:$PATH"
 OUT=${1:-$HERE/../../../build/sd2snd-tools}
 mkdir -p "$OUT"
