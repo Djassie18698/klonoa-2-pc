@@ -13,7 +13,7 @@
 // The queue and the sound ring have the sizes of the game's, and are filled packet by packet as it does, so the sound starts at the same
 // picture. Everything the game reads of its objects is written as its own code would.
 //
-// PS2_NATIVE=film            on
+// PS2_NATIVE=film            on (the default)
 // PS2_NATIVE=-film (or 0)    off: the game's player, libmpeg and the emulated IPU
 // PS2_NATIVE=film=compare    the game's player plays, and every picture it makes is compared with the native decoder's
 // PS2_NATIVE_FILM_PLAY=<name>  for tests: every film the game opens is this one instead, e.g. UI\NTSC\CREDITS.PSS (on and compare)
@@ -575,7 +575,7 @@ constexpr native::Hook kHooks[] = {
     {0x0038A4E0u, mpeg_reset, "sceMpegReset"},
 };
 
-constexpr native::Group kGroup = {"film", "Splashdown: Rides Gone Wild, SLUS-20686", false, kChecks, std::size(kChecks), kHooks, std::size(kHooks), start};
+constexpr native::Group kGroup = {"film", "Splashdown: Rides Gone Wild, SLUS-20686", true, kChecks, std::size(kChecks), kHooks, std::size(kHooks), start};
 const native::Register g_register(kGroup);
 
 constexpr native::StateHooks kState = {"film", state_save, state_load, state_checkpoint};
