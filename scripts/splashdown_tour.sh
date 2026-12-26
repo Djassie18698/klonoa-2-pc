@@ -1,13 +1,15 @@
 #!/usr/bin/env bash
 # A tour of the game by itself, for the build (scripts/splashdown.sh runs it after port.sh built the port once):
-#   bash scripts/splashdown_tour.sh <image or games/splashdown2/disc.iso>
+#   bash scripts/splashdown_tour.sh <image or games/splashdown2/disc.iso>          the first 40 seconds of eight events
+#   bash scripts/splashdown_tour.sh <image or games/splashdown2/disc.iso> laps     a whole lap of five worlds, for the rest;
+# the laps come after a build with what the first tour found: with that interpreted they would take a quarter of an hour.
 # port.sh's own exploring sees one race. Every other course brings vector programs of its own; a program that was not
 # compiled in is interpreted, which costs speed, until the player's own PC compiles it (and that needs a compiler).
 # So this unlocks everything with the game's own cheat code, starts the courses that between them were found to use
 # every program the whole game was seen to use, and lets the port's driver (PS2_AUTOPILOT) ride for a while.
 # The programs land in games/splashdown2/vu1, code that was missing in games/splashdown2/entries.txt; nothing else of
 # the game folder is touched: the card and the save folder of the tour are its own.
-# It takes about 7 minutes with four runs at a time. A tour that fails costs speed, not the build: this ends with 0 whenever the port itself is there.
+# They take about 7 and 6 minutes with four runs at a time. A tour that fails costs speed, not the build: this ends with 0 whenever the port itself is there.
 # SPLASHDOWN_TOUR_JOBS=<n>: runs at the same time (else a quarter of the processors, 1 to 4).
 set -uo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -28,7 +30,7 @@ work=build/splashdown-tour; rm -rf "$work"; mkdir -p "$work" "$game/vu1" "$game/
 play() {
   local name=$1 frames=$2; shift 2
   mkdir -p "$work/$name/shots"
-  PS2_VU1_NATIVE=0 PS2_NATIVE="$loader" PS2_NATIVE_DISC="$files" PS2_NATIVE_SAVES="$work/$name/saves" PS2_VU_RECORD="$game/vu1" PS2_VU0_RECORD="$game/vu0" "$run" "$elf" --disc "$image" \
+  PS2_THREADS=1 PS2_VU1_NATIVE=0 PS2_NATIVE="$loader" PS2_NATIVE_DISC="$files" PS2_NATIVE_SAVES="$work/$name/saves" PS2_VU_RECORD="$game/vu1" PS2_VU0_RECORD="$game/vu0" "$run" "$elf" --disc "$image" \
     --memcard "$work/$name/card.ps2" --misses "$work/$name/misses.txt" --widescreen "${patches[@]}" --no-record --frames "$frames" "$@" \
     --frames-dir "$work/$name/shots" --frame-every 300 > "$work/$name/log.txt" 2>&1 || echo "[tour] $name ended early, see $work/$name/log.txt"
 }
@@ -70,14 +72,22 @@ if [ -z "$jobs" ]; then
   jobs=$(( $(nproc 2>/dev/null || echo 4) / 4 )); [ "$jobs" -ge 1 ] || jobs=1; [ "$jobs" -le 4 ] || jobs=4
 fi
 next() { while [ "$(jobs -rp | wc -l)" -ge "$jobs" ]; do wait -n; done; }
-next; course polar ddrr 2400 &
-next; course downtown ddrrrr 2400 &
-next; versus &
-next; course goldrush ddrrrrrr 2400 &
-next; course venetian ddrrrrrrr 2400 &
-next; course dino ddr 2400 &
-next; course depthcharge drdrrrrrrrr 2400 &
-next; course technical rrrdr 2400 &
+if [ "${2:-}" = laps ]; then
+  next; course polar ddrr 8700 &
+  next; course downtown ddrrrr 8700 &
+  next; course goldrush ddrrrrrr 8700 &
+  next; course venetian ddrrrrrrr 8700 &
+  next; course dino ddr 8700 &
+else
+  next; course polar ddrr 2400 &
+  next; course downtown ddrrrr 2400 &
+  next; versus &
+  next; course goldrush ddrrrrrr 2400 &
+  next; course venetian ddrrrrrrr 2400 &
+  next; course dino ddr 2400 &
+  next; course depthcharge drdrrrrrrrr 2400 &
+  next; course technical rrrdr 2400 &
+fi
 wait
 
 # entry points of code that was not translated: port.sh takes them from the list the next time it translates

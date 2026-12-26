@@ -64,13 +64,18 @@ step "5/6 taking the disc's files out for the native file loader"
 image="$iso"; [ -f "$game/disc.iso" ] && image="$game/disc.iso"
 if [ -d "$game/files/layer0" ]; then echo "already there"; else "$py" scripts/extract_disc.py extract "$image" "$game/files" | tail -2; fi
 
-step "6/6 a tour of the other courses, to build in what they need (about 7 minutes; SPLASHDOWN_TOUR=0 skips it)"
+step "6/6 a tour of the other courses, to build in what they need (about 15 minutes; SPLASHDOWN_TOUR=0 skips it)"
 # One race is not the game: the other courses, the stadiums and the split screen bring over a hundred vector programs more.
 # The tour rides a few events that have them all between them, then what it found is built in.
 if [ "${SPLASHDOWN_TOUR:-1}" = 0 ]; then
   echo "skipped"
-elif bash scripts/splashdown_tour.sh "$iso"; then
-  PS2_NATIVE=-files bash scripts/port.sh "$name" "$iso" --native-only --widescreen "${pnach[@]}" --no-explore
+else
+  # twice: the start of eight events, then, with that built in, whole laps of the worlds for what comes later on a course
+  for part in start laps; do
+    if bash scripts/splashdown_tour.sh "$iso" "$part"; then
+      PS2_NATIVE=-files bash scripts/port.sh "$name" "$iso" --native-only --widescreen "${pnach[@]}" --no-explore
+    fi
+  done
 fi
 
 echo
