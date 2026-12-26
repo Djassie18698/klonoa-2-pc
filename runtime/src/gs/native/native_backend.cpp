@@ -129,6 +129,7 @@ u32 g_win_w = 0, g_win_h = 0;
 bool g_wide = false;
 
 ID3D11VertexShader *g_vs = nullptr, *g_vs_quad = nullptr;
+ID3D11PixelShader *g_ps_down = nullptr, *g_ps_up = nullptr;
 ID3D11PixelShader *g_ps = nullptr, *g_ps_shuffle = nullptr, *g_ps_depth_as_colour = nullptr, *g_ps_depth_out = nullptr, *g_ps_depth_in = nullptr, *g_ps_show = nullptr, *g_ps_overlay = nullptr;
 ID3D11InputLayout *g_layout = nullptr;
 ID3D11Buffer *g_vb = nullptr, *g_cb_vs = nullptr, *g_cb_ps = nullptr, *g_cb_quad = nullptr;
@@ -138,10 +139,20 @@ ID3D11BlendState *g_blend_off = nullptr, *g_blend_none = nullptr, *g_blend_over 
 ID3D11DepthStencilState *g_ds_off = nullptr, *g_ds_always = nullptr;
 
 constexpr u32 kMaxSide = 2048;
+// The card's pixels to a GS pixel, each way (PS2_SCALE, the quick menu): every buffer on the card is that much larger. Graphics memory,
+// the bookkeeping (rows, pages) and all coordinates below stay in GS pixels; only what touches a buffer's texture multiplies.
+u32 g_s = 1;
+constexpr u32 kMaxScale = 4;
 ID3D11Texture2D *g_stage_rgba = nullptr, *g_stage_u32 = nullptr;                  // read back from here
 ID3D11Texture2D *g_zscratch = nullptr;                                             // R32_UINT: a depth buffer's rows on the way out or in
 ID3D11RenderTargetView *g_zscratch_rtv = nullptr;
 ID3D11ShaderResourceView *g_zscratch_srv = nullptr;
+ID3D11Texture2D *g_one = nullptr;                                                  // one-to-one pixels on their way to or from a larger buffer
+ID3D11RenderTargetView *g_one_rtv = nullptr;
+ID3D11ShaderResourceView *g_one_srv = nullptr;
+ID3D11Texture2D *g_stage_big = nullptr;                                            // the picture at its scale, read back
+u32 g_stage_big_w = 0, g_stage_big_h = 0;
+u32 g_copy_h = 0;                                                                   // GS lines the two copies below have room for
 ID3D11Texture2D *g_dstcopy = nullptr, *g_selfcopy = nullptr;                       // the destination for the shader; a buffer drawn from itself
 ID3D11ShaderResourceView *g_dstcopy_srv = nullptr, *g_selfcopy_srv = nullptr;
 ID3D11Texture2D *g_lut_tex = nullptr;                                              // colour page pixel to depth page pixel at the same bytes
@@ -177,7 +188,7 @@ struct PsConst {
     s32 region[4];
     s32 dimx[4][4];
     s32 mxl, mmag, mmin, lodl;
-    s32 lodk16, levels, pad0, pad1;
+    s32 lodk16, levels, scale, texscale;
 };
 static_assert(sizeof(PsConst) % 16 == 0);
 
@@ -259,6 +270,18 @@ void make_back() {
     }
 }
 
+// The two copies a batch may need (the destination for the shader, a buffer drawn from itself), for buffers up to `lines` GS lines high.
+bool make_copies(u32 lines) {
+    release(g_dstcopy_srv), release(g_selfcopy_srv), release(g_dstcopy), release(g_selfcopy);
+    g_dstcopy = make_texture(1024 * g_s, lines * g_s, DXGI_FORMAT_R8G8B8A8_UNORM, D3D11_BIND_SHADER_RESOURCE);
+    g_selfcopy = make_texture(1024 * g_s, lines * g_s, DXGI_FORMAT_R8G8B8A8_UNORM, D3D11_BIND_SHADER_RESOURCE);
+    if (!g_dstcopy || !g_selfcopy) return false;
+    g_dev->CreateShaderResourceView(g_dstcopy, nullptr, &g_dstcopy_srv);
+    g_dev->CreateShaderResourceView(g_selfcopy, nullptr, &g_selfcopy_srv);
+    g_copy_h = lines;
+    return true;
+}
+
 bool open_device() {
     const D3D_FEATURE_LEVEL want[] = {D3D_FEATURE_LEVEL_11_0};
     D3D_FEATURE_LEVEL got{};
@@ -306,7 +329,7 @@ bool open_device() {
     const struct {
         const char *entry;
         ID3D11PixelShader **to;
-    } pixel[] = {{"ps_main", &g_ps}, {"ps_shuffle", &g_ps_shuffle}, {"ps_depth_as_colour", &g_ps_depth_as_colour}, {"ps_depth_out", &g_ps_depth_out}, {"ps_depth_in", &g_ps_depth_in}, {"ps_show", &g_ps_show}, {"ps_overlay", &g_ps_overlay}};
+    } pixel[] = {{"ps_main", &g_ps}, {"ps_shuffle", &g_ps_shuffle}, {"ps_down", &g_ps_down}, {"ps_up", &g_ps_up}, {"ps_depth_as_colour", &g_ps_depth_as_colour}, {"ps_depth_out", &g_ps_depth_out}, {"ps_depth_in", &g_ps_depth_in}, {"ps_show", &g_ps_show}, {"ps_overlay", &g_ps_overlay}};
     for (const auto &p : pixel) {
         if (!compile(p.entry, "ps_5_0", &b)) return false;
         g_dev->CreatePixelShader(b->GetBufferPointer(), b->GetBufferSize(), nullptr, p.to);
@@ -342,13 +365,12 @@ bool open_device() {
     g_stage_rgba = make_texture(kMaxSide, kMaxSide, DXGI_FORMAT_R8G8B8A8_UNORM, 0, D3D11_USAGE_STAGING, D3D11_CPU_ACCESS_READ);
     g_stage_u32 = make_texture(kMaxSide, kMaxSide, DXGI_FORMAT_R32_UINT, 0, D3D11_USAGE_STAGING, D3D11_CPU_ACCESS_READ);
     g_zscratch = make_texture(kMaxSide, kMaxSide, DXGI_FORMAT_R32_UINT, D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE);
-    g_dstcopy = make_texture(kMaxSide, kMaxSide, DXGI_FORMAT_R8G8B8A8_UNORM, D3D11_BIND_SHADER_RESOURCE);
-    g_selfcopy = make_texture(kMaxSide, kMaxSide, DXGI_FORMAT_R8G8B8A8_UNORM, D3D11_BIND_SHADER_RESOURCE);
-    if (!g_stage_rgba || !g_stage_u32 || !g_zscratch || !g_dstcopy || !g_selfcopy) return false;
+    g_one = make_texture(kMaxSide, kMaxSide, DXGI_FORMAT_R8G8B8A8_UNORM, D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE);
+    if (!g_stage_rgba || !g_stage_u32 || !g_zscratch || !g_one || !make_copies(1024)) return false;
     g_dev->CreateRenderTargetView(g_zscratch, nullptr, &g_zscratch_rtv);
     g_dev->CreateShaderResourceView(g_zscratch, nullptr, &g_zscratch_srv);
-    g_dev->CreateShaderResourceView(g_dstcopy, nullptr, &g_dstcopy_srv);
-    g_dev->CreateShaderResourceView(g_selfcopy, nullptr, &g_selfcopy_srv);
+    g_dev->CreateRenderTargetView(g_one, nullptr, &g_one_rtv);
+    g_dev->CreateShaderResourceView(g_one, nullptr, &g_one_srv);
     return g_vs && g_ps && g_layout && g_vb && g_cb_ps;
 }
 
@@ -582,7 +604,7 @@ bool alloc_target(Target &t, u32 h) {
     free_target(t);
     t.w = bwp(t.bw) * 64, t.h = h;
     if (t.depth) {
-        t.tex = make_texture(t.w, t.h, DXGI_FORMAT_R32_TYPELESS, D3D11_BIND_DEPTH_STENCIL | D3D11_BIND_SHADER_RESOURCE);
+        t.tex = make_texture(t.w * g_s, t.h * g_s, DXGI_FORMAT_R32_TYPELESS, D3D11_BIND_DEPTH_STENCIL | D3D11_BIND_SHADER_RESOURCE);
         if (!t.tex) return false;
         D3D11_DEPTH_STENCIL_VIEW_DESC dv{};
         dv.Format = DXGI_FORMAT_D32_FLOAT, dv.ViewDimension = D3D11_DSV_DIMENSION_TEXTURE2D;
@@ -591,7 +613,7 @@ bool alloc_target(Target &t, u32 h) {
         sv.Format = DXGI_FORMAT_R32_FLOAT, sv.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D, sv.Texture2D.MipLevels = 1;
         g_dev->CreateShaderResourceView(t.tex, &sv, &t.srv);
     } else {
-        t.tex = make_texture(t.w, t.h, DXGI_FORMAT_R8G8B8A8_UNORM, D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE);
+        t.tex = make_texture(t.w * g_s, t.h * g_s, DXGI_FORMAT_R8G8B8A8_UNORM, D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE);
         if (!t.tex) return false;
         g_dev->CreateRenderTargetView(t.tex, nullptr, &t.rtv);
         g_dev->CreateShaderResourceView(t.tex, nullptr, &t.srv);
@@ -599,10 +621,33 @@ bool alloc_target(Target &t, u32 h) {
     t.have = t.dirty = 0;
     std::memset(t.gone, 0, sizeof t.gone);
     t.stamp = ++g_stamp;
+    if (t.h > g_copy_h) make_copies(kMaxSide), g_bound.valid = false;
     return true;
 }
 
 void map_failed(const char *what) { std::fprintf(stderr, "[native] %s: the card gave no memory\n", what); }
+
+// Lines y0 to y1 of a colour buffer as a texture of one-to-one pixels, at the same place: the buffer itself, or at a larger scale a
+// reduced copy.
+ID3D11Texture2D *one_to_one(const Target &t, u32 y0, u32 y1) {
+    if (g_s == 1) return t.tex;
+    QuadConst qc{{-1.0f, 1.0f - 2.0f * static_cast<float>(y0) / kMaxSide, -1.0f + 2.0f * static_cast<float>(t.w) / kMaxSide, 1.0f - 2.0f * static_cast<float>(y1) / kMaxSide}, {static_cast<float>(g_s), 0, 0, 0}};
+    quad_pass(g_one_rtv, nullptr, kMaxSide, kMaxSide, g_ps_down, t.srv, qc, g_blend_off, g_ds_off);
+    return g_one;
+}
+
+// GS pixels x0..x1, y0..y1 of a colour buffer from `pixels` (one to one, `pitch` of them a line).
+void put_pixels(Target &t, u32 x0, u32 y0, u32 x1, u32 y1, const u32 *pixels, u32 pitch) {
+    const D3D11_BOX box{x0, y0, 0, x1, y1, 1};
+    if (g_s == 1) {
+        g_ctx->UpdateSubresource(t.tex, 0, &box, pixels, pitch * 4, 0);
+        return;
+    }
+    g_ctx->UpdateSubresource(g_one, 0, &box, pixels, pitch * 4, 0);
+    const float fw = static_cast<float>(t.w), fh = static_cast<float>(t.h), l = static_cast<float>(x0), tp = static_cast<float>(y0), r = static_cast<float>(x1), b = static_cast<float>(y1);
+    const QuadConst qc{{-1.0f + 2.0f * l / fw, 1.0f - 2.0f * tp / fh, -1.0f + 2.0f * r / fw, 1.0f - 2.0f * b / fh}, {l, tp, r, b}};
+    quad_pass(t.rtv, nullptr, t.w * g_s, t.h * g_s, g_ps_up, g_one_srv, qc, g_blend_off, g_ds_off);
+}
 
 // Rows of a buffer from the card into graphics memory.
 void flush_rows(Target &t, u64 rows) {
@@ -629,11 +674,11 @@ void flush_rows(Target &t, u64 rows) {
     const D3D11_BOX box{0, y0, 0, t.w, y1, 1};
     if (t.depth) {
         // through a whole-number copy: a depth texture cannot be copied in part
-        QuadConst qc{{-1.0f, 1.0f - 2.0f * static_cast<float>(y0) / kMaxSide, -1.0f + 2.0f * static_cast<float>(t.w) / kMaxSide, 1.0f - 2.0f * static_cast<float>(y1) / kMaxSide}, {0, 0, 0, 0}};
+        QuadConst qc{{-1.0f, 1.0f - 2.0f * static_cast<float>(y0) / kMaxSide, -1.0f + 2.0f * static_cast<float>(t.w) / kMaxSide, 1.0f - 2.0f * static_cast<float>(y1) / kMaxSide}, {static_cast<float>(g_s), 0, 0, 0}};
         quad_pass(g_zscratch_rtv, nullptr, kMaxSide, kMaxSide, g_ps_depth_out, t.srv, qc, g_blend_off, g_ds_off);
         g_ctx->CopySubresourceRegion(stage, 0, 0, 0, 0, g_zscratch, 0, &box);
     } else {
-        g_ctx->CopySubresourceRegion(stage, 0, 0, 0, 0, t.tex, 0, &box);
+        g_ctx->CopySubresourceRegion(stage, 0, 0, 0, 0, one_to_one(t, y0, y1), 0, &box);
     }
     D3D11_MAPPED_SUBRESOURCE m{};
     if (FAILED(g_ctx->Map(stage, 0, D3D11_MAP_READ, 0, &m))) {
@@ -714,13 +759,13 @@ void move_page(Target &t, s32 r, u32 k, Target &from, u32 sx, u32 sy) {
     const u32 rh = t.row_height(), dx = k * 64, dy = static_cast<u32>(r) * rh;
     if (from.depth) {
         const float l = -1.0f + 2.0f * static_cast<float>(dx) / static_cast<float>(t.w), tp = 1.0f - 2.0f * static_cast<float>(dy) / static_cast<float>(t.h);
-        const QuadConst qc{{l, tp, l + 128.0f / static_cast<float>(t.w), tp - 2.0f * static_cast<float>(rh) / static_cast<float>(t.h)}, {static_cast<float>(sx), static_cast<float>(sy), 0, 0}};
-        quad_pass(t.rtv, nullptr, t.w, t.h, g_ps_depth_as_colour, from.srv, qc, g_blend_off, g_ds_off, g_lut_srv);
+        const QuadConst qc{{l, tp, l + 128.0f / static_cast<float>(t.w), tp - 2.0f * static_cast<float>(rh) / static_cast<float>(t.h)}, {static_cast<float>(sx), static_cast<float>(sy), static_cast<float>(g_s), 0}};
+        quad_pass(t.rtv, nullptr, t.w * g_s, t.h * g_s, g_ps_depth_as_colour, from.srv, qc, g_blend_off, g_ds_off, g_lut_srv);
         g_n.converted_pages++;
         return;
     }
-    const D3D11_BOX box{sx, sy, 0, sx + 64, sy + rh, 1};
-    g_ctx->CopySubresourceRegion(t.tex, 0, dx, dy, 0, from.tex, 0, &box);
+    const D3D11_BOX box{sx * g_s, sy * g_s, 0, (sx + 64) * g_s, (sy + rh) * g_s, 1};
+    g_ctx->CopySubresourceRegion(t.tex, 0, dx * g_s, dy * g_s, 0, from.tex, 0, &box);
 }
 
 u64 move_rows(Target &t, u64 rows) {
@@ -774,9 +819,9 @@ void load_page(Target &t, s32 r, u32 k) {
         g_ctx->UpdateSubresource(g_zscratch, 0, &box, g_scratch.data(), 64 * 4, 0);
         const float fw = static_cast<float>(t.w), fh = static_cast<float>(t.h), l = static_cast<float>(x0), tp = static_cast<float>(y0), rt = l + 64.0f, bt = static_cast<float>(y1);
         QuadConst qc{{-1.0f + 2.0f * l / fw, 1.0f - 2.0f * tp / fh, -1.0f + 2.0f * rt / fw, 1.0f - 2.0f * bt / fh}, {l, tp, rt, bt}};
-        quad_pass(nullptr, t.dsv, t.w, t.h, g_ps_depth_in, g_zscratch_srv, qc, g_blend_none, g_ds_always);
+        quad_pass(nullptr, t.dsv, t.w * g_s, t.h * g_s, g_ps_depth_in, g_zscratch_srv, qc, g_blend_none, g_ds_always);
     } else {
-        g_ctx->UpdateSubresource(t.tex, 0, &box, g_scratch.data(), 64 * 4, 0);
+        put_pixels(t, x0, y0, x0 + 64, y1, g_scratch.data(), 64);
     }
 }
 
@@ -844,15 +889,14 @@ void load_rows(Target &t, u64 rows) {
             while (e < r1 && ((rows >> (e + 1)) & 1)) ++e;
             const float top = static_cast<float>(static_cast<u32>(r) * rh), bottom = static_cast<float>(std::min<u32>(static_cast<u32>(e + 1) * rh, t.h));
             QuadConst qc{{-1.0f, 1.0f - 2.0f * top / static_cast<float>(t.h), 1.0f, 1.0f - 2.0f * bottom / static_cast<float>(t.h)}, {0, top, static_cast<float>(t.w), bottom}};
-            quad_pass(nullptr, t.dsv, t.w, t.h, g_ps_depth_in, g_zscratch_srv, qc, g_blend_none, g_ds_always);
+            quad_pass(nullptr, t.dsv, t.w * g_s, t.h * g_s, g_ps_depth_in, g_zscratch_srv, qc, g_blend_none, g_ds_always);
             r = e + 1;
         }
     } else {
         for (s32 r = r0; r <= r1; ++r) {
             if (!((rows >> r) & 1)) continue;
             const u32 top = static_cast<u32>(r) * rh, bottom = std::min<u32>(top + rh, t.h);
-            const D3D11_BOX row{0, top, 0, t.w, bottom, 1};
-            g_ctx->UpdateSubresource(t.tex, 0, &row, g_scratch.data() + static_cast<std::size_t>(top - y0) * t.w, t.w * 4, 0);
+            put_pixels(t, 0, top, t.w, bottom, g_scratch.data() + static_cast<std::size_t>(top - y0) * t.w, t.w);
         }
     }
     t.have |= rows;
@@ -1400,7 +1444,7 @@ bool download_direct(u32 psm, u32 bp, u32 bw, u32 sx, u32 sy, u32 w, u32 h) {
     // all the rows it holds that way around the ones asked for: the next rectangle is likely beside this one
     Timed timed(kTimeBack);
     const D3D11_BOX box{0, y0, 0, t->w, y1, 1};
-    g_ctx->CopySubresourceRegion(g_stage_rgba, 0, 0, 0, 0, t->tex, 0, &box);
+    g_ctx->CopySubresourceRegion(g_stage_rgba, 0, 0, 0, 0, one_to_one(*t, y0, y1), 0, &box);
     D3D11_MAPPED_SUBRESOURCE m{};
     {
         Timed wait(kTimeWait);
@@ -1564,18 +1608,19 @@ void bind_draw(ID3D11RenderTargetView *rtv, ID3D11DepthStencilView *dsv, u32 w, 
         b.rtv = rtv, b.dsv = dsv;
     }
     if (b.vw != w || b.vh != h) {
-        const D3D11_VIEWPORT vp{0, 0, static_cast<float>(w), static_cast<float>(h), 0, 1};
+        const D3D11_VIEWPORT vp{0, 0, static_cast<float>(w * g_s), static_cast<float>(h * g_s), 0, 1};
         g_ctx->RSSetViewports(1, &vp);
         D3D11_MAPPED_SUBRESOURCE m{};
         if (SUCCEEDED(g_ctx->Map(g_cb_vs, 0, D3D11_MAP_WRITE_DISCARD, 0, &m))) {
-            const float scale[4] = {2.0f / static_cast<float>(w), 2.0f / static_cast<float>(h), 0, 0};
+            const float scale[4] = {2.0f / static_cast<float>(w), 2.0f / static_cast<float>(h), 0.5f / static_cast<float>(g_s), 0};
             std::memcpy(m.pData, scale, sizeof scale);
             g_ctx->Unmap(g_cb_vs, 0);
         }
         b.vw = w, b.vh = h;
     }
     if (std::memcmp(b.sc, sc, sizeof b.sc)) {
-        const D3D11_RECT r{sc[0], sc[1], sc[2], sc[3]};
+        const LONG k = static_cast<LONG>(g_s);
+        const D3D11_RECT r{sc[0] * k, sc[1] * k, sc[2] * k, sc[3] * k};
         g_ctx->RSSetScissorRects(1, &r);
         std::memcpy(b.sc, sc, sizeof b.sc);
     }
@@ -1720,7 +1765,7 @@ bool resolve_texture(const Context &c, const Target *drawn, const Target *drawn_
                     if (rows) {
                         s32 r0, r1;
                         rows_span(rows, r0, r1);
-                        const D3D11_BOX box{0, static_cast<UINT>(r0 * rh), 0, t->w, std::min<UINT>(static_cast<UINT>((r1 + 1) * rh), t->h), 1};
+                        const D3D11_BOX box{0, static_cast<UINT>(r0 * rh) * g_s, 0, t->w * g_s, std::min<UINT>(static_cast<UINT>((r1 + 1) * rh), t->h) * g_s, 1};
                         g_ctx->CopySubresourceRegion(g_selfcopy, 0, 0, box.top, 0, t->tex, 0, &box);
                     }
                     out.srv = g_selfcopy_srv;
@@ -1799,13 +1844,14 @@ bool try_shuffle(const Context &c) {
     prepare_rows(*dst, row_mask(0, static_cast<s32>(rows) - 1), 0, true);
     src->used = g_frame;
     const u32 mask16 = ((fbmsk >> 3) & 0x1Fu) | ((fbmsk >> 6) & 0x3E0u) | ((fbmsk >> 9) & 0x7C00u) | ((fbmsk >> 16) & 0x8000u);
-    const D3D11_BOX box{0, 0, 0, width, rows * 32, 1};
+    const D3D11_BOX box{0, 0, 0, width * g_s, rows * 32 * g_s, 1};
     g_ctx->CopySubresourceRegion(g_dstcopy, 0, 0, 0, 0, dst->tex, 0, &box);
     PsConst pc{};
+    pc.scale = static_cast<s32>(g_s);
     pc.fbmask = mask16;
     pc.tw = static_cast<s32>(fbw), pc.th = static_cast<s32>(src->bw);
     const QuadConst qc{{-1.0f, 1.0f, -1.0f + 2.0f * static_cast<float>(width) / static_cast<float>(dst->w), 1.0f - 2.0f * static_cast<float>(rows * 32) / static_cast<float>(dst->h)}, {0, 0, 0, 0}};
-    quad_pass(dst->rtv, nullptr, dst->w, dst->h, g_ps_shuffle, src->srv, qc, g_blend_off, g_ds_off, g_dstcopy_srv, &pc);
+    quad_pass(dst->rtv, nullptr, dst->w * g_s, dst->h * g_s, g_ps_shuffle, src->srv, qc, g_blend_off, g_ds_off, g_dstcopy_srv, &pc);
     g_n.shuffles++;
     NLOG("shuffle %X from %X bw %u, %u rows, mask %04X", fbp, tbp, src->bw, rows, mask16);
     return true;
@@ -1813,6 +1859,20 @@ bool try_shuffle(const Context &c) {
 
 void draw_batch() {
     if (g_xskip == 2) return;
+    {
+        // experiment: PS2_NATIVE_XRANGE=a:b leaves out batches a to b (counted from the start), and says what each was with a third number
+        static long lo = -1, hi = -1, say = 0, n = 0;
+        if (lo == -1) lo = -2, std::sscanf(os::env("PS2_NATIVE_XRANGE").c_str(), "%ld:%ld:%ld", &lo, &hi, &say);
+        ++n;
+        if (lo >= 0 && n >= lo && n <= hi) {
+            if (say) {
+                const Context &c = R.ctx[(eff_prim() >> 9) & 1u];
+                std::fprintf(stderr, "[native] batch %ld: prim %X frame %llX zbuf %llX test %llX alpha %llX tex0 %llX, %u vertices\n", n, eff_prim(), static_cast<unsigned long long>(c.frame), static_cast<unsigned long long>(c.zbuf),
+                             static_cast<unsigned long long>(c.test), static_cast<unsigned long long>(c.alpha), static_cast<unsigned long long>(c.tex0), static_cast<unsigned>(g_bv.size()));
+            }
+            return;
+        }
+    }
     finish_bounds();
     const u32 attr = eff_prim();
     const Context &c = R.ctx[(attr >> 9) & 1u];
@@ -2004,6 +2064,7 @@ void draw_batch() {
     pc.lodl = static_cast<s32>((c.tex1 >> 19) & 3u);
     pc.lodk16 = static_cast<s32>(static_cast<u32>(c.tex1 >> 32) << 20) >> 20;
     pc.levels = static_cast<s32>(tex.levels);
+    pc.scale = static_cast<s32>(g_s), pc.texscale = tex.kind ? static_cast<s32>(g_s) : 1;
     {
         const bool min_linear = pc.mmin == 1 || pc.mmin >= 4;
         const bool mip = pc.mmag != static_cast<s32>(min_linear) || (pc.mxl > 0 && pc.mmin >= 2);
@@ -2052,14 +2113,14 @@ void draw_batch() {
                     const s32 bx0 = std::max(static_cast<s32>(std::ceil(std::max(px0, -4096.0f))), sc[0]), bx1 = std::min(static_cast<s32>(std::ceil(std::min(px1, 8192.0f))), sc[2]);
                     const s32 by0 = std::max(static_cast<s32>(std::ceil(std::max(py0, -4096.0f))), sc[1]), by1 = std::min(static_cast<s32>(std::ceil(std::min(py1, 8192.0f))), sc[3]);
                     if (bx0 >= bx1 || by0 >= by1) continue;
-                    const D3D11_BOX box{static_cast<UINT>(bx0), static_cast<UINT>(by0), 0, static_cast<UINT>(bx1), static_cast<UINT>(by1), 1};
+                    const D3D11_BOX box{static_cast<UINT>(bx0) * g_s, static_cast<UINT>(by0) * g_s, 0, static_cast<UINT>(bx1) * g_s, static_cast<UINT>(by1) * g_s, 1};
                     g_ctx->CopySubresourceRegion(g_dstcopy, 0, box.left, box.top, 0, tc->tex, 0, &box);
                     g_ctx->Draw(g_bvpp, first + k * g_bvpp);
                     g_n.draws++;
                 }
             } else {
                 g_n.sw_inexact++;
-                const D3D11_BOX box{static_cast<UINT>(std::max(x0, sc[0])), static_cast<UINT>(std::max(y0, sc[1])), 0, static_cast<UINT>(std::min(x1, sc[2])), static_cast<UINT>(std::min(y1, sc[3])), 1};
+                const D3D11_BOX box{static_cast<UINT>(std::max(x0, sc[0])) * g_s, static_cast<UINT>(std::max(y0, sc[1])) * g_s, 0, static_cast<UINT>(std::min(x1, sc[2])) * g_s, static_cast<UINT>(std::min(y1, sc[3])) * g_s, 1};
                 if (box.left < box.right && box.top < box.bottom) {
                     g_ctx->CopySubresourceRegion(g_dstcopy, 0, box.left, box.top, 0, tc->tex, 0, &box);
                     g_ctx->Draw(count, first);
@@ -2103,7 +2164,7 @@ void draw_batch() {
             pc.blend = 5;
             pc.fbmask = (mask | ps.mask_more) | ~bits_used;
             set_ps_const(pc);
-            const D3D11_BOX box{static_cast<UINT>(std::max(x0, sc[0])), static_cast<UINT>(std::max(y0, sc[1])), 0, static_cast<UINT>(std::min(x1, sc[2])), static_cast<UINT>(std::min(y1, sc[3])), 1};
+            const D3D11_BOX box{static_cast<UINT>(std::max(x0, sc[0])) * g_s, static_cast<UINT>(std::max(y0, sc[1])) * g_s, 0, static_cast<UINT>(std::min(x1, sc[2])) * g_s, static_cast<UINT>(std::min(y1, sc[3])) * g_s, 1};
             if (box.left < box.right && box.top < box.bottom) {
                 bind_draw(rtv, dsv, size_of->w, size_of->h, sc, tex.srv, nullptr, g_blend_off, ds);
                 g_ctx->CopySubresourceRegion(g_dstcopy, 0, box.left, box.top, 0, tc->tex, 0, &box);
@@ -2552,8 +2613,38 @@ bool picture(std::vector<u32> &rgba, u32 &width, u32 &height) {
     flush_batch();
     const Shown s = shown();
     if (!s.ok) return false;
-    width = s.w, height = s.h;
     const u32 rows = s.halved ? (s.h + 1) / 2 : s.h;
+    if (g_s > 1 && g_opt.direct) {
+        // at a larger scale: the buffer's own pixels, straight from the card
+        Target *t = find_target(false, s.fbp, s.fbw, color_layout(s.psm));
+        if (t && s.dbx + s.w <= t->w && s.dby + rows <= t->h) {
+            const s32 rh = static_cast<s32>(t->row_height());
+            load_rows(*t, row_mask(static_cast<s32>(s.dby) / rh, static_cast<s32>(s.dby + rows - 1) / rh) & row_mask(0, static_cast<s32>(t->rows()) - 1));
+            const u32 w = s.w * g_s, h = rows * g_s;
+            if (!g_stage_big || g_stage_big_w < w || g_stage_big_h < h) {
+                release(g_stage_big);
+                g_stage_big_w = std::max(g_stage_big_w, w), g_stage_big_h = std::max(g_stage_big_h, h);
+                g_stage_big = make_texture(g_stage_big_w, g_stage_big_h, DXGI_FORMAT_R8G8B8A8_UNORM, 0, D3D11_USAGE_STAGING, D3D11_CPU_ACCESS_READ);
+            }
+            D3D11_MAPPED_SUBRESOURCE m{};
+            if (g_stage_big) {
+                const D3D11_BOX box{s.dbx * g_s, s.dby * g_s, 0, s.dbx * g_s + w, s.dby * g_s + h, 1};
+                g_ctx->CopySubresourceRegion(g_stage_big, 0, 0, 0, 0, t->tex, 0, &box);
+                if (SUCCEEDED(g_ctx->Map(g_stage_big, 0, D3D11_MAP_READ, 0, &m))) {
+                    width = w, height = s.h * g_s;
+                    rgba.resize(static_cast<std::size_t>(width) * height);
+                    for (u32 y = 0; y < height; ++y) {
+                        const u32 *src = reinterpret_cast<const u32 *>(static_cast<const u8 *>(m.pData) + static_cast<std::size_t>(s.halved ? y / 2 : y) * m.RowPitch);
+                        u32 *dst = rgba.data() + static_cast<std::size_t>(y) * width;
+                        for (u32 x = 0; x < width; ++x) dst[x] = src[x] | 0xFF000000u;
+                    }
+                    g_ctx->Unmap(g_stage_big, 0);
+                    return true;
+                }
+            }
+        }
+    }
+    width = s.w, height = s.h;
     u32 a, b;
     rect_bytes(storage_psm(s.psm), s.fbp, s.fbw, s.dbx, s.dby, s.w, rows, a, b);
     sync_bytes(a, b);
@@ -2588,7 +2679,8 @@ void present() {
             const u64 rows = row_mask(static_cast<s32>(s.dby) / rh, static_cast<s32>(s.dby + src_rows - 1) / rh) & row_mask(0, static_cast<s32>(t->rows()) - 1);
             load_rows(*t, rows);
             srv = t->srv;
-            u0 = static_cast<float>(s.dbx), v0 = static_cast<float>(s.dby), u1 = u0 + static_cast<float>(s.w), v1 = v0 + static_cast<float>(src_rows);
+            const float k = static_cast<float>(g_s);
+            u0 = static_cast<float>(s.dbx) * k, v0 = static_cast<float>(s.dby) * k, u1 = u0 + static_cast<float>(s.w) * k, v1 = v0 + static_cast<float>(src_rows) * k;
         } else {
             static std::vector<u32> pixels;
             u32 w = 0, h = 0;
@@ -2674,8 +2766,9 @@ struct Busy {
     }
 };
 
-bool b_open(const BackendOptions &) {
+bool b_open(const BackendOptions &options) {
     read_options();
+    g_s = std::clamp<u32>(static_cast<u32>(options.scale + 0.5f), 1u, kMaxScale);
     QueryPerformanceFrequency(&g_freq);
     build_tables();
     if (!open_device()) return false;
@@ -2692,7 +2785,7 @@ bool b_open(const BackendOptions &) {
         if (SUCCEEDED(g_dev->CreateTexture2D(&d, &init, &g_lut_tex))) g_dev->CreateShaderResourceView(g_lut_tex, nullptr, &g_lut_srv);
     }
     reset_batch();
-    std::fprintf(stderr, "[native] Splashdown's Direct3D 11 renderer, 1x%s\n", g_swap ? ", in the window" : "");
+    std::fprintf(stderr, "[native] Splashdown's Direct3D 11 renderer, %ux%s\n", g_s, g_swap ? ", in the window" : "");
     return true;
 }
 
@@ -2814,7 +2907,20 @@ void b_overlay(const u32 *rgba, u32 width, u32 height, u32 x, u32 y) {
     g_overlay_x = x, g_overlay_y = y;
 }
 
-u32 b_set_scale(u32) { return 1; }
+// The internal resolution: what the card holds goes back to graphics memory (one to one) and is taken up again at the new size.
+u32 b_set_scale(u32 scale) {
+    scale = std::clamp<u32>(scale, 1u, kMaxScale);
+    if (scale == g_s || !g_dev) return g_s;
+    flush_batch();
+    sync_all();
+    drop_targets();
+    g_s = scale;
+    make_copies(1024);
+    g_bound.valid = false;
+    g_dl = Download{};
+    std::fprintf(stderr, "[native] internal resolution %ux\n", g_s);
+    return g_s;
+}
 void b_set_widescreen(bool wide) { g_wide = wide; }
 void b_wait_idle() {
     flush_batch();
@@ -2921,7 +3027,7 @@ void b_close() {
 
 const Backend kBackend = {
     "native",       b_open,       b_transfer,      b_end_packet,     b_gif_reset, b_reset,     b_vsync,          b_read_image, b_trip_save, b_trip_restore, b_trip_read, b_transfer_registers,
-    b_picture,      b_set_window, b_resize_window, b_present_again,  b_overlay,   1,           b_set_scale,      b_set_widescreen, b_wait_idle, b_load,     b_save,      b_load_paths,
+    b_picture,      b_set_window, b_resize_window, b_present_again,  b_overlay,   kMaxScale,   b_set_scale,      b_set_widescreen, b_wait_idle, b_load,     b_save,      b_load_paths,
     b_stats,        b_busy_ms,    b_close,
 };
 
