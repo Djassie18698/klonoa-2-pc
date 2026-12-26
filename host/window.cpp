@@ -1173,7 +1173,11 @@ void menu_paint(bool show_again = true) {
         g_scale_now = g_scale_next = static_cast<int>(ps2::video_scale());
         quickmenu::Values v;
         v.look = keymap::look_name(g_look);
-        v.renderer = ps2::gs::backend_on() ? "new (PCSX2)" : "classic";
+        {
+            // The other renderer goes by what it is: PCSX2's, or a game's own (PS2_GS=native).
+            const ps2::gs::Backend *b = ps2::gs::g_backend.load(std::memory_order_relaxed);
+            v.renderer = !b ? "classic" : std::string(b->name) == "native" ? "this game's own (native)" : "new (PCSX2)";
+        }
         v.scale_now = g_scale_now;
         v.scale_next = g_scale_next;
         v.scale_locked = false;
@@ -2817,7 +2821,7 @@ int run_window(const std::function<int()> &emulate) {
     g_gpu_present = attach_gpu();
     g_other_renderer = ps2::gs::backend_on();
     if (g_other_renderer) g_scale_now = g_scale_next = static_cast<int>(ps2::video_scale());  // PS2_SCALE can say more than the painter's 4
-    std::fprintf(stderr, "[window] %s\n", !g_gpu_present ? "presenting through SDL" : ps2::gs::backend_on() ? "presented by PCSX2's renderer" : "presenting through WebGPU");
+    std::fprintf(stderr, "[window] %s\n", !g_gpu_present ? "presenting through SDL" : ps2::gs::backend_on() ? "presented by the other renderer" : "presenting through WebGPU");
     if (g_other_renderer && ps2::gs::backend_automatic()) {  // said once, in the title bar, for as long as the start note
         g_notice_text = "No graphics chip for the classic renderer here: PCSX2's draws. F1 = menu";
         g_notice_until = SDL_GetTicks() + 30000;
