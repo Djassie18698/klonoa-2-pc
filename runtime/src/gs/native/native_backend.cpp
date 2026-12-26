@@ -58,6 +58,7 @@ struct Options {
     // at a time from a copy, only in the narrow buffers (the wake maps, which feed on themselves from frame to frame, so that a
     // rounding grows). PS2_NATIVE_EXACT_SMALL=1: in every buffer, as Stage 1 did (135 batches a frame more in the race).
     bool exact_small = false;
+    bool overlap = false;    // PS2_NATIVE_OVERLAP=1: count where primitives of one batch lie over each other in the two blends done batch by batch
     bool over3 = true;       // PS2_NATIVE_OVER3=0: a blend factor over 1 is done from a copy of the buffer, not in three steps on the card
     bool pages = true;       // PS2_NATIVE_PAGES=0: a row another buffer takes a part of is written back whole, not kept page by page
     bool stats = false;      // PS2_NATIVE_STATS=1: the counters every 600 frames and at the end
@@ -81,6 +82,7 @@ void read_options() {
     g_opt.shuffle = flag("PS2_NATIVE_SHUFFLE", true);
     g_opt.pages = flag("PS2_NATIVE_PAGES", true);
     g_opt.over3 = flag("PS2_NATIVE_OVER3", true);
+    g_opt.overlap = flag("PS2_NATIVE_OVERLAP", false);
     g_opt.exact_small = flag("PS2_NATIVE_EXACT_SMALL", false);
     g_narrow_1x = flag("PS2_NATIVE_WAKE_1X", true);
     g_runs = flag("PS2_NATIVE_RUNS", true);
@@ -1664,6 +1666,15 @@ u32 upload_vertices() {
 }
 
 // How ALPHA goes onto the card's own blending, where it can. C is As or FIX here: the factor is the pixel shader's second colour.
+// PS2_NATIVE_OVERLAP: the two blends the card does for a whole batch at once (destination alpha as the factor in two passes; a factor
+// over 1 in three steps) are the GS's own sum only where no two primitives of the batch cover the same pixel. Counted per kind: the
+// batches, those with at least one pair of primitives that lie over each other, the pairs, and the pixels of the boxes the pairs share
+// (an upper bound of the pixels that can come out differently). A batch of more than kOverlapPrims primitives is counted as not looked at.
+struct Overlap {
+    u64 batches = 0, with = 0, pairs = 0, px = 0, skipped = 0, skipped_prims = 0;
+} g_overlap[2];
+constexpr u32 kOverlapPrims = 600;
+void count_overlap(int kind, u32 vpp, const s32 sc[4]);
 std::map<u32, std::pair<u64, u64>> g_sw_where;  // PS2_NATIVE_STATS: the batches blended from a copy, by buffer
 struct HwBlend {
     u32 mode;  // what the shader puts out: 0 Cs, 1 Cs*f, 2 Cs*(1+f), 3 Cs*(1-f), 4 f
@@ -1999,6 +2010,10 @@ void draw_batch() {
             else over = true, g_n.over_batches++;
         }
     }
+    if (g_opt.overlap && (two || over)) [[unlikely]] {
+        const s32 box[4] = {scx0, scy0, scx1, scy1};
+        count_overlap(two ? 0 : 1, g_bvpp, box);
+    }
 
     if (g_opt.log && framekind == 2 && tme) {
         const GpuVertex &v0 = g_bv[0], &v5 = g_bv[5 % g_bv.size()], &l0 = g_bv[g_bv.size() - 6 < g_bv.size() ? g_bv.size() - 6 : 0], &l5 = g_bv.back();
@@ -2214,6 +2229,58 @@ void draw_batch() {
 }
 
 u64 g_seen_prims = 0, g_seen_batches = 0;
+void count_overlap(int kind, u32 vpp, const s32 sc[4]) {
+    Overlap &o = g_overlap[kind];
+    o.batches++;
+    const u32 n = static_cast<u32>(g_bv.size()) / vpp;
+    if (n < 2) return;
+    if (n > kOverlapPrims) {
+        o.skipped++, o.skipped_prims += n;
+        return;
+    }
+    struct Box {
+        float x0, y0, x1, y1;
+    };
+    static std::vector<Box> boxes;
+    boxes.resize(n);
+    for (u32 k = 0; k < n; ++k) {
+        Box b{1e30f, 1e30f, -1e30f, -1e30f};
+        for (u32 i = 0; i < vpp; ++i) {
+            const GpuVertex &v = g_bv[k * vpp + i];
+            b.x0 = std::min(b.x0, v.x), b.y0 = std::min(b.y0, v.y), b.x1 = std::max(b.x1, v.x), b.y1 = std::max(b.y1, v.y);
+        }
+        b.x0 = std::max(b.x0, static_cast<float>(sc[0])), b.y0 = std::max(b.y0, static_cast<float>(sc[1])), b.x1 = std::min(b.x1, static_cast<float>(sc[2])), b.y1 = std::min(b.y1, static_cast<float>(sc[3]));
+        boxes[k] = b;
+    }
+    // two triangles lie over each other when no edge of either has the other wholly on its far side (touching along an edge is not over)
+    const auto apart = [&](u32 a, u32 b) {
+        for (int e = 0; e < 3; ++e) {
+            const GpuVertex &p = g_bv[a * 3 + e], &q = g_bv[a * 3 + (e + 1) % 3], &r = g_bv[a * 3 + (e + 2) % 3];
+            const float nx = q.y - p.y, ny = p.x - q.x;
+            const float side = (r.x - p.x) * nx + (r.y - p.y) * ny;
+            bool all = true;
+            for (int i = 0; i < 3 && all; ++i) {
+                const GpuVertex &t = g_bv[b * 3 + i];
+                const float d = (t.x - p.x) * nx + (t.y - p.y) * ny;
+                all = side > 0.0f ? d <= 0.0f : d >= 0.0f;
+            }
+            if (all) return true;
+        }
+        return false;
+    };
+    bool any = false;
+    for (u32 a = 0; a < n; ++a)
+        for (u32 b = a + 1; b < n; ++b) {
+            const float x0 = std::max(boxes[a].x0, boxes[b].x0), y0 = std::max(boxes[a].y0, boxes[b].y0), x1 = std::min(boxes[a].x1, boxes[b].x1), y1 = std::min(boxes[a].y1, boxes[b].y1);
+            if (x1 - x0 < 1.0f / 16.0f || y1 - y0 < 1.0f / 16.0f) continue;
+            if (vpp == 3 && (apart(a, b) || apart(b, a))) continue;
+            any = true;
+            o.pairs++;
+            o.px += static_cast<u64>(std::ceil(x1 - x0) * std::ceil(y1 - y0));
+        }
+    if (any) o.with++;
+}
+
 void flush_batch() {
     if (g_bv.empty()) return;
     Timed timed(kTimeBatch);
@@ -2854,6 +2921,13 @@ void print_stats(const char *when) {
     const double fr = static_cast<double>(std::max<u64>(g_frame, 1));
     std::fprintf(stderr, " (batches hold the read backs, loads and textures they start) | GIF data %.2f, downloads %.2f, vertical blank %.2f, picture %.2f, card after the frame %.2f | a frame: %.0f primitives in %.0f batches\n", g_busy_part[0] / fr, g_busy_part[1] / fr, g_busy_part[2] / fr, g_busy_part[3] / fr, g_xsync_ms / fr, static_cast<double>(g_seen_prims) / fr, static_cast<double>(g_seen_batches) / fr);
     if (std::strcmp(when, "at")) {
+        if (g_opt.overlap)
+            for (int k = 0; k < 2; ++k) {
+                const Overlap &o = g_overlap[k];
+                std::fprintf(stderr, "[native]   %s: %llu batches, %llu with primitives over each other (%llu pairs, at most %llu pixels in the boxes they share), %llu not looked at (%llu primitives)\n",
+                     k ? "factor over 1 in three steps" : "destination alpha in two passes", static_cast<unsigned long long>(o.batches), static_cast<unsigned long long>(o.with),
+                     static_cast<unsigned long long>(o.pairs), static_cast<unsigned long long>(o.px), static_cast<unsigned long long>(o.skipped), static_cast<unsigned long long>(o.skipped_prims));
+            }
         for (const auto &e : g_sw_where)
             std::fprintf(stderr, "[native]   from a copy, %s: buffer %X bw %u: %llu batches, %llu pixels of bounding boxes\n", e.first >> 31 ? "one by one" : "whole batch", (e.first >> 8) & 0x3FFFu, e.first & 0xFFu,
                          u(e.second.first), u(e.second.second));
