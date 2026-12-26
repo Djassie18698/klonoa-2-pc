@@ -49,7 +49,7 @@ struct Options {
     bool exact_blend = false;  // PS2_NATIVE_BLEND=exact: every blend from a copy of the buffer, in the GS's own whole numbers
     bool direct = true;      // PS2_NATIVE_DIRECT=0: never bind a buffer as a texture, always through graphics memory
     bool dead = true;        // PS2_NATIVE_DEAD=0: never drop rows another buffer's clear covers, always write them back first
-    u32 sw_prims = 64;       // PS2_NATIVE_SW_PRIMS: a batch that reads the destination with up to this many primitives is drawn one by one
+    u32 sw_prims = 8;        // PS2_NATIVE_SW_PRIMS: a batch that reads the destination with up to this many primitives is drawn one by one
     bool stats = false;      // PS2_NATIVE_STATS=1: the counters every 600 frames and at the end
 } g_opt;
 
@@ -75,6 +75,25 @@ void read_options() {
             std::fputc('\n', stderr);                                                                                                                                                \
         }                                                                                                                                                                            \
     } while (0)
+
+// PS2_NATIVE_STATS: where the drawing thread's time goes
+enum { kTimeBack, kTimeLoad, kTimeDecode, kTimeHash, kTimeBatch, kTimeClut, kTimeUpload, kTimePresent, kTimes };
+double g_time[kTimes] = {};
+const char *const kTimeNames[kTimes] = {"read back", "load", "texture decode", "texture hash", "batches", "clut", "uploads", "present"};
+struct Timed {
+    int what;
+    LARGE_INTEGER t0;
+    explicit Timed(int w) : what(w) {
+        if (g_opt.stats) QueryPerformanceCounter(&t0);
+    }
+    ~Timed() {
+        if (!g_opt.stats) return;
+        LARGE_INTEGER t1, f;
+        QueryPerformanceCounter(&t1);
+        QueryPerformanceFrequency(&f);
+        g_time[what] += static_cast<double>(t1.QuadPart - t0.QuadPart) * 1000.0 / static_cast<double>(f.QuadPart);
+    }
+};
 
 template <class T>
 void release(T *&p) {
@@ -542,6 +561,7 @@ void map_failed(const char *what) { std::fprintf(stderr, "[native] %s: the card 
 void flush_rows(Target &t, u64 rows) {
     rows &= t.dirty;
     if (!rows) return;
+    Timed timed(kTimeBack);
     s32 r0, r1;
     rows_span(rows, r0, r1);
     const u32 rh = t.row_height(), y0 = static_cast<u32>(r0) * rh, y1 = std::min<u32>(static_cast<u32>(r1 + 1) * rh, t.h);
@@ -614,6 +634,7 @@ void load_rows(Target &t, u64 rows) {
     u32 a, b;
     rows_bytes(t, rows, a, b);
     sync_bytes(a, b);
+    Timed timed(kTimeLoad);
     s32 r0, r1;
     rows_span(rows, r0, r1);
     const u32 rh = t.row_height(), y0 = static_cast<u32>(r0) * rh, y1 = std::min<u32>(static_cast<u32>(r1 + 1) * rh, t.h);
@@ -790,6 +811,7 @@ void decode_level(u32 psm, u32 bp, u32 bw, u32 w, u32 h, u32 cpsm, u32 csa, u32 
     const bool aem = (R.texa >> 15) & 1u;
     const bool clut32 = cpsm == PSMCT32 || cpsm == PSMCT24;
     g_n.decodes++, g_n.decode_pixels += static_cast<u64>(w) * h;
+    Timed timed(kTimeDecode);
     for (u32 y = 0; y < h; ++y)
         for (u32 x = 0; x < w; ++x) {
             u32 c;
@@ -879,7 +901,10 @@ ID3D11ShaderResourceView *memory_texture(const TexSource &src, u32 &levels_out, 
         }
     }
     u64 h = sig;
-    for (const u32 k : b.blocks) h = hash_bytes(g_mem + (static_cast<std::size_t>(k) << 8), 256, h);
+    {
+        Timed timed(kTimeHash);
+        for (const u32 k : b.blocks) h = hash_bytes(g_mem + (static_cast<std::size_t>(k) << 8), 256, h);
+    }
     auto it = g_textures.find(h);
     if (it == g_textures.end()) {
         std::size_t total = 0;
@@ -1050,6 +1075,7 @@ void start_transfer(u64 value) {
 void image_data(const u8 *data, std::size_t bytes) {
     if (!g_xfer.active || (R.trxdir & 3u) != 0) return;
     flush_batch();
+    Timed timed(kTimeUpload);
     u32 bp, bw, psm, dx, dy, w, h;
     transfer_rect(true, bp, bw, psm, dx, dy, w, h);
     if (!w || !h) {
@@ -1274,8 +1300,18 @@ bool resolve_texture(const Context &c, const Target *drawn, TexUse &out) {
     const s32 size_h = 1 << th;
     // the rows of the texture the batch can read
     s32 ylo = 0, yhi = size_h - 1;
+    const u32 mxl0 = std::min<u32>(static_cast<u32>(c.tex1 >> 2) & 7u, 6u), mmag0 = static_cast<u32>(c.tex1 >> 5) & 1u, mmin0 = static_cast<u32>(c.tex1 >> 6) & 7u;
+    const bool mip0 = mmag0 != static_cast<u32>(mmin0 == 1 || mmin0 >= 4) || (mxl0 > 0 && mmin0 >= 2);
     if (wmt < 2 && g_bv0 <= g_bv1 && std::isfinite(g_bv0) && std::isfinite(g_bv1) && g_bv0 > -4096.0f && g_bv1 < 8192.0f) {
-        const s32 lo = static_cast<s32>(std::floor(g_bv0)) - 1, hi = static_cast<s32>(std::floor(g_bv1)) + 1;
+        // nearest reads floor(v); bilinear reads floor(v - 0.5) and the row after it, which counts only from a sixteenth on (the GS's weights)
+        s32 lo, hi;
+        if (mip0) lo = static_cast<s32>(std::floor(g_bv0)) - 1, hi = static_cast<s32>(std::floor(g_bv1)) + 1;
+        else if (!mmag0) lo = static_cast<s32>(std::floor(g_bv0 - 1.0f / 64.0f)), hi = static_cast<s32>(std::floor(g_bv1 + 1.0f / 64.0f));
+        else {
+            lo = static_cast<s32>(std::floor(g_bv0 - 0.5f - 1.0f / 64.0f));
+            const float top = g_bv1 - 0.5f;
+            hi = static_cast<s32>(std::floor(top)) + (top - std::floor(top) >= 1.0f / 16.0f - 1.0f / 64.0f ? 1 : 0);
+        }
         if (wmt == 1 || (lo >= 0 && hi < size_h)) ylo = std::clamp(lo, 0, size_h - 1), yhi = std::clamp(hi, 0, size_h - 1);
     }
     if (g_opt.direct) {
@@ -1317,7 +1353,7 @@ bool resolve_texture(const Context &c, const Target *drawn, TexUse &out) {
     src.cpsm = static_cast<u32>(c.tex0 >> 51) & 0xFu, src.csa = static_cast<u32>(c.tex0 >> 56) & 0x1Fu;
     src.w = std::min<u32>(1u << tw, bwp(tbw) * 64);
     src.h = 1u << th;
-    if (src.h > 256) src.h = std::min<u32>(src.h, (static_cast<u32>(yhi) + 64) & ~63u);
+    src.h = std::min<u32>(src.h, (static_cast<u32>(yhi) + 8) & ~7u);
     const u32 mxl = std::min<u32>(static_cast<u32>(c.tex1 >> 2) & 7u, 6u), mmag = static_cast<u32>(c.tex1 >> 5) & 1u, mmin = static_cast<u32>(c.tex1 >> 6) & 7u;
     const bool min_linear = mmin == 1 || mmin >= 4;
     const bool mip = mmag != static_cast<u32>(min_linear) || (mxl > 0 && mmin >= 2);
@@ -1618,6 +1654,7 @@ void draw_batch() {
 
 void flush_batch() {
     if (g_bv.empty()) return;
+    Timed timed(kTimeBatch);
     draw_batch();
     reset_batch();
 }
@@ -1672,11 +1709,19 @@ void draw_prim() {
         const float xs[2] = {x0, x1}, ys[2] = {y0, y1}, ss[2] = {s0, s1}, tts[2] = {t0, t1};
         const int order[6][2] = {{0, 0}, {1, 0}, {0, 1}, {0, 1}, {1, 0}, {1, 1}};
         for (const auto &o : order) add_vertex(xs[o[0]], ys[o[1]], b.z, ss[o[0]], tts[o[1]], q, b.rgba, b.f);
-        if (tme) bbox_uv(s0, t0, q), bbox_uv(s1, t1, q);
+        if (tme) {
+            // where the texture is read: at the first and the last pixel of each direction, not at the corners
+            const auto at = [](float c0, float c1, float v0, float v1, bool last) {
+                const float lo = std::min(c0, c1), hi = std::max(c0, c1);
+                const float p = last ? std::max(std::ceil(hi) - 1.0f, std::ceil(lo)) : std::ceil(lo);
+                return c1 != c0 ? v0 + (v1 - v0) * ((p - c0) / (c1 - c0)) : v0;
+            };
+            bbox_uv(at(x0, x1, s0, s1, false), at(y0, y1, t0, t1, false), q), bbox_uv(at(x0, x1, s0, s1, true), at(y0, y1, t0, t1, true), q);
+        }
         ++g_bprims;
         return;
     }
-    // points and lines: rectangles one pixel thick. Not what the GS's line walk gives in every pixel; they are counted.
+    // points and lines: a square for every pixel
     float x0, y0, x1, y1;
     const QueuedVertex &a = g_q[0], &b = prim == 0 ? g_q[0] : g_q[1];
     if (prim == 0) {
@@ -1693,23 +1738,33 @@ void draw_prim() {
     }
     if (a.x == b.x && a.y == b.y) return;
     ++g_lines;
+    // A line, pixel by pixel as raster.cpp walks it (line and lerp3): each pixel is a square of its own with the values worked out here.
     x0 = px(a), y0 = py(a), x1 = px(b), y1 = py(b);
-    const bool xmajor = std::fabs(x1 - x0) >= std::fabs(y1 - y0);
-    const float hx = xmajor ? 0.0f : 0.5f, hy = xmajor ? 0.5f : 0.0f;
-    const u32 ca = iip ? a.rgba : b.rgba;
-    const struct {
-        float x, y;
-        const QueuedVertex *v;
-        u32 c;
-    } corner[4] = {{x0 - hx, y0 - hy, &a, ca}, {x0 + hx, y0 + hy, &a, ca}, {x1 - hx, y1 - hy, &b, b.rgba}, {x1 + hx, y1 + hy, &b, b.rgba}};
-    const int order[6] = {0, 1, 2, 2, 1, 3};
-    for (const int o : order) {
-        const QueuedVertex &v = *corner[o].v;
-        const float s = ts(v), t = tt(v), q = tq(v);
-        add_vertex(corner[o].x, corner[o].y, v.z, s, t, q, corner[o].c, v.f);
-        if (tme) bbox_uv(s, t, q);
+    const int steps = static_cast<int>(std::max(std::fabs(x1 - x0), std::fabs(y1 - y0)));
+    const auto channel = [&](int shift, float t) {
+        const float ca = static_cast<float>(((iip ? a.rgba : b.rgba) >> shift) & 0xFFu), cb = static_cast<float>((b.rgba >> shift) & 0xFFu);
+        return static_cast<u32>(static_cast<int>(ca + (cb - ca) * t + (cb - ca) * 0.0f)) & 0xFFu;
+    };
+    const float sa = !tme ? 0.0f : fst ? static_cast<float>(a.u) : a.s, sb = !tme ? 0.0f : fst ? static_cast<float>(b.u) : b.s;
+    const float ta = !tme ? 0.0f : fst ? static_cast<float>(a.v) : a.t, tb = !tme ? 0.0f : fst ? static_cast<float>(b.v) : b.t;
+    const float qa = !tme || fst ? 1.0f : a.q, qb = !tme || fst ? 1.0f : b.q;
+    const float scale_s = fst ? 1.0f / 16.0f : tw, scale_t = fst ? 1.0f / 16.0f : th;
+    for (int i = 0; i < std::max(steps, 1); ++i) {
+        const float t = steps ? static_cast<float>(i) / static_cast<float>(steps) : 0.0f;
+        const float wa = 1.0f - t;
+        const float lx = static_cast<float>(std::lround(x0 + (x1 - x0) * t)), ly = static_cast<float>(std::lround(y0 + (y1 - y0) * t));
+        const u32 rgba = channel(0, t) | (channel(8, t) << 8) | (channel(16, t) << 16) | (channel(24, t) << 24);
+        const float s = (sa * wa + sb * t + sb * 0.0f) * scale_s, tt2 = (ta * wa + tb * t + tb * 0.0f) * scale_t, q = qa * wa + qb * t + qb * 0.0f;
+        const float fa = static_cast<float>(a.f), fb = static_cast<float>(b.f);
+        const u8 fog = static_cast<u8>(static_cast<int>(fa + (fb - fa) * t + (fb - fa) * 0.0f));
+        const double za = static_cast<double>(a.z), zb = static_cast<double>(b.z);
+        const u32 z = static_cast<u32>(std::clamp(za + (zb - za) * static_cast<double>(t) + (zb - za) * 0.0, 0.0, 4294967295.0));
+        const float xs[2] = {lx, lx + 1.0f}, ys[2] = {ly, ly + 1.0f};
+        const int order[6][2] = {{0, 0}, {1, 0}, {0, 1}, {0, 1}, {1, 0}, {1, 1}};
+        for (const auto &o : order) add_vertex(xs[o[0]], ys[o[1]], z, s, tt2, q, rgba, fog);
+        if (tme) bbox_uv(s, tt2, q);
+        ++g_bprims;
     }
-    ++g_bprims;
 }
 
 void vertex(u32 x, u32 y, u32 z, u8 f, bool draw) {
@@ -1758,6 +1813,7 @@ void tex0_clut(u64 tex0) {
             return;
         }
     }
+    Timed timed(kTimeClut);
     const u64 before = g_clut_hash;
     u32 old[512];
     std::memcpy(old, g_clut, sizeof old);
@@ -1974,6 +2030,7 @@ bool picture(std::vector<u32> &rgba, u32 &width, u32 &height) {
 
 void present() {
     if (!g_swap || !g_back) return;
+    Timed timed(kTimePresent);
     const Shown s = shown();
     const float clear[4] = {0, 0, 0, 1};
     g_ctx->ClearRenderTargetView(g_back, clear);
@@ -2035,6 +2092,9 @@ void print_stats(const char *when) {
                  when, u(g_frame), u(n.batches), u(n.draws), u(n.prims), u(n.readbacks), u(n.readback_pixels), u(n.loads), u(n.load_pixels), u(n.dead_rows), u(n.clears), u(n.decodes),
                  u(n.decode_pixels), u(n.tex_hits), u(n.direct), u(n.feedback), u(n.uploads), u(n.upload_pixels), u(n.downloads), u(n.sw_batches), u(n.sw_inexact), u(n.two_pass), u(n.over_batches), u(n.unsupported),
                  u(g_lines), u(g_points), g_targets.size(), g_textures.size());
+    std::fprintf(stderr, "[native]   ms a frame: all %.2f", g_busy_ms / static_cast<double>(std::max<u64>(g_frame, 1)));
+    for (int i = 0; i < kTimes; ++i) std::fprintf(stderr, ", %s %.2f", kTimeNames[i], g_time[i] / static_cast<double>(std::max<u64>(g_frame, 1)));
+    std::fprintf(stderr, " (batches hold the read backs, loads and textures they start)\n");
     if (std::strcmp(when, "at")) {
         std::vector<std::pair<u32, std::pair<u64, u64>>> use(g_blend_use.begin(), g_blend_use.end());
         std::sort(use.begin(), use.end(), [](const auto &x, const auto &y) { return x.second.second > y.second.second; });
