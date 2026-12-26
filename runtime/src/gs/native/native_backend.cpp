@@ -50,6 +50,8 @@ struct Options {
     bool direct = true;      // PS2_NATIVE_DIRECT=0: never bind a buffer as a texture, always through graphics memory
     bool dead = true;        // PS2_NATIVE_DEAD=0: never drop rows another buffer's clear covers, always write them back first
     u32 sw_prims = 8;        // PS2_NATIVE_SW_PRIMS: a batch that reads the destination with up to this many primitives is drawn one by one
+    bool moves = true;       // PS2_NATIVE_MOVES=0: rows never go from one buffer to another on the card, always through graphics memory
+    bool shuffle = true;     // PS2_NATIVE_SHUFFLE=0: the channel shuffle goes the general way, through graphics memory
     bool stats = false;      // PS2_NATIVE_STATS=1: the counters every 600 frames and at the end
 } g_opt;
 
@@ -64,6 +66,8 @@ void read_options() {
     g_opt.direct = flag("PS2_NATIVE_DIRECT", true);
     g_opt.dead = flag("PS2_NATIVE_DEAD", true);
     g_opt.stats = flag("PS2_NATIVE_STATS", false);
+    g_opt.moves = flag("PS2_NATIVE_MOVES", true);
+    g_opt.shuffle = flag("PS2_NATIVE_SHUFFLE", true);
     if (const std::string v = os::env("PS2_NATIVE_SW_PRIMS"); !v.empty()) g_opt.sw_prims = static_cast<u32>(std::atoi(v.c_str()));
 }
 
@@ -111,7 +115,7 @@ u32 g_win_w = 0, g_win_h = 0;
 bool g_wide = false;
 
 ID3D11VertexShader *g_vs = nullptr, *g_vs_quad = nullptr;
-ID3D11PixelShader *g_ps = nullptr, *g_ps_depth_out = nullptr, *g_ps_depth_in = nullptr, *g_ps_show = nullptr, *g_ps_overlay = nullptr;
+ID3D11PixelShader *g_ps = nullptr, *g_ps_shuffle = nullptr, *g_ps_depth_as_colour = nullptr, *g_ps_depth_out = nullptr, *g_ps_depth_in = nullptr, *g_ps_show = nullptr, *g_ps_overlay = nullptr;
 ID3D11InputLayout *g_layout = nullptr;
 ID3D11Buffer *g_vb = nullptr, *g_cb_vs = nullptr, *g_cb_ps = nullptr, *g_cb_quad = nullptr;
 ID3D11RasterizerState *g_rs = nullptr, *g_rs_plain = nullptr;
@@ -126,6 +130,8 @@ ID3D11RenderTargetView *g_zscratch_rtv = nullptr;
 ID3D11ShaderResourceView *g_zscratch_srv = nullptr;
 ID3D11Texture2D *g_dstcopy = nullptr, *g_selfcopy = nullptr;                       // the destination for the shader; a buffer drawn from itself
 ID3D11ShaderResourceView *g_dstcopy_srv = nullptr, *g_selfcopy_srv = nullptr;
+ID3D11Texture2D *g_lut_tex = nullptr;                                              // colour page pixel to depth page pixel at the same bytes
+ID3D11ShaderResourceView *g_lut_srv = nullptr;
 ID3D11Texture2D *g_pic_tex = nullptr;                                              // the picture, when no buffer on the card is the shown one
 ID3D11ShaderResourceView *g_pic_srv = nullptr;
 u32 g_pic_w = 0, g_pic_h = 0;
@@ -286,7 +292,7 @@ bool open_device() {
     const struct {
         const char *entry;
         ID3D11PixelShader **to;
-    } pixel[] = {{"ps_main", &g_ps}, {"ps_depth_out", &g_ps_depth_out}, {"ps_depth_in", &g_ps_depth_in}, {"ps_show", &g_ps_show}, {"ps_overlay", &g_ps_overlay}};
+    } pixel[] = {{"ps_main", &g_ps}, {"ps_shuffle", &g_ps_shuffle}, {"ps_depth_as_colour", &g_ps_depth_as_colour}, {"ps_depth_out", &g_ps_depth_out}, {"ps_depth_in", &g_ps_depth_in}, {"ps_show", &g_ps_show}, {"ps_overlay", &g_ps_overlay}};
     for (const auto &p : pixel) {
         if (!compile(p.entry, "ps_5_0", &b)) return false;
         g_dev->CreatePixelShader(b->GetBufferPointer(), b->GetBufferSize(), nullptr, p.to);
@@ -334,7 +340,7 @@ bool open_device() {
 
 // a helper pass: a rectangle with one of the small pixel shaders. Leaves nothing bound that a batch relies on.
 void quad_pass(ID3D11RenderTargetView *rtv, ID3D11DepthStencilView *dsv, u32 tw, u32 th, ID3D11PixelShader *ps, ID3D11ShaderResourceView *srv, const QuadConst &qc, ID3D11BlendState *blend,
-               ID3D11DepthStencilState *ds) {
+               ID3D11DepthStencilState *ds, ID3D11ShaderResourceView *srv1 = nullptr, const PsConst *pc = nullptr) {
     g_bound.valid = false;
     ID3D11ShaderResourceView *none[2] = {nullptr, nullptr};
     g_ctx->PSSetShaderResources(0, 2, none);
@@ -355,6 +361,16 @@ void quad_pass(ID3D11RenderTargetView *rtv, ID3D11DepthStencilView *dsv, u32 tw,
     g_ctx->VSSetConstantBuffers(0, 1, &g_cb_quad);
     g_ctx->PSSetShader(ps, nullptr, 0);
     g_ctx->PSSetShaderResources(0, 1, &srv);
+    if (srv1) g_ctx->PSSetShaderResources(1, 1, &srv1);
+    if (pc) {
+        if (SUCCEEDED(g_ctx->Map(g_cb_ps, 0, D3D11_MAP_WRITE_DISCARD, 0, &m))) {
+            std::memcpy(m.pData, pc, sizeof *pc);
+            g_ctx->Unmap(g_cb_ps, 0);
+        }
+        g_ctx->PSSetConstantBuffers(0, 1, &g_cb_ps);
+    } else {
+        g_ctx->PSSetConstantBuffers(0, 1, &g_cb_quad);
+    }
     g_ctx->PSSetSamplers(0, 1, &g_linear);
     g_ctx->Draw(4, 0);
     g_ctx->PSSetShaderResources(0, 2, none);
@@ -372,6 +388,8 @@ constexpr u32 kMemMask = kMemorySize - 1;
 enum Layout { kC32 = 0, kC16, kC16S, kZ32, kZ16, kZ16S };
 bool half_layout(int l) { return l != kC32 && l != kZ32; }
 
+bool g_halves_pair = false;
+
 void build_tables() {
     g_mem = memory();
     swizzle_tables(g_swizzle);
@@ -384,6 +402,12 @@ void build_tables() {
     g_off[kZ16S] = p, p += 64 * 64;
     g_off8 = p, p += 64 * 128;
     g_off4 = p;
+    // What the channel shuffle rests on: in a 16-bit page, the pixel eight to the right of one in the left half of a 16-pixel column is the
+    // upper half of the same four bytes.
+    g_halves_pair = true;
+    for (u32 y = 0; y < 64; ++y)
+        for (u32 x = 0; x < 64; ++x)
+            if ((x & 15u) >= 8 && (g_off[kC16][y * 64 + x] != g_off[kC16][y * 64 + x - 8] + 2 || (g_off[kC16][y * 64 + x - 8] & 3u))) g_halves_pair = false;
 }
 
 inline u32 bwp(u32 bw) { return bw ? bw : 1; }
@@ -627,9 +651,66 @@ void forget_bytes(u32 a, u32 b) {
 
 std::vector<u32> g_scratch;
 
+// Rows of a colour buffer that other colour buffers of the same pixel layout hold newer than graphics memory: page by page on the card,
+// without the way through memory. The other buffer keeps them (prepare_rows drops them there when this one is drawn into).
+// Returns the rows that still have to come from memory.
+// The buffer that holds the page at byte `at` newer than memory, for a colour buffer of pixel layout `layout`: another colour buffer of that
+// layout, or for 32-bit colour a 32-bit depth buffer whose four bytes are all on the card.
+Target *page_source(const Target *self, int layout, u32 at, u32 &x, u32 &y) {
+    const u32 rh = half_layout(layout) ? 64 : 32;
+    for (auto &o : g_targets) {
+        if (o.get() == self || !o->dirty || at < o->base()) continue;
+        if (o->depth ? !(layout == kC32 && o->layout == kZ32 && o->z32 && g_lut_srv) : o->layout != layout) continue;
+        const u32 page = (at - o->base()) / 8192, orow = page / bwp(o->bw);
+        if (orow >= o->rows() || !((o->dirty >> orow) & 1)) continue;
+        x = (page % bwp(o->bw)) * 64, y = orow * rh;
+        return o.get();
+    }
+    return nullptr;
+}
+
+u64 move_rows(Target &t, u64 rows) {
+    if (t.depth || !g_opt.moves) return rows;
+    const u32 rh = t.row_height(), bw = bwp(t.bw);
+    u64 left = rows;
+    for (s32 r = 0; r < 64; ++r) {
+        if (!((rows >> r) & 1)) continue;
+        struct Source {
+            Target *o;
+            u32 x, y;
+        } from[64];
+        bool all = true;
+        for (u32 k = 0; k < bw && all; ++k) {
+            const u32 at = t.base() + (static_cast<u32>(r) * bw + k) * 8192;
+            from[k].o = page_source(&t, t.layout, at, from[k].x, from[k].y);
+            all = from[k].o != nullptr;
+        }
+        if (!all) continue;
+        for (u32 k = 0; k < bw; ++k) {
+            const u32 dx = k * 64, dy = static_cast<u32>(r) * rh;
+            if (from[k].o->depth) {
+                const float l = -1.0f + 2.0f * static_cast<float>(dx) / static_cast<float>(t.w), tp = 1.0f - 2.0f * static_cast<float>(dy) / static_cast<float>(t.h);
+                const QuadConst qc{{l, tp, l + 128.0f / static_cast<float>(t.w), tp - 2.0f * static_cast<float>(rh) / static_cast<float>(t.h)},
+                                   {static_cast<float>(from[k].x), static_cast<float>(from[k].y), 0, 0}};
+                quad_pass(t.rtv, nullptr, t.w, t.h, g_ps_depth_as_colour, from[k].o->srv, qc, g_blend_off, g_ds_off, g_lut_srv);
+                g_n.converted_pages++;
+                continue;
+            }
+            const D3D11_BOX box{from[k].x, from[k].y, 0, from[k].x + 64, from[k].y + rh, 1};
+            g_ctx->CopySubresourceRegion(t.tex, 0, dx, dy, 0, from[k].o->tex, 0, &box);
+        }
+        g_n.moved_rows++;
+        t.have |= 1ull << r;
+        left &= ~(1ull << r);
+    }
+    return left;
+}
+
 // Rows of a buffer from graphics memory onto the card.
 void load_rows(Target &t, u64 rows) {
     rows &= ~t.have & row_mask(0, static_cast<s32>(t.rows()) - 1);
+    if (!rows) return;
+    rows = move_rows(t, rows);
     if (!rows) return;
     u32 a, b;
     rows_bytes(t, rows, a, b);
@@ -720,6 +801,8 @@ void prepare_rows(Target &t, u64 rows, u64 cover, bool writes) {
     rows &= row_mask(0, static_cast<s32>(t.rows()) - 1);
     cover &= rows;
     if (!rows) return;
+    // what is not here yet and not about to be written whole: from another buffer on the card, or from memory
+    if (const u64 need = rows & ~cover & ~t.have) load_rows(t, need);
     if (writes) {
         u32 a, b;
         rows_bytes(t, rows, a, b);
@@ -728,17 +811,18 @@ void prepare_rows(Target &t, u64 rows, u64 cover, bool writes) {
             const u64 over = rows_touching(*o, a, b);
             if (!over) continue;
             if (u64 lost = over & o->dirty) {
-                // what the batch writes every byte of is dead in the other buffer; the rest of its rows goes to memory first
+                // A row of the other buffer that lies wholly in rows this one now holds or writes whole has nothing left to say: this buffer
+                // has its bytes. The rest goes to memory first.
                 u64 dead = 0;
-                if (g_opt.dead && cover) {
-                    for (s32 r = 0; r < 64; ++r) {
-                        if (!((lost >> r) & 1)) continue;
-                        const u32 ra = o->base() + static_cast<u32>(r) * o->row_bytes(), rb = ra + o->row_bytes();
-                        const u64 mine = rows_touching(t, ra, rb);
-                        if (mine && !(mine & ~cover) && ra >= t.base() + static_cast<u32>(__builtin_ctzll(mine)) * t.row_bytes() &&
-                            rb <= t.base() + static_cast<u32>(64 - __builtin_clzll(mine)) * t.row_bytes())
-                            dead |= 1ull << r;
-                    }
+                for (s32 r = 0; r < 64; ++r) {
+                    if (!((lost >> r) & 1)) continue;
+                    const u32 ra = o->base() + static_cast<u32>(r) * o->row_bytes(), rb = ra + o->row_bytes();
+                    const u64 mine = rows_touching(t, ra, rb);
+                    if (!mine || (mine & ~rows)) continue;
+                    if (ra < t.base() + static_cast<u32>(__builtin_ctzll(mine)) * t.row_bytes() || rb > t.base() + static_cast<u32>(64 - __builtin_clzll(mine)) * t.row_bytes()) continue;
+                    // held here means: written whole now, or the same pixel layout so that its pixels could come over on the card
+                    const bool same = g_opt.moves && !t.depth && (o->depth ? t.layout == kC32 && o->layout == kZ32 && o->z32 && g_lut_srv : t.layout == o->layout);
+                    if (!(mine & ~cover) ? g_opt.dead || same : same) dead |= 1ull << r;
                 }
                 g_n.dead_rows += static_cast<u64>(__builtin_popcountll(dead));
                 o->dirty &= ~dead;
@@ -748,7 +832,6 @@ void prepare_rows(Target &t, u64 rows, u64 cover, bool writes) {
             o->have &= ~over;
         }
     }
-    if (const u64 need = rows & ~cover & ~t.have) load_rows(t, need);
     t.have |= rows;
     if (writes) t.dirty |= rows;
 }
@@ -1293,7 +1376,7 @@ struct TexUse {
     u32 kind = 0, levels = 1, max_alpha = 255;
 };
 
-bool resolve_texture(const Context &c, const Target *drawn, TexUse &out) {
+bool resolve_texture(const Context &c, const Target *drawn, const Target *drawn_depth, TexUse &out) {
     const u32 tbp = static_cast<u32>(c.tex0) & 0x3FFFu, tbw = static_cast<u32>(c.tex0 >> 14) & 0x3Fu, psm = static_cast<u32>(c.tex0 >> 20) & 0x3Fu;
     const u32 tw = std::min<u32>(static_cast<u32>(c.tex0 >> 26) & 0xFu, 10u), th = std::min<u32>(static_cast<u32>(c.tex0 >> 30) & 0xFu, 10u);
     const u32 wmt = static_cast<u32>(c.clamp >> 2) & 3u;
@@ -1306,13 +1389,28 @@ bool resolve_texture(const Context &c, const Target *drawn, TexUse &out) {
         // nearest reads floor(v); bilinear reads floor(v - 0.5) and the row after it, which counts only from a sixteenth on (the GS's weights)
         s32 lo, hi;
         if (mip0) lo = static_cast<s32>(std::floor(g_bv0)) - 1, hi = static_cast<s32>(std::floor(g_bv1)) + 1;
-        else if (!mmag0) lo = static_cast<s32>(std::floor(g_bv0 - 1.0f / 64.0f)), hi = static_cast<s32>(std::floor(g_bv1 + 1.0f / 64.0f));
+        else if (!mmag0) lo = static_cast<s32>(std::floor(g_bv0)), hi = static_cast<s32>(std::floor(g_bv1 + 1.0f / 512.0f));
         else {
-            lo = static_cast<s32>(std::floor(g_bv0 - 0.5f - 1.0f / 64.0f));
-            const float top = g_bv1 - 0.5f;
-            hi = static_cast<s32>(std::floor(top)) + (top - std::floor(top) >= 1.0f / 16.0f - 1.0f / 64.0f ? 1 : 0);
+            lo = static_cast<s32>(std::floor(g_bv0 - 0.5f));
+            const float top = g_bv1 - 0.5f + 1.0f / 512.0f;
+            hi = static_cast<s32>(std::floor(top)) + (top - std::floor(top) >= 1.0f / 16.0f - 1.0f / 512.0f ? 1 : 0);
         }
         if (wmt == 1 || (lo >= 0 && hi < size_h)) ylo = std::clamp(lo, 0, size_h - 1), yhi = std::clamp(hi, 0, size_h - 1);
+    }
+    NLOG("tex %X bw %u psm %02X %ux%u: v %g..%g rows %d..%d wm %u,%u filter %u mip %d prims %u", tbp, tbw, psm, 1u << tw, 1u << th, g_bv0, g_bv1, ylo, yhi, static_cast<u32>(c.clamp) & 3u, wmt, mmag0, mip0, g_bprims);
+    if (g_opt.direct && (psm == PSMZ32 || psm == PSMZ24)) {
+        // a depth buffer on the card, read where it is
+        Target *t = find_target(true, tbp, tbw, kZ32);
+        const u64 rows = row_mask(ylo / 32, yhi / 32);
+        if (t && t != drawn_depth && !(rows & ~row_mask(0, static_cast<s32>(t->rows()) - 1)) && (psm == PSMZ24 || t->z32)) {
+            load_rows(*t, rows);
+            t->used = g_frame;
+            g_n.direct++;
+            out.kind = psm == PSMZ32 ? 4 : 5, out.levels = 1;
+            out.max_alpha = psm == PSMZ32 ? 255u : static_cast<u32>(R.texa) & 0xFFu;
+            out.srv = t->srv;
+            return true;
+        }
     }
     if (g_opt.direct) {
         int layout = -1;
@@ -1322,7 +1420,20 @@ bool resolve_texture(const Context &c, const Target *drawn, TexUse &out) {
         else if (psm == PSMCT16) layout = kC16, kind = 3;
         else if (psm == PSMCT16S) layout = kC16S, kind = 3;
         if (layout >= 0) {
-            if (Target *t = find_target(false, tbp, tbw, layout)) {
+            Target *t = find_target(false, tbp, tbw, layout);
+            if (!t && tbw && !(tbp & 31u) && g_opt.moves) {
+                // No buffer of that width was drawn at the address, but other buffers of the same pixel layout hold every page of what is read,
+                // newer than memory: the same bytes at another width. A buffer of this width takes their pages over on the card.
+                const s32 rh = half_layout(layout) ? 64 : 32;
+                bool all = true;
+                for (s32 r = ylo / rh; r <= yhi / rh && all; ++r)
+                    for (u32 k = 0; k < tbw && all; ++k) {
+                        u32 px = 0, py = 0;
+                        all = page_source(nullptr, layout, tbp * 256 + (static_cast<u32>(r) * tbw + k) * 8192, px, py) != nullptr;
+                    }
+                if (all) t = get_target(false, tbp, tbw, layout, static_cast<u32>(yhi) + 1);
+            }
+            if (t) {
                 const s32 rh = static_cast<s32>(t->row_height());
                 const u64 rows = row_mask(ylo / rh, yhi / rh) & row_mask(0, static_cast<s32>(t->rows()) - 1);
                 load_rows(*t, rows);
@@ -1366,6 +1477,67 @@ bool resolve_texture(const Context &c, const Target *drawn, TexUse &out) {
 
 std::unordered_map<u32, std::pair<u64, u64>> g_blend_use;
 
+// The channel shuffle. The game draws into its 32-bit frame as if it were 16-bit, from a 32-bit buffer read as 16-bit, in
+// stripes 8 pixels wide that take each 16-bit pixel from the one 8 to its left: in the bytes, that puts the lower half (red, green) of every
+// 32-bit pixel of the source into the upper half (blue, alpha) of the pixel at the same place of the frame, as far as FBMSK lets it. Here it
+// is one pass on the card over the frame's 32-bit pixels. True: done. False: not that shape, the general way draws it through memory.
+bool try_shuffle(const Context &c) {
+    if (!g_opt.shuffle || !g_halves_pair || !g_bsprite || !g_bprims) return false;
+    const u32 fbp = (static_cast<u32>(c.frame) & 0x1FFu) * 32u, fbw = static_cast<u32>(c.frame >> 16) & 0x3Fu, fbmsk = static_cast<u32>(c.frame >> 32);
+    const u32 tbp = static_cast<u32>(c.tex0) & 0x3FFFu, tbw = static_cast<u32>(c.tex0 >> 14) & 0x3Fu, tfx = static_cast<u32>(c.tex0 >> 35) & 3u;
+    const bool tcc = (c.tex0 >> 34) & 1u;
+    if (!fbw || tbw != fbw || (static_cast<u32>(c.tex0 >> 20) & 0x3Fu) != PSMCT16 || !tcc || tfx > 1) return false;
+    if ((c.tex1 >> 5) & 1u || ((c.tex1 >> 6) & 7u) != 0 || (c.clamp & 0xFu) != 0) return false;                  // nearest, no mip, repeat (never reached)
+    if ((static_cast<u32>(R.texa >> 32) & 0xFFu) < 0x80 || (static_cast<u32>(R.texa) & 0xFFu) >= 0x80) return false;  // the alpha bit comes through
+    if ((c.fba & 1u) || (R.dthe & 1u) || (c.test >> 14) & 1u) return false;
+    const u32 width = fbw * 64, columns = fbw * 4;
+    if (g_bprims != columns) return false;
+    float height = 0;
+    u64 seen = 0;
+    for (u32 k = 0; k < g_bprims; ++k) {
+        const GpuVertex &a = g_bv[k * 6], &b = g_bv[k * 6 + 5];
+        if (tfx == 0 && a.rgba != 0x80808080u) return false;
+        const float j = (a.x - 8.0f) / 16.0f;
+        if (j < 0 || j >= static_cast<float>(columns) || j != std::floor(j) || b.x != a.x + 8.0f || a.y != 0.0f || b.y <= 0.0f) return false;
+        if (k == 0) height = b.y;
+        if (b.y != height || a.q != 1.0f) return false;
+        const float du = a.s - (a.x - 8.0f), dv = a.t - a.y;
+        if (du < 0.0f || du >= 1.0f || dv < 0.0f || dv >= 1.0f || b.s - a.s != 8.0f || b.t - a.t != height) return false;
+        seen |= 1ull << static_cast<u32>(j);
+    }
+    if (columns > 64 || seen != (columns == 64 ? ~0ull : (1ull << columns) - 1)) return false;
+    const u32 h16 = static_cast<u32>(height);
+    if (static_cast<float>(h16) != height || (h16 & 63u)) return false;
+    const s32 scx0 = static_cast<s32>(c.scissor & 0x7FFu), scx1 = static_cast<s32>((c.scissor >> 16) & 0x7FFu) + 1;
+    const s32 scy0 = static_cast<s32>((c.scissor >> 32) & 0x7FFu), scy1 = static_cast<s32>((c.scissor >> 48) & 0x7FFu) + 1;
+    if (scx0 > 0 || scy0 > 0 || scx1 < static_cast<s32>(width) || scy1 < static_cast<s32>(h16)) return false;
+    const u32 rows = h16 / 64;  // page rows: 64 lines of 16-bit pixels, 32 of 32-bit ones
+    // the source: a 32-bit buffer at the texture's address, whatever its width
+    Target *src = nullptr;
+    for (auto &o : g_targets)
+        if (!o->depth && o->layout == kC32 && o->bp == tbp && o->bw && (!src || __builtin_popcountll(o->have) > __builtin_popcountll(src->have))) src = o.get();
+    if (!src) return false;
+    const u32 src_rows = (rows * fbw + src->bw - 1) / src->bw;
+    if (src_rows > src->rows()) return false;
+    Target *dst = get_target(false, fbp, fbw, kC32, rows * 32);
+    if (!dst || dst == src) return false;
+    dst->psm = PSMCT32;
+    load_rows(*src, row_mask(0, static_cast<s32>(src_rows) - 1));
+    prepare_rows(*dst, row_mask(0, static_cast<s32>(rows) - 1), 0, true);
+    src->used = g_frame;
+    const u32 mask16 = ((fbmsk >> 3) & 0x1Fu) | ((fbmsk >> 6) & 0x3E0u) | ((fbmsk >> 9) & 0x7C00u) | ((fbmsk >> 16) & 0x8000u);
+    const D3D11_BOX box{0, 0, 0, width, rows * 32, 1};
+    g_ctx->CopySubresourceRegion(g_dstcopy, 0, 0, 0, 0, dst->tex, 0, &box);
+    PsConst pc{};
+    pc.fbmask = mask16;
+    pc.tw = static_cast<s32>(fbw), pc.th = static_cast<s32>(src->bw);
+    const QuadConst qc{{-1.0f, 1.0f, -1.0f + 2.0f * static_cast<float>(width) / static_cast<float>(dst->w), 1.0f - 2.0f * static_cast<float>(rows * 32) / static_cast<float>(dst->h)}, {0, 0, 0, 0}};
+    quad_pass(dst->rtv, nullptr, dst->w, dst->h, g_ps_shuffle, src->srv, qc, g_blend_off, g_ds_off, g_dstcopy_srv, &pc);
+    g_n.shuffles++;
+    NLOG("shuffle %X from %X bw %u, %u rows, mask %04X", fbp, tbp, src->bw, rows, mask16);
+    return true;
+}
+
 void draw_batch() {
     const u32 attr = eff_prim();
     const Context &c = R.ctx[(attr >> 9) & 1u];
@@ -1402,6 +1574,7 @@ void draw_batch() {
     const s32 x0 = std::max({static_cast<s32>(std::ceil(std::max(g_bx0, -4096.0f))), scx0, 0}), x1 = std::min({static_cast<s32>(std::ceil(std::min(g_bx1, 8192.0f))), scx1, tex_w});
     const s32 y0 = std::max({static_cast<s32>(std::ceil(std::max(g_by0, -4096.0f))), scy0, 0}), y1 = std::min({static_cast<s32>(std::ceil(std::min(g_by1, 8192.0f))), scy1, static_cast<s32>(kMaxSide)});
     if (x0 >= x1 || y0 >= y1) return;
+    if (framekind == 2 && fpsm == PSMCT16 && tme && wfb && !abe && !wz && ztst == 1 && (at_always || at_never) && try_shuffle(c)) return;
 
     // the blend
     const u32 ba = static_cast<u32>(c.alpha) & 3u, bb = static_cast<u32>(c.alpha >> 2) & 3u, bc = static_cast<u32>(c.alpha >> 4) & 3u, bd = static_cast<u32>(c.alpha >> 6) & 3u;
@@ -1453,7 +1626,7 @@ void draw_batch() {
         if (wz && zpsm == PSMZ32) tz->z32 = true;
     }
     TexUse tex;
-    if (tme && wfb && !resolve_texture(c, tc, tex)) {
+    if (tme && wfb && !resolve_texture(c, tc, tz, tex)) {
         g_n.unsupported++;
         return;
     }
@@ -1473,6 +1646,14 @@ void draw_batch() {
             if (g_bprims <= g_opt.sw_prims) need_dst = true;
             else over = true, g_n.over_batches++;
         }
+    }
+
+    if (g_opt.log && framekind == 2 && tme) {
+        const GpuVertex &v0 = g_bv[0], &v5 = g_bv[5 % g_bv.size()], &l0 = g_bv[g_bv.size() - 6 < g_bv.size() ? g_bv.size() - 6 : 0], &l5 = g_bv.back();
+        NLOG("16-bit draw: fb %X bw %u psm %02X mask %08X tex0 %016llX tex1 %llX clamp %llX texa %llX test %llX alpha %llX abe %d fba %llX dthe %llX prims %u sprite %d | first %g,%g uv %g,%g q %g to %g,%g uv %g,%g rgba %08X | last %g,%g uv %g,%g to %g,%g uv %g,%g",
+             fbp, fbw, fpsm, fbmsk, static_cast<unsigned long long>(c.tex0), static_cast<unsigned long long>(c.tex1), static_cast<unsigned long long>(c.clamp), static_cast<unsigned long long>(R.texa),
+             static_cast<unsigned long long>(c.test), static_cast<unsigned long long>(c.alpha), abe, static_cast<unsigned long long>(c.fba), static_cast<unsigned long long>(R.dthe), g_bprims, g_bsprite,
+             v0.x, v0.y, v0.s, v0.t, v0.q, v5.x, v5.y, v5.s, v5.t, v0.rgba, l0.x, l0.y, l0.s, l0.t, l5.x, l5.y, l5.s, l5.t);
     }
 
     // rows, and the ones a single sprite writes whole
@@ -2087,10 +2268,10 @@ void print_stats(const char *when) {
     const auto u = [](u64 v) { return static_cast<unsigned long long>(v); };
     std::fprintf(stderr,
                  "[native] %s frame %llu: batches %llu draws %llu prims %llu | read back %llu (%llu px) loaded %llu (%llu px) dead rows %llu clears %llu | textures made %llu (%llu px) hits %llu "
-                 "direct %llu self %llu | uploads %llu (%llu px) downloads %llu | shader-blend batches %llu (%llu not one by one) two-pass %llu factor over 1 %llu unsupported %llu | lines %llu points %llu | "
+                 "direct %llu self %llu | uploads %llu (%llu px) downloads %llu | shader-blend batches %llu (%llu not one by one) two-pass %llu factor over 1 %llu unsupported %llu shuffles %llu rows moved on the card %llu depth pages as colour %llu | lines %llu points %llu | "
                  "targets %zu textures %zu\n",
                  when, u(g_frame), u(n.batches), u(n.draws), u(n.prims), u(n.readbacks), u(n.readback_pixels), u(n.loads), u(n.load_pixels), u(n.dead_rows), u(n.clears), u(n.decodes),
-                 u(n.decode_pixels), u(n.tex_hits), u(n.direct), u(n.feedback), u(n.uploads), u(n.upload_pixels), u(n.downloads), u(n.sw_batches), u(n.sw_inexact), u(n.two_pass), u(n.over_batches), u(n.unsupported),
+                 u(n.decode_pixels), u(n.tex_hits), u(n.direct), u(n.feedback), u(n.uploads), u(n.upload_pixels), u(n.downloads), u(n.sw_batches), u(n.sw_inexact), u(n.two_pass), u(n.over_batches), u(n.unsupported), u(n.shuffles), u(n.moved_rows), u(n.converted_pages),
                  u(g_lines), u(g_points), g_targets.size(), g_textures.size());
     std::fprintf(stderr, "[native]   ms a frame: all %.2f", g_busy_ms / static_cast<double>(std::max<u64>(g_frame, 1)));
     for (int i = 0; i < kTimes; ++i) std::fprintf(stderr, ", %s %.2f", kTimeNames[i], g_time[i] / static_cast<double>(std::max<u64>(g_frame, 1)));
@@ -2124,6 +2305,18 @@ bool b_open(const BackendOptions &) {
     QueryPerformanceFrequency(&g_freq);
     build_tables();
     if (!open_device()) return false;
+    {
+        // for each pixel of a 32-bit colour page, the pixel of a 32-bit depth page that lies at the same bytes
+        std::vector<u8> where(8192 / 4 * 2), lut(64 * 32 * 2);
+        for (u32 y = 0; y < 32; ++y)
+            for (u32 x = 0; x < 64; ++x) where[g_off[kZ32][y * 64 + x] / 4 * 2] = static_cast<u8>(x), where[g_off[kZ32][y * 64 + x] / 4 * 2 + 1] = static_cast<u8>(y);
+        for (u32 y = 0; y < 32; ++y)
+            for (u32 x = 0; x < 64; ++x) lut[(y * 64 + x) * 2] = where[g_off[kC32][y * 64 + x] / 4 * 2], lut[(y * 64 + x) * 2 + 1] = where[g_off[kC32][y * 64 + x] / 4 * 2 + 1];
+        D3D11_TEXTURE2D_DESC d{};
+        d.Width = 64, d.Height = 32, d.MipLevels = 1, d.ArraySize = 1, d.Format = DXGI_FORMAT_R8G8_UINT, d.SampleDesc.Count = 1, d.Usage = D3D11_USAGE_IMMUTABLE, d.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+        const D3D11_SUBRESOURCE_DATA init{lut.data(), 128, 0};
+        if (SUCCEEDED(g_dev->CreateTexture2D(&d, &init, &g_lut_tex))) g_dev->CreateShaderResourceView(g_lut_tex, nullptr, &g_lut_srv);
+    }
     reset_batch();
     std::fprintf(stderr, "[native] Splashdown's Direct3D 11 renderer, 1x%s\n", g_swap ? ", in the window" : "");
     return true;

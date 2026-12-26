@@ -41,7 +41,7 @@ cbuffer PSC : register(b0) {
     uint f_fogcol;
     uint f_ta0;
     uint f_ta1;
-    uint f_texkind;    // 0 decoded texture, 1 a 32-bit target, 2 the same read as 24 bit, 3 a 16-bit target
+    uint f_texkind;    // 0 decoded texture, 1 a 32-bit target, 2 the same read as 24 bit, 3 a 16-bit target, 4 a depth target as PSMZ32, 5 as PSMZ24
     uint f_framekind;  // 0 32 bit, 1 24 bit, 2 16 bit
     float f_zmax;
     uint f_abcd;       // ALPHA A, B, C, D in two bits each
@@ -82,8 +82,15 @@ uint4 texel(int2 p, int level) {
     int tw = max(f_tw - level, 0), th = max(f_th - level, 0);
     p.x = wrap_coord(p.x, 1 << tw, f_wms, f_region.x >> level, f_region.y >> level);
     p.y = wrap_coord(p.y, 1 << th, f_wmt, f_region.z >> level, f_region.w >> level);
-    uint4 c = uint4(Tex.Load(int3(p, level)) * 255.0 + 0.5);
     bool aem = (f_flags & 512) != 0;
+    if (f_texkind >= 4) {
+        // a depth buffer read as a texture: its number, byte by byte
+        uint z = uint(min(Tex.Load(int3(p, 0)).r * 4294967296.0, 4294967040.0));
+        uint4 zc = uint4(z & 255, (z >> 8) & 255, (z >> 16) & 255, z >> 24);
+        if (f_texkind == 5) zc.a = (aem && (z & 0xFFFFFF) == 0) ? 0 : f_ta0;
+        return zc;
+    }
+    uint4 c = uint4(Tex.Load(int3(p, level)) * 255.0 + 0.5);
     if (f_texkind == 2) c.a = (aem && c.r == 0 && c.g == 0 && c.b == 0) ? 0 : f_ta0;
     else if (f_texkind == 3) c.a = c.a >= 128 ? f_ta1 : ((aem && c.r == 0 && c.g == 0 && c.b == 0) ? 0 : f_ta0);
     return c;
@@ -91,8 +98,9 @@ uint4 texel(int2 p, int level) {
 
 // The GS weighs the four texels in whole sixteenths and cuts the fractions off (raster.cpp, sample_with).
 uint4 sample_level(float2 uv, int level, bool lin) {
-    if (!lin) return texel(int2(floor(uv)), level);
-    uv -= 0.5;
+    // a 1024th of a texel on top: a coordinate that lands on a whole number must not fall to the texel before it by the card's rounding
+    if (!lin) return texel(int2(floor(uv + 1.0 / 1024.0)), level);
+    uv -= 0.5 - 1.0 / 1024.0;
     int2 p0 = int2(floor(uv));
     int2 g = int2((uv - float2(p0)) * 16.0);
     int4 c00 = int4(texel(p0, level)), c10 = int4(texel(p0 + int2(1, 0), level));
@@ -244,6 +252,25 @@ PSOut ps_main(VSOut i) {
 }
 
 // ---- helpers: a rectangle of a target or of the window
+struct QuadOut0 {
+    float4 pos : SV_Position;
+    float2 uv : TEXCOORD0;
+};
+
+// The channel shuffle (native_backend.cpp, try_shuffle): the lower half of each source pixel into the upper half of the frame's pixel at
+// the same place in the bytes. f_fbmask: the 16 bits the frame keeps; f_tw, f_th: the frame's and the source's width in pages.
+float4 ps_shuffle(QuadOut0 i) : SV_Target0 {
+    int2 p = int2(i.pos.xy);
+    uint q = uint(p.x) / 64 + (uint(p.y) / 32) * uint(f_tw);
+    int2 sp = int2(int(q % uint(f_th)) * 64 + (p.x & 63), int(q / uint(f_th)) * 32 + (p.y & 31));
+    uint4 s = uint4(Tex.Load(int3(sp, 0)) * 255.0 + 0.5);
+    uint4 d = uint4(Dst.Load(int3(p, 0)) * 255.0 + 0.5);
+    uint keep_b = f_fbmask & 255, keep_a = (f_fbmask >> 8) & 255;
+    uint b = (d.b & keep_b) | (s.r & ~keep_b & 255);
+    uint a = (d.a & keep_a) | (s.g & ~keep_a & 255);
+    return float4(float(d.r), float(d.g), float(b), float(a)) / 255.0;
+}
+
 struct QuadOut {
     float4 pos : SV_Position;
     float2 uv : TEXCOORD0;
@@ -288,4 +315,14 @@ float4 ps_overlay(QuadOut i) : SV_Target0 {
     float2 size;
     Tex.GetDimensions(size.x, size.y);
     return Tex.SampleLevel(LinearSampler, i.uv / size, 0);
+}
+
+// A page of a depth buffer as the colours the same bytes are in a 32-bit colour buffer (the two layouts order a page's blocks differently).
+// Lut: for a pixel of the colour page, the pixel of the depth page at the same bytes. q_uv.xy: the depth page's corner.
+Texture2D<uint2> Lut : register(t1);
+float4 ps_depth_as_colour(QuadOut i) : SV_Target0 {
+    int2 p = int2(i.pos.xy);
+    uint2 at = Lut.Load(int3(p.x & 63, p.y & 31, 0));
+    uint z = uint(min(DepthTex.Load(int3(int2(q_uv.xy) + int2(at), 0)) * 4294967296.0, 4294967040.0));
+    return float4(float(z & 255), float((z >> 8) & 255), float((z >> 16) & 255), float(z >> 24)) / 255.0;
 }
