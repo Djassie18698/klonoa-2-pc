@@ -26,6 +26,11 @@ struct CodegenOptions {
     std::string output;
     std::uint32_t unit_bits = 14;
     std::set<std::uint32_t> probes;
+    // Addresses of the boot program where native code may take over (eerecomp --natives, runtime/include/ps2/native.hpp). The
+    // translation asks ps2::native_call() there before the instruction: true means the call was handled natively (the handler
+    // set the result registers) and the code returns to the caller as `jr ra` would; false means the translated code goes on.
+    // Mostly the first instruction of a function. Empty: nothing is written and the output is what it was without the option.
+    std::set<std::uint32_t> natives;
     std::map<std::uint32_t, Toggle> toggles;
     // Not 0: the translation becomes a loadable library of the runner (runtime/src/ee_live.cpp) and table.cpp exports its
     // ps2_ee_live_stamp() and ps2_ee_live_init() instead of register_generated_code().

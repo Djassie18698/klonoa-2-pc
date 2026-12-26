@@ -21,6 +21,7 @@
 #include "load_stats.hpp"
 #include "ps2/generated.hpp"
 #include "ps2/memory.hpp"
+#include "ps2/native.hpp"
 #include "ps2/hide_home.hpp"
 #include "ps2/os.hpp"
 #include "ps2/pace.hpp"
@@ -954,6 +955,7 @@ bool load_elf(std::span<const std::uint8_t> data, std::uint32_t &entry) {
         }
     }
     if (boot_program) note_program_words();
+    if (boot_program) native::program_loaded();  // native hooks of this game's port, if the build has any (ps2/native.hpp)
     return true;
 }
 

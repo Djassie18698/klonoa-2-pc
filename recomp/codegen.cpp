@@ -104,6 +104,17 @@ public:
         return rows;
     }
 
+    // Native hooks that cannot work where they are, with the reason: the translation writes nothing for them.
+    std::map<std::uint32_t, const char *> natives_refused() const {
+        std::map<std::uint32_t, const char *> refused;
+        if (!boot_program()) return refused;
+        for (const std::uint32_t a : options_.natives) {
+            if (!p_.is_code(a)) refused.emplace(a, "it is not in the translated code (data, or code that was not found)");
+            else if (p_.is_code(a - 4u) && has_delay_slot(at(a - 4u).op)) refused.emplace(a, "it is the delay slot of the instruction before it");
+        }
+        return refused;
+    }
+
     const std::set<std::uint32_t> &toggles_used() const { return toggles_used_; }
     const std::map<std::uint32_t, const char *> &toggles_refused() const { return toggles_refused_; }
 
@@ -368,6 +379,11 @@ private:
                 emit_inline_guard(a, pending_);
             }
             if (options_.probes.count(a)) line(std::format("probe(c, {});", pc(a)));
+            if (native_at(a)) {
+                // The instructions before it are charged first, so the handler sees the clock the instruction would.
+                flush();
+                line(std::format("if (native_call(c, {})) {{ c.pc = c.r[31].w[0]; return; }}", pc(a)));
+            }
             const Insn i = at(a);
             const Flow fl = flow(i.op);
             if (fl != Flow::None) refuse(i, false);
@@ -551,6 +567,14 @@ private:
     }
 
     bool live_window() const { return options_.live_stamp && !relocatable_; }
+
+    // Native hooks (CodegenOptions::natives) belong to the boot program only: a module or a code window has other code at
+    // the same addresses.
+    bool boot_program() const { return prefix_.empty() && !relocatable_ && !options_.live_stamp; }
+    bool native_at(std::uint32_t a) const { return boot_program() && options_.natives.count(a) != 0; }
+    // An address where something outside the translated code looks at the registers (a probe, a native hook): the
+    // shortcuts that join instructions across it stop there, as they do at a probe.
+    bool watched(std::uint32_t a) const { return options_.probes.count(a) != 0 || native_at(a); }
 
     static bool may_interrupt(const Insn &i) { return i.op == Ei || (i.op == Mtc0 && i.rd() == 12); }
 
@@ -1047,10 +1071,10 @@ private:
         const std::uint32_t x = i.rt() == 0 ? i.rs() : i.rs() == 0 ? i.rt() : 0u;
         const std::uint32_t t = i.branch_target(), a = i.pc;
         if (x == 0 || t >= a || !in_unit(t) || !have_label(t)) return 0;
-        if (options_.probes.count(a) || options_.toggles.count(a) || options_.probes.count(a + 4) || options_.toggles.count(a + 4)) return 0;
+        if (watched(a) || options_.toggles.count(a) || watched(a + 4) || options_.toggles.count(a + 4)) return 0;
         int counts = 0;
         for (std::uint32_t p = t; p < a; p += 4) {
-            if (!p_.is_code(p) || (p != t && labels_.count(p)) || options_.probes.count(p) || options_.toggles.count(p)) return 0;
+            if (!p_.is_code(p) || (p != t && labels_.count(p)) || watched(p) || options_.toggles.count(p)) return 0;
             const Insn s = at(p);
             if (s.word == 0u) continue;
             if ((s.op != Addiu && s.op != Addi) || s.rs() != x || s.rt() != x || s.simm() != -1) return 0;
@@ -1214,7 +1238,7 @@ private:
         if (vu0_old_ || vu0_flag_effect(i) != Vu0Flags::Sets) return false;
         return vu0_flags_dead(i.pc, [&](std::uint32_t a, Insn &next) {
             // An inline guard can leave through the dispatcher before the instruction that sets the flags again.
-            if (!in_unit(a) || !p_.is_code(a) || labels_.count(a) || p_.inline_guards.count(a) || options_.probes.count(a) || options_.toggles.count(a))
+            if (!in_unit(a) || !p_.is_code(a) || labels_.count(a) || p_.inline_guards.count(a) || watched(a) || options_.toggles.count(a))
                 return false;
             next = at(a);
             return flow(next.op) == Flow::None;
@@ -1228,11 +1252,11 @@ private:
     bool vu0_known_flushed(std::uint32_t pc, unsigned reg, unsigned lanes) const {
         if (vu0_old_ || known_off_) return false;
         return recomp::vu0_known_flushed(pc, reg, lanes, [&](std::uint32_t a, Insn &prev) {
-            if (labels_.count(a) || options_.probes.count(a) || options_.toggles.count(a)) return false;
+            if (labels_.count(a) || watched(a) || options_.toggles.count(a)) return false;
             if (a < base_ + 8u || !in_unit(a - 4u) || !p_.is_code(a - 4u) || !p_.is_code(a - 8u)) return false;
             prev = at(a - 4u);
             if (flow(prev.op) != Flow::None || flow(at(a - 8u).op) != Flow::None) return false;  // a jump, or the delay slot of one
-            return !options_.probes.count(a - 4u) && !options_.toggles.count(a - 4u);
+            return !watched(a - 4u) && !options_.toggles.count(a - 4u);
         });
     }
     // The K arguments for a call: "<F, KS, KT, KA>" when any is known, else "" (the call stays as it was).
@@ -1767,7 +1791,12 @@ void generate(const std::vector<Translation> &translations, const CodegenOptions
     // A live library (options.live_stamp, runtime/src/ee_live.cpp) is compiled against the live variant of the runtime headers: the
     // runner's functions are reached through a table (ps2/ee_live_abi.hpp), defined once in table.cpp.
     const bool live = options.live_stamp != 0;
-    header << "#pragma once\n\n" << (live ? "#define PS2_LIVE_EE 1\n" : "") << "#include \"ps2/generated.hpp\"\n\nnamespace gen {\n";
+    header << "#pragma once\n\n" << (live ? "#define PS2_LIVE_EE 1\n" : "") << "#include \"ps2/generated.hpp\"\n";
+    // Native hooks (CodegenOptions::natives): the units call ps2::native_call(), and the table tells the runtime where
+    const bool natives = !live && !options.natives.empty();
+    if (natives) header << "#include \"ps2/native.hpp\"\n";
+    header << "\nnamespace gen {\n";
+    std::map<std::uint32_t, const char *> natives_refused;
     if (live) table << "#define PS2_LIVE_EE 1\n#define PS2_LIVE_EE_DEFINE 1\n#include \"ps2/ee_live_abi.hpp\"\n";
     table << "#include \"units.hpp\"\n\nnamespace gen {\n\n";
     std::size_t written = 0, main_units = 0, module_count = 0;
@@ -1776,6 +1805,10 @@ void generate(const std::vector<Translation> &translations, const CodegenOptions
     std::map<std::uint32_t, const char *> toggles_refused;
     for (const Translation &t : translations) {
         Generator generator(t, options);
+        if (natives) {
+            const auto refused = generator.natives_refused();
+            natives_refused.insert(refused.begin(), refused.end());
+        }
         const std::vector<UnitRow> rows = generator.run();
         toggles_used.insert(generator.toggles_used().begin(), generator.toggles_used().end());
         toggles_refused.insert(generator.toggles_refused().begin(), generator.toggles_refused().end());
@@ -1830,8 +1863,16 @@ void generate(const std::vector<Translation> &translations, const CodegenOptions
         table << "PS2_LIVE_EXPORT const std::uint32_t *ps2_ee_live_soft(std::uint32_t module, std::uint32_t *count) {\n    *count = 0;\n    switch (module) {\n"
               << soft_cases.str() << "    default: break;\n    }\n    return nullptr;\n}\n";
     } else {
+        std::size_t native_count = 0;
+        if (natives) {
+            table << "const std::uint32_t kNatives[] = {";
+            for (const std::uint32_t a : options.natives)
+                if (!natives_refused.count(a)) table << (native_count++ % 8 ? " " : "\n    ") << hex(a) << ",";
+            table << "\n};\n\n";
+        }
         table << "}\n\nvoid register_generated_code() { ps2::register_units(gen::kUnits, " << main_units << "u);";
         if (module_count) table << " ps2::register_modules(gen::kModules, " << module_count << "u);";
+        if (natives) table << " ps2::native::compiled(gen::kNatives, " << native_count << "u);";
         table << " }\n";
     }
     write_if_changed(ps2::os::path(options.output) / "units.hpp", header.str());
@@ -1848,9 +1889,15 @@ void generate(const std::vector<Translation> &translations, const CodegenOptions
     // A switched instruction that did not get both its versions is named: the patch it belongs to works only in part.
     for (const auto &[a, toggle] : options.toggles)
         if (!toggles_used.count(a)) toggles_refused.emplace(a, "it is not in the translated code (data, or code that was not found)");
+    if (!natives_refused.empty()) {
+        std::string list;
+        for (const auto &[a, reason] : natives_refused) list += std::format("\n  native hook at 0x{:08X} cannot be used: {}", a, reason);
+        throw std::runtime_error("the list of native hooks does not fit this program:" + list);
+    }
     std::string summary;
+    if (natives) summary = std::format(", {} native hooks", options.natives.size());
     if (!options.toggles.empty())
-        summary = std::format(", {} of {} switched instructions in both versions", options.toggles.size() - toggles_refused.size(), options.toggles.size());
+        summary += std::format(", {} of {} switched instructions in both versions", options.toggles.size() - toggles_refused.size(), options.toggles.size());
     if (!options.quiet) {
         for (const auto &[a, reason] : toggles_refused)
             std::fprintf(stderr, "eerecomp: switched instruction at 0x%08X not used: %s\n", a, reason);

@@ -140,8 +140,36 @@ std::map<std::uint32_t, Toggle> read_toggles(const std::string &path) {
     return toggles;
 }
 
+// Native hooks (codegen.hpp, CodegenOptions::natives), one per line: the address in hex (0x or not), then anything, such as
+// the function's name; '#' starts a comment. A line that does not start with an address is an error, not skipped: a
+// hook that silently does nothing is harder to find than a build that stops.
+std::set<std::uint32_t> read_natives(const std::string &path) {
+    std::ifstream in(ps2::os::path(path));
+    if (!in) throw std::runtime_error("cannot read " + path);
+    std::set<std::uint32_t> natives;
+    std::size_t number = 0;
+    for (std::string text; std::getline(in, text);) {
+        ++number;
+        text = text.substr(0, text.find('#'));
+        std::istringstream fields(text);
+        std::string first;
+        if (!(fields >> first)) continue;
+        std::size_t used = 0;
+        unsigned long long value = 0;
+        try {
+            value = std::stoull(first, &used, 16);
+        } catch (const std::exception &) {
+            used = 0;
+        }
+        if (used != first.size() || value > UINT32_MAX || (value & 3u))
+            throw std::runtime_error(path + " line " + std::to_string(number) + ": '" + first + "' is not the address of an instruction");
+        natives.insert(static_cast<std::uint32_t>(value));
+    }
+    return natives;
+}
+
 int usage() {
-    std::fprintf(stderr, "usage: eerecomp <elf> [--entries file] [--modules dir] [--overlays dir] [--programs dir] [--probes file] [--toggles file] [--out dir] [--stats]\n");
+    std::fprintf(stderr, "usage: eerecomp <elf> [--entries file] [--modules dir] [--overlays dir] [--programs dir] [--probes file] [--natives file] [--toggles file] [--out dir] [--stats]\n");
     std::fprintf(stderr, "       eerecomp --live-image <captured.bin> --base <hex> --stamp <hex> --out <dir> [--entry <hex>]... [--expect-name <base_crc>] [--dense-checks]\n");
     return 2;
 }
@@ -219,7 +247,7 @@ int main(int argc, char **argv) {
             return 1;
         }
     }
-    std::string elf_path = argv[1], entries_path, out, probes_path, toggles_path, modules_dir, overlays_dir, programs_dir;
+    std::string elf_path = argv[1], entries_path, out, probes_path, natives_path, toggles_path, modules_dir, overlays_dir, programs_dir;
     bool stats = false;
     for (int i = 2; i < argc; ++i) {
         const std::string arg = argv[i];
@@ -227,6 +255,7 @@ int main(int argc, char **argv) {
         else if (arg == "--stats") stats = true;
         else if (arg == "--out" && i + 1 < argc) out = argv[++i];
         else if (arg == "--probes" && i + 1 < argc) probes_path = argv[++i];
+        else if (arg == "--natives" && i + 1 < argc) natives_path = argv[++i];
         else if (arg == "--toggles" && i + 1 < argc) toggles_path = argv[++i];
         else if (arg == "--modules" && i + 1 < argc) modules_dir = argv[++i];
         else if (arg == "--overlays" && i + 1 < argc) overlays_dir = argv[++i];
@@ -396,6 +425,7 @@ int main(int argc, char **argv) {
             options.output = out;
             if (!probes_path.empty())
                 for (std::uint32_t a : read_entries(probes_path).main) options.probes.insert(a);
+            if (!natives_path.empty()) options.natives = read_natives(natives_path);
             if (!toggles_path.empty()) options.toggles = read_toggles(toggles_path);
             generate(translations, options);
         }

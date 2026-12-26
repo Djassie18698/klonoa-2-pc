@@ -1045,6 +1045,20 @@ void set_connected(int pad, bool connected) {
 
 std::uint16_t rumble(int pad) { return pad >= 0 && pad < kHostPads ? g_feel[pad].rumble.load(std::memory_order_relaxed) : 0; }
 
+HostPad host_pad_state(int pad) {
+    HostPad h;
+    if (pad < 0 || pad >= kHostPads) return h;
+    h.connected = g_pads[pad].connected;
+    h.buttons = g_pads[pad].buttons;
+    std::memcpy(h.axes, g_pads[pad].axes, 4);
+    std::memcpy(h.pressure, g_feel[pad].pressure, 16);
+    return h;
+}
+
+void set_host_rumble(int pad, std::uint16_t motors) {
+    if (pad >= 0 && pad < kHostPads) g_feel[pad].rumble.store(motors, std::memory_order_relaxed);
+}
+
 }
 
 namespace ps2::iop::sio2 {

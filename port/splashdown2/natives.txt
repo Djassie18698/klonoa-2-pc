@@ -1,0 +1,41 @@
+# Splashdown: Rides Gone Wild (USA, SLUS-20686): where native code may take over (docs/native-hooks.md).
+# One address a line, then the name the native code gives it. scripts/port.sh hands this file to eerecomp --natives
+# unless games/splashdown2/natives.txt exists. Addresses are those of the boot program SLUS_206.86.
+
+# ---- files (files.cpp): the game's own file class, PSXFileIO ----
+002677D0 PSXFileIO::Read(dst, bytes, file)
+00267AE8 PSXFileIO::Read, where it returns (compare mode)
+00267B20 PSXFileIO::ReadSectorsAsync(buf, bytes, bufsize, file, wait, *err)
+00267C28 PSXFileIO::ReadSectorsAsync, where it returns (compare mode)
+00267C80 PSXFileIO::IsIdle, where it returns (compare mode)
+00267CD0 PSXFileIO::Finish, where it returns (compare mode)
+
+# ---- pad (pad.cpp): Sony's libpad 2500 ----
+0038B860 scePadInit(mode)
+0038BA40 scePadEnd()
+0038BAC0 scePadPortOpen(port, slot, buffer)
+0038BE10 scePadRead(port, slot, data)
+0038BE90 scePadGetState(port, slot)
+0038BFA8 scePadGetReqState(port, slot)
+0038C030 scePadInfoAct(port, slot, actuator, term)
+0038C270 scePadInfoMode(port, slot, term, index)
+0038C3A8 scePadSetMainMode(port, slot, mode, lock)
+0038C460 scePadSetActDirect(port, slot, data)
+0038C520 scePadSetActAlign(port, slot, data)
+0038C760 scePadInfoPressMode(port, slot)
+0038C7C0 scePadEnterPressMode(port, slot)
+# not in the translation (nothing in the program reaches them): scePadPortClose 0x0038BCA8, scePadExitPressMode 0x0038C818,
+# and scePadInfoComb 0x0038C150 is left to libpad's own code (the game never calls it)
+# where some of them return, to print what the game's own libpad answers (PS2_NATIVE=pad=watch)
+0038B998 scePadInit returns
+0038BC9C scePadPortOpen returns
+0038BE84 scePadRead returns
+0038BF00 scePadGetState returns
+0038BFF0 scePadGetReqState returns
+0038C148 scePadInfoAct returns
+0038C3A0 scePadInfoMode returns
+0038C454 scePadSetMainMode returns
+0038C518 scePadSetActDirect returns
+0038C5F0 scePadSetActAlign returns
+0038C7B4 scePadInfoPressMode returns
+0038C80C scePadEnterPressMode returns

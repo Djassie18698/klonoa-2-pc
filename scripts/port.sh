@@ -258,6 +258,15 @@ fi
 echo "${elf#$ROOT/}"
 toggles=()
 [ ! -f "$game/toggles.txt" ] || toggles=(--toggles "$game/toggles.txt")  # instructions a patch switches at run time (pnach.py)
+# Native hooks (docs/native-hooks.md): the addresses where native code may take over, one per line, in natives.txt of the game
+# folder. A game with native code in the source tree (port/<name>/) brings its own list, which is used when the game folder has none,
+# and that folder's .cpp files are compiled into the game's program. Neither there: nothing changes.
+natives=()
+port_dir=
+[ ! -d "$ROOT/port/$name" ] || port_dir="$ROOT/port/$name"
+if [ -f "$game/natives.txt" ]; then natives=(--natives "$game/natives.txt")
+elif [ -n "$port_dir" ] && [ -f "$port_dir/natives.txt" ]; then natives=(--natives "$port_dir/natives.txt"); fi
+[ ${#natives[@]} -eq 0 ] || echo "native hooks: ${natives[1]#$ROOT/}$([ -z "$port_dir" ] || echo ", native code: ${port_dir#$ROOT/}")"
 modules=()
 if grep -q SNR2 "$elf" || grep -qa xff2 "$elf"; then
   "${py[@]}" -I "$here/disc.py" modules "$iso" "$game/modules"
@@ -278,7 +287,7 @@ count_programs() { if [ -d "$game/programs" ]; then find "$game/programs" -type 
 translate() {
   local programs=()
   [ ! -d "$game/programs" ] || programs=(--programs "$game/programs")
-  "$tools/eerecomp" "$elf" --entries "$game/entries.txt" "${modules[@]}" "${overlays[@]}" "${programs[@]}" "${toggles[@]}" --out "$generated" | tail -1
+  "$tools/eerecomp" "$elf" --entries "$game/entries.txt" "${modules[@]}" "${overlays[@]}" "${programs[@]}" "${toggles[@]}" "${natives[@]}" --out "$generated" | tail -1
 }
 
 echo "== [3/6] machine code to C++"
@@ -307,10 +316,11 @@ build_runner() {
   renderer_arguments
   config="sdl2-required ${cxx_flags[*]} ${runtime_lib:-own runtime}"
   [ -z "$renderer_lib" ] || config="$config pcsx2-renderer $renderer_lib"  # nothing added without it, so folders from before keep their configuration; the app looks for the word
+  [ -z "$port_dir" ] || config="$config native-port $port_dir"  # the same: only a game with native code gets the word
   check_configuration "$native" PS2_GENERATED
   if [ ! -f "$native/build.ninja" ] || [ "$(cat "$native/.port-config" 2> /dev/null)" != "$config" ]; then
     rm -f "$native/.port-config"  # written again only when the configuration is whole
-    configure_folder "$native" PS2_GENERATED -DCMAKE_BUILD_TYPE=$build_type "${cxx_flags[@]}" -DPS2_GENERATED="$generated" -DPS2_RUNTIME_LIB="$runtime_lib" -DPS2_REQUIRE_SDL2=ON "${renderer_args[@]}" || return 1
+    configure_folder "$native" PS2_GENERATED -DCMAKE_BUILD_TYPE=$build_type "${cxx_flags[@]}" -DPS2_GENERATED="$generated" -DPS2_RUNTIME_LIB="$runtime_lib" -DPS2_REQUIRE_SDL2=ON -DPS2_PORT_DIR="$port_dir" "${renderer_args[@]}" || return 1
     echo "$config" > "$native/.port-config"
   fi
   # a unit that crashes the compiler is built again a step lower (scripts/build_units.sh); a real error stops here as before

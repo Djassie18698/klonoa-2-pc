@@ -27,6 +27,16 @@ void set_axis(int pad, int axis, std::uint8_t value);
 void set_pressure(int pad, int button, std::uint8_t value);
 void set_connected(int pad, bool connected);
 std::uint16_t rumble(int pad);
+// For native pad code (ps2/native.hpp): a host pad as it is latched for this frame, and the motors as rumble() gives them
+// to the window (small motor in bit 0, large motor's strength in bits 8-15).
+struct HostPad {
+    bool connected = false;
+    std::uint16_t buttons = 0;
+    std::uint8_t axes[4] = {0x80, 0x80, 0x80, 0x80};
+    std::uint8_t pressure[16] = {};
+};
+HostPad host_pad_state(int pad);
+void set_host_rumble(int pad, std::uint16_t motors);
 void flush_cards();
 void flush_cards_now(bool hurry);
 bool card_image(std::vector<std::uint8_t> &out, bool wait);
