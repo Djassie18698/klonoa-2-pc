@@ -17,9 +17,13 @@
 #include <cstdlib>
 #include <cstring>
 #include <array>
+#include <filesystem>
+#include <fstream>
+#include <iterator>
 #include <map>
 #include <memory>
 #include <string>
+#include <thread>
 #include <unordered_map>
 #include <vector>
 
@@ -299,15 +303,19 @@ struct Bound {
     s32 sc[4] = {-1, -1, -1, -1};
 } g_bound;
 
-bool compile(const char *entry, const char *profile, ID3DBlob **out, const D3D_SHADER_MACRO *macros = nullptr) {
-    ID3DBlob *errors = nullptr;
-    const HRESULT hr = D3DCompile(kNativeHlsl, std::strlen(kNativeHlsl), "native_shaders.hlsl", macros, nullptr, entry, profile, D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, out, &errors);
+std::string g_cache;  // the folder for compiled shaders; empty: none
+bool compile(const char *entry, const char *profile, std::vector<u8> &out, const D3D_SHADER_MACRO *macros) {
+    ID3DBlob *blob = nullptr, *errors = nullptr;
+    const HRESULT hr = D3DCompile(kNativeHlsl, std::strlen(kNativeHlsl), "native_shaders.hlsl", macros, nullptr, entry, profile, D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &blob, &errors);
     if (FAILED(hr)) {
         std::fprintf(stderr, "[native] shader %s: %s\n", entry, errors ? static_cast<const char *>(errors->GetBufferPointer()) : "no message");
         if (errors) errors->Release();
         return false;
     }
     if (errors) errors->Release();
+    const u8 *at = static_cast<const u8 *>(blob->GetBufferPointer());
+    out.assign(at, at + blob->GetBufferSize());
+    blob->Release();
     return true;
 }
 
@@ -458,15 +466,55 @@ bool make_shaders() {
                {"ps_ordered", nullptr, &g_ps_ordered, ordered, 1}, {"ps_point_down", nullptr, &g_ps_point_down, nullptr, 1}, {"ps_number_as_colour", nullptr, &g_ps_number_as_colour, nullptr, 1},
                {"ps_main", nullptr, &g_ps, g_vendor == 0x1002 ? cards_depth : nullptr, 2}, {"ps_depth_as_colour", nullptr, &g_ps_depth_as_colour, nullptr, 2}, {"ps_depth_out", nullptr, &g_ps_depth_out, nullptr, 2}, {"ps_depth_in", nullptr, &g_ps_depth_in, nullptr, 2},
                {"ps_shuffle", nullptr, &g_ps_shuffle, nullptr, 0}, {"ps_down", nullptr, &g_ps_down, nullptr, 0}, {"ps_up", nullptr, &g_ps_up, nullptr, 0}, {"ps_show", nullptr, &g_ps_show, nullptr, 0}, {"ps_overlay", nullptr, &g_ps_overlay, nullptr, 0}};
-    for (const auto &p : all) {
+    // Compiled side by side, and kept in the cache folder under a name made of everything they are compiled from.
+    constexpr std::size_t n = std::size(all);
+    std::vector<u8> code[n];
+    bool kept[n] = {};
+    std::string file[n];
+    std::vector<std::thread> work;
+    for (std::size_t k = 0; k < n; ++k) {
+        const auto &p = all[k];
         if (p.when && (p.when == 1) != g_ord) continue;
-        ID3DBlob *b = nullptr;
-        if (!compile(p.entry, p.vs ? "vs_5_0" : "ps_5_0", &b, p.macros)) return false;
-        const HRESULT hr = p.vs ? g_dev->CreateVertexShader(b->GetBufferPointer(), b->GetBufferSize(), nullptr, p.vs) : g_dev->CreatePixelShader(b->GetBufferPointer(), b->GetBufferSize(), nullptr, p.ps);
-        b->Release();
+        if (!g_cache.empty()) {
+            u64 h = 0xCBF29CE484222325ull;
+            const auto mix = [&h](const char *t) {
+                do h = (h ^ static_cast<u8>(*t)) * 0x100000001B3ull;
+                while (*t++);
+            };
+            mix(kNativeHlsl);
+            for (const D3D_SHADER_MACRO *m = p.macros; m && m->Name; ++m) mix(m->Name), mix(m->Definition);
+            char name[96];
+            std::snprintf(name, sizeof name, "/native_%s_%d_%016llx.bin", p.entry, D3D_COMPILER_VERSION, static_cast<unsigned long long>(h));
+            file[k] = g_cache + name;
+            std::ifstream in(os::path(file[k]), std::ios::binary);
+            code[k].assign(std::istreambuf_iterator<char>(in), {});
+            kept[k] = !code[k].empty();
+        }
+        if (!kept[k]) work.emplace_back([&p, &out = code[k]] { compile(p.entry, p.vs ? "vs_5_0" : "ps_5_0", out, p.macros); });
+    }
+    for (std::thread &t : work) t.join();
+    for (std::size_t k = 0; k < n; ++k) {
+        const auto &p = all[k];
+        if (p.when && (p.when == 1) != g_ord) continue;
+        const auto make = [&] { return p.vs ? g_dev->CreateVertexShader(code[k].data(), code[k].size(), nullptr, p.vs) : g_dev->CreatePixelShader(code[k].data(), code[k].size(), nullptr, p.ps); };
+        if (code[k].empty()) return false;
+        HRESULT hr = make();
+        if (FAILED(hr) && kept[k]) {  // a damaged file (Direct3D checks the code's own sum)
+            kept[k] = false;
+            if (!compile(p.entry, p.vs ? "vs_5_0" : "ps_5_0", code[k], p.macros)) return false;
+            hr = make();
+        }
         if (FAILED(hr)) {
             std::fprintf(stderr, "[native] shader %s: %08lX\n", p.entry, static_cast<unsigned long>(hr));
             return false;
+        }
+        if (!kept[k] && !file[k].empty()) {
+            // through a name of its own: another copy of the game may start at the same time
+            const std::string part = file[k] + "." + std::to_string(GetCurrentProcessId());
+            std::ofstream(os::path(part), std::ios::binary).write(reinterpret_cast<const char *>(code[k].data()), static_cast<std::streamsize>(code[k].size()));
+            std::error_code error;
+            std::filesystem::rename(os::path(part), os::path(file[k]), error);
+            if (error) std::filesystem::remove(os::path(part), error);
         }
     }
     return true;
@@ -3434,6 +3482,7 @@ bool b_open(const BackendOptions &options) {
     g_s = std::clamp<u32>(static_cast<u32>(options.scale + 0.5f), 1u, kMaxScale);
     QueryPerformanceFrequency(&g_freq);
     build_tables();
+    g_cache = options.cache_folder;
     if (!open_device()) return false;
     {
         // for each pixel of a 32-bit colour page, the pixel of a 32-bit depth page that lies at the same bytes
