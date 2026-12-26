@@ -232,7 +232,7 @@ bool run_water(Call &c) {
 }
 
 // what lives across a resume: the eye, the scales, the row and the column
-const ps2::vu1native::Register g_water({"water", "SLUS-20686", 0x1580, 453 * 8, 0x412A0DC2F2470CD5ull, run_water, false, 1u << 7,
+const ps2::vu1native::Register g_water({"water", "SLUS-20686", 0x1580, 453 * 8, 0x412A0DC2F2470CD5ull, run_water, true, 1u << 7,
                                         "vf1.y vf2.xyz vf3.y vf4.y vf6.yz vi3"});
 
 }

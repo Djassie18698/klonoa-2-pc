@@ -11,6 +11,8 @@
 // The loops that clip test each triangle against the guard band. One that is wholly outside is not drawn; one that has to be cut goes
 // to the resident clipper. That is left to the program: the handler finds out first and refuses the whole batch.
 //
+// A loop that has not been seen in the game has no entry here (its batches stay with the program), because nothing could be compared.
+//
 // The numbers are the programs' bit for bit; `PS2_VU1_NATIVE=<name>=verify` checks that. What a loop leaves in registers that the next
 // batch loads again is not written.
 //
@@ -102,26 +104,24 @@ inline std::uint32_t clip_code(const std::uint8_t *p) {
 }
 
 // The test of the loops that clip. True: every triangle is drawn whole or not at all, and `adc` has the ones that are not drawn
-// (`dropped`, a word per vertex). False: one has to be cut, the program's work. `scaled`: the sky looks at its positions times a factor
-// first, and as they are only where that is outside.
-bool clip_test(Call &c, Batch &b, const std::uint32_t *dropped, const F8 *scaled) {
-    IntRow codes, first;
+// (`dropped`, a word per vertex). False: one has to be cut, the program's work.
+bool clip_test(Call &c, Batch &b, const std::uint32_t *dropped) {
+    IntRow codes;
     I8 any = _mm256_setzero_si256();
     for (unsigned g = 0; g < b.groups; ++g) {
         codes[g] = clip_codes(b.clip[0][g], b.clip[1][g], b.clip[2][g], b.clip[3][g]);
-        first[g] = scaled ? clip_codes(mul(b.clip[0][g], scaled[0]), mul(b.clip[1][g], scaled[1]), b.clip[2][g], b.clip[3][g]) : codes[g];
-        any = _mm256_or_si256(any, _mm256_or_si256(first[g], codes[g]));
+        any = _mm256_or_si256(any, codes[g]);
     }
     if (_mm256_testz_si256(any, any)) return true;
     // the two positions the last batch left, for a first triangle without its bit
     const std::uint32_t old[2] = {clip_code(at(c, kHistory - 1)), clip_code(at(c, kHistory + 1))};
     std::uint32_t history[3] = {0, 0, 0};
     for (unsigned i = 0; i < b.n; ++i) {
-        history[0] = history[1], history[1] = history[2], history[2] = first.v[i];
+        history[0] = history[1], history[1] = history[2], history[2] = codes.v[i];
         if (!(history[0] | history[1] | history[2]) || (b.adc.v[i] & 0x8000u)) continue;
         history[0] = i >= 2 ? codes.v[i - 2] : old[i], history[1] = i >= 1 ? codes.v[i - 1] : old[1], history[2] = codes.v[i];
         if (!(history[0] & history[1] & history[2] & 63u) && (b.flags & kFlagClipCut)) return false;
-        if (dropped) b.adc.v[i] = dropped[i];
+        b.adc.v[i] = dropped[i];
     }
     return true;
 }
@@ -279,7 +279,7 @@ __attribute__((noinline)) bool strip(Call &c, Batch &b) {
         }
     }
     if constexpr (kClips)
-        if (!clip_test(c, b, dropped.v, nullptr)) return false;
+        if (!clip_test(c, b, dropped.v) return false;
 
     const bool viewport = kClips || kSkinned;
     constexpr bool kCutsZ = kSkinned || (kFogged && !kClips);
@@ -392,7 +392,7 @@ bool run_prelit(Call &c) { return run_family(c, kPrelit); }
 // ---- Vu1StripDiffuse
 constexpr Family kDiffuse{{{{{0x2BF8, loop<false, false, false, Colour::lit>}, {0x2798, loop<false, true, false, Colour::lit>}},
                            {{0x1D18, loop<false, false, true, Colour::lit>}, {0x1888, loop<false, true, true, Colour::lit>}}},
-                          {{{0x31B8, loop<true, false, false, Colour::lit>}, {0x2EC8, loop<true, true, false, Colour::lit>}}, {}}},
+                          {{{0x31B8, loop<true, false, false, Colour::lit>}, {}}, {}}},
                          3};
 bool run_diffuse(Call &c) { return run_family(c, kDiffuse); }
 
@@ -401,11 +401,10 @@ constexpr Family kTransform{{{{{}, {}}, {{}, {0x18D0, loop<false, true, true, Co
 bool run_transform(Call &c) { return run_family(c, kTransform); }
 
 // ---- Vu1StripSpecularMap
-constexpr Family kSpecular{{{}, {{{0x3010, loop<true, false, false, Colour::lit, Texture::sphere>}, {0x2CF8, loop<true, true, false, Colour::lit, Texture::sphere>}}, {}}}, 3};
+constexpr Family kSpecular{{{}, {{{0x3010, loop<true, false, false, Colour::lit, Texture::sphere>}, {}}, {}}}, 3};
 bool run_specular(Call &c) { return run_family(c, kSpecular); }
 
 // ---- Vu1SkyUntextured: x and y of a flat grid, a colour per vertex; the place of the texture coordinates in the packet stays as it is.
-template <bool kClips>
 __attribute__((noinline)) bool sky(Call &c, Batch &b) {
     Row pos[3], q;
     for (unsigned g = 0; g < b.groups; ++g) {
@@ -414,14 +413,9 @@ __attribute__((noinline)) bool sky(Call &c, Batch &b) {
         pos[0][g] = to_float(x), pos[1][g] = to_float(y), pos[2][g] = _mm256_setzero_ps();
         b.adc[g] = _mm256_setzero_si256();
     }
-    transform(c, b, pos, kClips);
-    if constexpr (kClips) {
-        const F8 scaled[2] = {constant(c, kScale, 3), constant(c, kOffset, 3)};
-        if (!clip_test(c, b, nullptr, scaled)) return false;  // (what lies outside is drawn all the same: the program loses that bit)
-    }
-    project(c, b, q, kClips, false);
+    transform(c, b, pos, false);
+    project(c, b, q, false, false);
     for (unsigned g = 0; g < b.groups; ++g) b.adc[g] = _mm256_set1_epi32(255 * 16);
-    if constexpr (kClips) clip_history(c, b);
     std::memcpy(at(c, b.out), at(c, b.first - 1), 16);
     std::uint8_t *p = at(c, b.out + 1);
     for (unsigned i = 0; i < b.n; ++i, p += 48) {
@@ -431,7 +425,7 @@ __attribute__((noinline)) bool sky(Call &c, Batch &b) {
     }
     return true;
 }
-constexpr Family kSky{{{{{0x1A00, sky<false>}, {0x1760, sky<true>}}, {}}, {}}, 4};
+constexpr Family kSky{{{{{0x1A00, sky}, {}}, {}}, {}}, 4};
 bool run_sky(Call &c) { return run_family(c, kSky); }
 
 // ---- Vu1WakeFroth, Vu1WaterFoam: particles that fly by themselves: a place, a speed and a time of birth per vertex.
@@ -474,7 +468,7 @@ __attribute__((noinline)) bool froth(Call &c, Batch &b) {
         dropped[g] = _mm256_set1_epi32(0x8000 + 4080);
     }
     transform(c, b, pos, true);
-    if (!clip_test(c, b, dropped.v, nullptr)) return false;
+    if (!clip_test(c, b, dropped.v) return false;
     project(c, b, q, true, false);
     for (unsigned g = 0; g < b.groups; ++g) {
         I8 u, v, unused;
@@ -576,19 +570,19 @@ bool run_kick(Call &c) {
     return true;
 }
 
-const ps2::vu1native::Register g_prelit({"strip-prelit", "SLUS-20686", 0x1580, 818 * 8, 0x72F8F6A2E48AC565ull, run_prelit, false, 0,
+const ps2::vu1native::Register g_prelit({"strip-prelit", "SLUS-20686", 0x1580, 818 * 8, 0x72F8F6A2E48AC565ull, run_prelit, true, 0,
                                          "@28D0 vf1 vf2 vf3 vf4 @25E0 @1C20 vf1 vf2 vf3 vf4 vf5.w vf6.w vf18.zw @1848 vf5.w vf6.w vf18.zw"});
-const ps2::vu1native::Register g_diffuse({"strip-diffuse", "SLUS-20686", 0x1580, 939 * 8, 0xD7C621EB3029EC99ull, run_diffuse, false, 0xFu << 9,
+const ps2::vu1native::Register g_diffuse({"strip-diffuse", "SLUS-20686", 0x1580, 939 * 8, 0xD7C621EB3029EC99ull, run_diffuse, true, 0xFu << 9,
                                           "vf8.z vf19.z @2BF8 vf1 vf2 vf3 vf4 vf5.xyz vf6.xyz vf7.xyz @2798 vf5.xyz vf6.xyz vf7.xyz "
                                           "@1D18 vf1 vf2 vf3 vf4 vf5 vf6 vf7.xyz vf18.zw @1888 vf5 vf6 vf7.xyz vf18.zw"});
-const ps2::vu1native::Register g_transform({"strip-diffuse-transform", "SLUS-20686", 0x1580, 933 * 8, 0xCA73643C56A08035ull, run_transform, false, 0xFu << 9,
+const ps2::vu1native::Register g_transform({"strip-diffuse-transform", "SLUS-20686", 0x1580, 933 * 8, 0xCA73643C56A08035ull, run_transform, true, 0xFu << 9,
                                             "vf5 vf6 vf7.xyz vf8.z vf18.zw vf19.z vf23.xy vf24.xy vf30.xy"});
-const ps2::vu1native::Register g_specular({"strip-specular", "SLUS-20686", 0x1580, 886 * 8, 0x786F489DC2DD6372ull, run_specular, false, 0xFu << 9, "vf8.z vf22.z"});
+const ps2::vu1native::Register g_specular({"strip-specular", "SLUS-20686", 0x1580, 886 * 8, 0x786F489DC2DD6372ull, run_specular, true, 0xFu << 9, "vf8.z vf22.z"});
 
-const ps2::vu1native::Register g_sky({"sky", "SLUS-20686", 0x1580, 152 * 8, 0x0763F6EBB29BB407ull, run_sky, false, 0, "@1A00 vf1 vf2 vf3 vf4"});
-const ps2::vu1native::Register g_wake({"wake", "SLUS-20686", 0x1580, 287 * 8, 0xC02866BF4290F133ull, run_wake, false, 0, "vf5.x vf6.y vf7.z vf8.w vf9.w"});
-const ps2::vu1native::Register g_foam({"foam", "SLUS-20686", 0x1580, 295 * 8, 0x91182915DB7BAB67ull, run_foam, false, 0, "vf5.x vf6.y vf7.z vf8.w"});
-const ps2::vu1native::Register g_dual({"strip-dual", "SLUS-20686", 0x1580, 832 * 8, 0x31C39D59CBE838AEull, run_dual, false, 0xFu << 9, "vf5.w vf8.z vf18.z vf19.w vf20.xy"});
-const ps2::vu1native::Register g_kick({"kick", "SLUS-20686", 0, 0x20, 0x5D4A58BA32AD3A7Cull, run_kick, false, 0});
+const ps2::vu1native::Register g_sky({"sky", "SLUS-20686", 0x1580, 152 * 8, 0x0763F6EBB29BB407ull, run_sky, true, 0, "@1A00 vf1 vf2 vf3 vf4"});
+const ps2::vu1native::Register g_wake({"wake", "SLUS-20686", 0x1580, 287 * 8, 0xC02866BF4290F133ull, run_wake, true, 0, "vf5.x vf6.y vf7.z vf8.w vf9.w"});
+const ps2::vu1native::Register g_foam({"foam", "SLUS-20686", 0x1580, 295 * 8, 0x91182915DB7BAB67ull, run_foam, true, 0, "vf5.x vf6.y vf7.z vf8.w"});
+const ps2::vu1native::Register g_dual({"strip-dual", "SLUS-20686", 0x1580, 832 * 8, 0x31C39D59CBE838AEull, run_dual, true, 0xFu << 9, "vf5.w vf8.z vf18.z vf19.w vf20.xy"});
+const ps2::vu1native::Register g_kick({"kick", "SLUS-20686", 0, 0x20, 0x5D4A58BA32AD3A7Cull, run_kick, true, 0});
 
 }
