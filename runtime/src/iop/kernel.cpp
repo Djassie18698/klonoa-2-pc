@@ -893,6 +893,12 @@ void soft_reset() {
 
 std::uint64_t cycles() { return kernel::g_now; }
 
+namespace {
+std::uint64_t g_executed = 0;  // cycles the interpreter ran module code for, this run (executed_cycles)
+}
+
+std::uint64_t executed_cycles() { return g_executed; }
+
 void run(std::uint64_t ee_cycles) {
     using namespace kernel;
     const cost::Timer whole(cost::kIopRun);
@@ -947,6 +953,7 @@ void run(std::uint64_t ee_cycles) {
         }
         const std::uint64_t used = std::exchange(g_slice, Slice{}).used();
         if (cost::on()) cost::g_exec_cycles += used;
+        g_executed += used;
         g_now += std::max<std::uint64_t>(1, used);
     }
     g_slice = outer;

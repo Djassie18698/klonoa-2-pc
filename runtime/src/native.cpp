@@ -11,6 +11,8 @@
 
 #include "ps2/native.hpp"
 
+#include "iop/iop.hpp"
+#include "iop/sif.hpp"
 #include "iop/sio2.hpp"
 #include "ps2/memory.hpp"
 #include "ps2/os.hpp"
@@ -238,7 +240,20 @@ bool switch_on(Known &k, const Switch &sw, const std::string &trace) {
     return true;
 }
 
+namespace {
+// One line at the end of every run of a build that has a port, whatever the switch: what the second processor had to do.
+bool g_iop_report_set = false;
+void iop_report() {
+    std::fprintf(stderr, "[iop] this run: the game asked for %u modules, %u were not loaded (native code stands in), %u were loaded; the IOP processor ran %llu cycles of module code\n",
+                 sif::modules_asked(), sif::modules_stood_in(), sif::modules_asked() - sif::modules_stood_in(), static_cast<unsigned long long>(iop::executed_cycles()));
+}
+}
+
 void program_loaded() {
+    if (!groups().empty() && !g_iop_report_set) {
+        g_iop_report_set = true;
+        os::at_exit(iop_report);
+    }
     for (Slot &s : g_slots) s = Slot{};
     g_live.clear();
     g_any = false;
