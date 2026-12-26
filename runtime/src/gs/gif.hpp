@@ -7,6 +7,7 @@ class Stream;
 }
 namespace ps2::gs {
 struct TripTicket;
+struct PathState;
 }
 
 namespace ps2::gif {
@@ -24,6 +25,7 @@ void transfer_ticket(int path, const gs::TripTicket &ticket, std::uint32_t qwc);
 void end_runaway_kick(std::uint32_t address);
 void render(int path, const std::uint8_t *data, std::uint32_t qwc);
 void render_reset();
+void capture_paths(gs::PathState (&to)[4]);  // gs/capture.hpp: where our walk stands in each path's packet
 void scan_signals(int path, const std::uint8_t *data, std::uint32_t qwc);
 bool busy(int path);
 std::uint32_t read(std::uint32_t a);

@@ -1,4 +1,5 @@
 #include "gif.hpp"
+#include "capture.hpp"
 
 #include "backend.hpp"
 #include "gs.hpp"
@@ -414,6 +415,7 @@ void reset() {
 }
 
 void render_reset() {
+    if (gs::capture::on()) [[unlikely]] gs::capture::gif_reset();
     for (Path &p : g_paths) p = Path{};
     if (const gs::Backend *b = gs::backend()) b->gif_reset();
 }
@@ -452,7 +454,37 @@ static void render_other(const gs::Backend &b, int path, const std::uint8_t *dat
     b.transfer(path & 3, data, qwc);
 }
 
+// The capture of the draw stream (gs/capture.hpp): what the drawing side is handed, a depth trip's ticket as the bytes it stands for.
+static void capture_render(int path, const std::uint8_t *data, std::uint32_t qwc) {
+    if (path & kEndPacket) {
+        gs::capture::end_packet(path & 3, qwc);
+        return;
+    }
+    if (path & kTripFlag) {
+        gs::TripTicket ticket;
+        std::memcpy(&ticket, data, sizeof ticket);
+        std::vector<std::uint8_t> bytes = gs::trip_bytes(ticket);
+        bytes.resize(static_cast<std::size_t>(qwc) * 16);
+        gs::capture::transfer(path & 3, bytes.data(), qwc);
+        return;
+    }
+    gs::capture::transfer(path & 3, data, qwc);
+}
+
+void capture_paths(gs::PathState (&to)[4]) {
+    for (int i = 0; i < 4; ++i) to[i] = {};
+    if (gs::backend_on()) return;  // the renderer has them
+    for (int i = 1; i < 4; ++i) {
+        const Path &p = g_paths[i];
+        if (!p.active) continue;
+        to[i].tag[0] = (p.nloop - p.loop) | (p.eop ? 1u << 15 : 0u) | (static_cast<std::uint64_t>(p.flg) << 58) | (static_cast<std::uint64_t>(p.nreg & 15u) << 60);
+        to[i].tag[1] = p.regs;
+        to[i].reg = p.reg;
+    }
+}
+
 void render(int path, const std::uint8_t *data, std::uint32_t qwc) {
+    if (gs::capture::on()) [[unlikely]] capture_render(path, data, qwc);
     if (const gs::Backend *b = gs::backend()) [[unlikely]] {
         render_other(*b, path, data, qwc);
         return;

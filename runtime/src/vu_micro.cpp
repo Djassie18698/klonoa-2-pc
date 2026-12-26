@@ -1,3 +1,4 @@
+#include "ps2/vu1_native.hpp"
 #include "ps2/snapshot.hpp"
 #include "vu_micro.hpp"
 
@@ -1838,7 +1839,21 @@ void interpret(int unit, std::uint32_t pc) {
     }
     if (unit != 1) run_reference(unit, pc);
     else if (g_capture) *g_capture = pc;
-    else run_chain(pc);
+    else {
+        // a module of the game that has native code (ps2/vu1_native.hpp) takes the place of the program
+        if (vu1native::any()) {
+            if (vu1native::dispatch(g_vu1, g_vu1_mem, g_vu1_code, g_generation[1], pc, g_top, g_itop)) return;
+            if (vu1native::verifying()) {
+                const bool dry = g_reference_dry;
+                if (vu1native::program_dry()) g_reference_dry = true;
+                run_chain(pc);
+                g_reference_dry = dry;
+                vu1native::compare(g_vu1, g_vu1_mem);
+                return;
+            }
+        }
+        run_chain(pc);
+    }
 }
 
 void run_chain(std::uint32_t pc) {
