@@ -14,6 +14,7 @@
 // PS2_NATIVE=pad            on             PS2_NATIVE=-pad (or 0)   off: libpad and PADMAN as before
 // PS2_NATIVE=pad=watch      off, but what the game's own libpad answers is printed when it changes
 
+#include "autopilot.hpp"
 #include "iop/sif.hpp"
 #include "ps2/memory.hpp"
 #include "ps2/native.hpp"
@@ -197,8 +198,9 @@ bool pad_read(Cpu &c) {
         result(c, 0);
         return true;
     }
-    const native::Pad p = sync(port, slot);
+    native::Pad p = sync(port, slot);
     const std::uint32_t buf = buffer(port, slot);
+    if (p.connected && slot == 0) sd2::autopilot(static_cast<int>(port), p);
     if (!p.connected) {
         result(c, 0);
         return true;
