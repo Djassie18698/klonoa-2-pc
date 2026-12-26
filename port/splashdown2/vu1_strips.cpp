@@ -396,7 +396,7 @@ constexpr Family kDiffuse{{{{{0x2BF8, loop<false, false, false, Colour::lit>}, {
                          3};
 bool run_diffuse(Call &c) { return run_family(c, kDiffuse); }
 
-// ---- Vu1StripDiffuseScaledTexTransform (off by default: seen, and compared, on one track only)
+// ---- Vu1StripDiffuseScaledTexTransform (three stadiums only use it in ways that are not written here: those calls go back to the program)
 constexpr Family kTransform{{{{{}, {}}, {{}, {0x18D0, loop<false, true, true, Colour::lit, Texture::transformed>}}}, {}}, 3};
 bool run_transform(Call &c) { return run_family(c, kTransform); }
 
@@ -575,7 +575,7 @@ const ps2::vu1native::Register g_prelit({"strip-prelit", "SLUS-20686", 0x1580, 8
 const ps2::vu1native::Register g_diffuse({"strip-diffuse", "SLUS-20686", 0x1580, 939 * 8, 0xD7C621EB3029EC99ull, run_diffuse, true, 0xFu << 9,
                                           "vf8.z vf19.z @2BF8 vf1 vf2 vf3 vf4 vf5.xyz vf6.xyz vf7.xyz @2798 vf5.xyz vf6.xyz vf7.xyz "
                                           "@1D18 vf1 vf2 vf3 vf4 vf5 vf6 vf7.xyz vf18.zw @1888 vf5 vf6 vf7.xyz vf18.zw"});
-const ps2::vu1native::Register g_transform({"strip-diffuse-transform", "SLUS-20686", 0x1580, 933 * 8, 0xCA73643C56A08035ull, run_transform, false, 0xFu << 9,
+const ps2::vu1native::Register g_transform({"strip-diffuse-transform", "SLUS-20686", 0x1580, 933 * 8, 0xCA73643C56A08035ull, run_transform, true, 0xFu << 9,
                                             "vf5 vf6 vf7.xyz vf8.z vf18.zw vf19.z vf23.xy vf24.xy vf30.xy"});
 const ps2::vu1native::Register g_specular({"strip-specular", "SLUS-20686", 0x1580, 886 * 8, 0x786F489DC2DD6372ull, run_specular, true, 0xFu << 9, "vf8.z vf22.z"});
 
