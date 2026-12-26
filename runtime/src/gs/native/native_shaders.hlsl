@@ -4,33 +4,10 @@ cbuffer VSC : register(b0) {
     float4 vs_scale;  // 2 / width, 2 / height of the target in GS pixels; half a pixel of the card's in GS pixels; the largest depth (ps_rov cannot cut it itself)
 };
 
-struct VSIn {
-    float2 pos : POSITION;
-    uint z : ZVAL;
-    float3 stq : TEXCOORD0;
-    float4 col : COLOR0;
-    float4 fog : FOG;
-};
-
-struct VSOut {
-    float4 pos : SV_Position;
-    noperspective float3 stq : TEXCOORD0;
-    noperspective float4 col : COLOR0;
-    noperspective float fog : FOG;
-};
-
-VSOut vs_main(VSIn i) {
-    VSOut o;
-    // a GS pixel centre is a whole number, Direct3D's is half a pixel further. At a larger scale a GS pixel is a block of the card's
-    // pixels and the first of them stands at the GS pixel's place: what covered a GS pixel covers its whole block.
-    o.pos = float4((i.pos.x + vs_scale.z) * vs_scale.x - 1.0, 1.0 - (i.pos.y + vs_scale.z) * vs_scale.y, min(float(i.z) * (1.0 / 4294967296.0), vs_scale.w), 1.0);
-    o.stq = i.stq;
-    o.col = i.col * 255.0;
-    o.fog = i.fog.x * 255.0;
-    return o;
-}
-
-cbuffer PSC : register(b0) {
+#ifndef PSC_AT
+#define PSC_AT b0  // vs_main has it at b1
+#endif
+cbuffer PSC : register(PSC_AT) {
     uint f_flags;  // 1 TME, 2 TCC, 4 FGE, 8 bilinear, 16 FBA, 32 DTHE, 64 COLCLAMP, 128 DATE, 256 DATM, 512 AEM, 1024 mip, 2048 LCM, 4096 PABE, 8192 only factors up to 1, 16384 only factors over 1
     uint f_tfx;
     uint f_atst;   // 0 no test; else the test (1 never .. 8 not equal: ATST + 1)
@@ -64,11 +41,101 @@ cbuffer PSC : register(b0) {
     uint f_ztst;       // ps_rov_depth: the depth test (1 always, 2 not below, 3 above), whether the depth is written, AFAIL
     uint f_zwrite;
     uint f_afail;
-    uint f_pad;
+    uint f_first;      // the batch's first vertex in Verts
+    uint f_rect;       // 1: sprites, points and lines (two triangles each, a straight run from corner to corner); 0: triangles
+    uint3 f_pad;
 };
+
+// A batch's vertices are read here and not by the card's input stage: the pixel shader needs all three of a triangle's (attributes below).
+ByteAddressBuffer Verts : register(t2);  // x, y (float), z, s, t, q (float), rgba, fog in the low byte; the upper half of the last word of a
+                                         // triangle's first and second vertex: the two halves of 1 / its doubled area
+
+struct VSOut {
+    float4 pos : SV_Position;
+    nointerpolation float4 p01 : P01;    // the corners' places in GS pixels
+    nointerpolation float3 p2i : P2I;    // the third, and 1 / the doubled area
+    nointerpolation float3 st0 : STQ0;
+    nointerpolation float3 st1 : STQ1;
+    nointerpolation float3 st2 : STQ2;
+    nointerpolation uint3 rgba : RGBA;
+    nointerpolation uint3 zz : ZZZ;
+    nointerpolation uint3 fog : FOG;
+};
+
+VSOut vs_main(uint id : SV_VertexID) {
+    VSOut o;
+    uint k = id % 3, at = (f_first + id - k) * 32;
+    uint4 a0 = Verts.Load4(at), a1 = Verts.Load4(at + 16), b0 = Verts.Load4(at + 32), b1 = Verts.Load4(at + 48), c0 = Verts.Load4(at + 64), c1 = Verts.Load4(at + 80);
+    o.p01 = asfloat(uint4(a0.xy, b0.xy));
+    o.p2i = float3(asfloat(c0.xy), asfloat((a1.w >> 16) | (b1.w & 0xFFFF0000u)));
+    o.st0 = asfloat(uint3(a0.w, a1.xy)), o.st1 = asfloat(uint3(b0.w, b1.xy)), o.st2 = asfloat(uint3(c0.w, c1.xy));
+    o.rgba = uint3(a1.z, b1.z, c1.z);
+    o.zz = uint3(a0.z, b0.z, c0.z);
+    o.fog = uint3(a1.w, b1.w, c1.w) & 255;
+    float2 pos = k == 0 ? o.p01.xy : k == 1 ? o.p01.zw : o.p2i.xy;
+    // a GS pixel centre is a whole number, Direct3D's is half a pixel further. At a larger scale a GS pixel is a block of the card's
+    // pixels and the first of them stands at the GS pixel's place: what covered a GS pixel covers its whole block.
+    o.pos = float4((pos.x + vs_scale.z) * vs_scale.x - 1.0, 1.0 - (pos.y + vs_scale.z) * vs_scale.y, min(float(o.zz[k]) * (1.0 / 4294967296.0), vs_scale.w), 1.0);
+    return o;
+}
 
 Texture2D<float4> Tex : register(t0);
 Texture2D<float4> Dst : register(t1);
+
+// What the card would interpolate, worked out as raster.cpp does it (triangle, sprite, lerp3), operation by operation in 32-bit floats:
+// the same numbers on every maker's card, and the software renderer's.
+struct Attr {
+    float3 stq;
+    int4 col;
+    int fog;
+};
+int4 bytes(uint v) { return int4(v & 255, (v >> 8) & 255, (v >> 16) & 255, v >> 24); }
+// a / b rounded as the processor does it (Direct3D lets the card be one step off): the remainder, worked out without loss, mends it
+precise float2 div_exact(float2 a, float b) {
+    precise float2 q = a / b;
+    precise float2 p = q * b;
+    precise float2 cq = q * 4097.0;
+    precise float2 qh = cq - (cq - q);
+    precise float2 ql = q - qh;
+    precise float cb = b * 4097.0;
+    precise float bh = cb - (cb - b);
+    precise float bl = b - bh;
+    precise float2 e = ((qh * bh - p) + qh * bl + ql * bh) + ql * bl;
+    precise float2 left = (a - p) - e;
+    precise float2 o = q + left / b;
+    return o;
+}
+Attr attributes(VSOut i, float2 p) {
+    Attr o;
+    if (f_rect != 0) {
+        // the first corner is (left, bottom), the second (right, top) of the two the sprite was given by
+        float2 from = float2(i.p01.x, i.p01.w), to = float2(i.p01.z, i.p01.y);
+        float2 sfrom = float2(i.st0.x, i.st1.y), sto = float2(i.st1.x, i.st0.y);
+        precise float2 d = to - from;
+        precise float2 n = p - from;
+        precise float2 t = float2(div_exact(n.xx, d.x).x, div_exact(n.yy, d.y).x);
+        precise float2 st = sfrom + (sto - sfrom) * t;
+        o.stq = float3(st, i.st0.z);
+        o.col = bytes(i.rgba.x);
+        o.fog = int(i.fog.x);
+        return o;
+    }
+    float2 a = i.p01.xy, b = i.p01.zw, c = i.p2i.xy;
+    precise float e0 = (b.x - p.x) * (c.y - p.y) - (c.x - p.x) * (b.y - p.y);
+    precise float e1 = (c.x - p.x) * (a.y - p.y) - (a.x - p.x) * (c.y - p.y);
+    precise float w0 = e0 * i.p2i.z;
+    precise float w1 = e1 * i.p2i.z;
+    precise float w2 = 1.0 - w0 - w1;
+    precise float3 stq = i.st0 * w0 + i.st1 * w1 + i.st2 * w2;
+    float4 ca = float4(bytes(i.rgba.x)), cb = float4(bytes(i.rgba.y)), cc = float4(bytes(i.rgba.z));
+    precise float4 col = ca + (cb - ca) * w1 + (cc - ca) * w2;
+    float3 f = float3(i.fog);
+    precise float fog = f.x + (f.y - f.x) * w1 + (f.z - f.x) * w2;
+    o.stq = stq;
+    o.col = int4(col);
+    o.fog = int(fog);
+    return o;
+}
 
 struct PSOut {
     float4 c0 : SV_Target0;
@@ -137,7 +204,7 @@ uint4 sample_level(float2 uv, int level, bool lin) {
     }
     if (g_fine) uv = (uv - g_duv * (float(f_scale - 1) * 0.5)) * lv * ts;
     else uv = uv * lv * ts;
-    uv -= 0.5 - 1.0 / 8192.0;  // (the card finds a coordinate that is a whole sixteenth a hair below it)
+    uv -= 0.5;
     int2 p0 = int2(floor(uv));
     int2 g = int2((uv - float2(p0)) * 16.0);
     int4 c00 = int4(texel(p0, level)), c10 = int4(texel(p0 + int2(1, 0), level));
@@ -166,28 +233,32 @@ static const uint kLodSteps[128] = {
 };
 
 // raster.cpp, sample_mip and pick_level; lod.hpp
-uint4 sample_tex(float3 stq) {
-    float q = stq.z != 0.0 ? stq.z : 1.0;
-    float2 uv = stq.xy / q;
-    bool mag = f_mmag != 0;
-    if ((f_flags & 1024) == 0) return sample_level(uv, 0, (f_flags & 8) != 0);
-    int lod = f_lodk16;
-    if ((f_flags & 2048) == 0) {
-        uint bin = (asuint(q) >> 16) & 0x7FFF;
-        int exponent = int(bin >> 7) - 127;
-        int stepv = int((kLodSteps[bin & 127] >> (8 * uint(f_lodl))) & 255);
-        lod = f_lodk16 - (16 << f_lodl) * exponent - stepv;
+uint4 sample_tex(float2 uv, float q) {
+    int level = 0, frac = 0;
+    bool lin = (f_flags & 8) != 0;
+    if ((f_flags & 1024) != 0) {
+        int lod = f_lodk16;
+        if ((f_flags & 2048) == 0) {
+            uint bin = (asuint(q) >> 16) & 0x7FFF;
+            int exponent = int(bin >> 7) - 127;
+            int stepv = int((kLodSteps[bin & 127] >> (8 * uint(f_lodl))) & 255);
+            lod = f_lodk16 - (16 << f_lodl) * exponent - stepv;
+        }
+        if (lod <= 0) lin = f_mmag != 0;
+        else if (f_mmin < 2) lin = (f_mmin & 1) != 0;
+        else {
+            lin = f_mmin >= 4;
+            int capped = min(lod, 16 * min(f_mxl, f_levels - 1));
+            level = (f_mmin & 1) == 0 ? (capped + 8) >> 4 : capped >> 4;
+            frac = (f_mmin & 1) == 0 ? 0 : capped & 15;
+        }
     }
-    if (lod <= 0) return sample_level(uv, 0, mag);
-    if (f_mmin < 2) return sample_level(uv, 0, (f_mmin & 1) != 0);
-    bool lin = f_mmin >= 4;
-    int capped = min(lod, 16 * min(f_mxl, f_levels - 1));
-    int level = (f_mmin & 1) == 0 ? (capped + 8) >> 4 : capped >> 4;
-    int frac = (f_mmin & 1) == 0 ? 0 : capped & 15;
-    uint4 c = sample_level(uv, level, lin);
-    if (frac != 0) {
-        uint4 d = sample_level(uv, level + 1, lin);
-        c = (c * uint(16 - frac) + d * uint(frac)) >> 4;
+    // one loop and not two calls: the compiler writes the sampling out at every call, and the shader took 0.7 s to compile
+    uint4 c = uint4(0, 0, 0, 0);
+    int last = frac != 0 ? 1 : 0;
+    [loop] for (int k = 0; k <= last; ++k) {
+        uint4 d = sample_level(uv, level + k, lin);
+        c = k == 0 ? d : (c * uint(16 - frac) + d * uint(frac)) >> 4;
     }
     return c;
 }
@@ -198,19 +269,20 @@ int4 shade(VSOut i, out int2 gp, out bool passed) {
     int2 ip = int2(i.pos.xy);
     gp = ip;  // the GS pixel
     passed = true;
+    Attr at = attributes(i, f_scale > 1 ? float2(ip) / float(f_scale) : float2(ip));
+    float q = at.stq.z != 0.0 ? at.stq.z : 1.0;
+    float2 uv = div_exact(at.stq.xy, q);
     if (f_scale > 1) {
         gp = ip / f_scale;
         int2 k = ip - gp * f_scale;
-        float q = i.stq.z != 0.0 ? i.stq.z : 1.0;
-        float2 uv = i.stq.xy / q;
         float2 dx = ddx(uv), dy = ddy(uv);
         g_duv = dx + dy;
         g_uv0 = uv - dx * float(k.x) - dy * float(k.y);
         g_fine = true;
     }
-    int4 c = int4(floor(i.col + 0.01));
+    int4 c = at.col;
     if (f_flags & 1) {
-        int4 t = int4(sample_tex(i.stq));
+        int4 t = int4(sample_tex(uv, q));
         bool tcc = (f_flags & 2) != 0;
         int a = c.a;
         if (f_tfx == 0) {
@@ -228,7 +300,7 @@ int4 shade(VSOut i, out int2 gp, out bool passed) {
         }
     }
     if (f_flags & 4) {
-        int f = int(floor(i.fog + 0.01));
+        int f = at.fog;
         int3 fc = int3(f_fogcol & 255, (f_fogcol >> 8) & 255, (f_fogcol >> 16) & 255);
         c.rgb = (f * c.rgb + (255 - f) * fc) >> 8;
     }

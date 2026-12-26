@@ -149,7 +149,7 @@ ID3D11VertexShader *g_vs = nullptr, *g_vs_quad = nullptr;
 ID3D11PixelShader *g_ps_down = nullptr, *g_ps_up = nullptr;
 ID3D11PixelShader *g_ps_rov = nullptr, *g_ps_rov_depth = nullptr;  // null: the card has no rasterizer ordered views, or PS2_NATIVE_ROV=0
 ID3D11PixelShader *g_ps = nullptr, *g_ps_shuffle = nullptr, *g_ps_depth_as_colour = nullptr, *g_ps_depth_out = nullptr, *g_ps_depth_in = nullptr, *g_ps_show = nullptr, *g_ps_overlay = nullptr;
-ID3D11InputLayout *g_layout = nullptr;
+ID3D11ShaderResourceView *g_vb_srv = nullptr;  // the batches' vertices, as vs_main reads them
 ID3D11Buffer *g_vb = nullptr, *g_cb_vs = nullptr, *g_cb_ps = nullptr, *g_cb_quad = nullptr;
 ID3D11RasterizerState *g_rs = nullptr, *g_rs_plain = nullptr;
 ID3D11SamplerState *g_linear = nullptr;
@@ -192,15 +192,24 @@ u32 g_overlay_w = 0, g_overlay_h = 0, g_overlay_x = 0, g_overlay_y = 0;
 
 constexpr u32 kVbBytes = 16u << 20;
 u32 g_vb_at = 0;
+bool g_append = false;  // the driver lets a batch be added behind others the card has not read yet (all since Windows 8)
 
 struct GpuVertex {
     float x, y;
     u32 z;
     float s, t, q;
     u32 rgba;
-    u32 fog;
+    u32 fog;  // the low byte; above it in a triangle's first two vertices: 1 / its doubled area, a half in each (put_area)
 };
 static_assert(sizeof(GpuVertex) == 32);
+
+// 1 / the doubled area of a triangle where the shader finds it (native_shaders.hlsl, Verts)
+inline void put_area(GpuVertex *o, float area) {
+    const float inv = 1.0f / area;
+    u32 bits;
+    std::memcpy(&bits, &inv, 4);
+    o[0].fog |= bits << 16, o[1].fog |= bits & 0xFFFF0000u;
+}
 
 struct PsConst {
     u32 flags, tfx, atst, aref;
@@ -215,7 +224,8 @@ struct PsConst {
     s32 dimx[4][4];
     s32 mxl, mmag, mmin, lodl;
     s32 lodk16, levels, scale, texscale;
-    u32 ztst, zwrite, afail, pad;
+    u32 ztst, zwrite, afail, first;
+    u32 rect, pad[3];
 };
 static_assert(sizeof(PsConst) % 16 == 0);
 
@@ -421,14 +431,9 @@ bool open_device() {
         make_back();
     }
     ID3DBlob *b = nullptr;
-    if (!compile("vs_main", "vs_5_0", &b)) return false;
+    const D3D_SHADER_MACRO batch_vs[] = {{"PSC_AT", "b1"}, {nullptr, nullptr}};
+    if (!compile("vs_main", "vs_5_0", &b, batch_vs)) return false;
     g_dev->CreateVertexShader(b->GetBufferPointer(), b->GetBufferSize(), nullptr, &g_vs);
-    const D3D11_INPUT_ELEMENT_DESC elements[] = {
-        {"POSITION", 0, DXGI_FORMAT_R32G32_FLOAT, 0, 0, D3D11_INPUT_PER_VERTEX_DATA, 0},  {"ZVAL", 0, DXGI_FORMAT_R32_UINT, 0, 8, D3D11_INPUT_PER_VERTEX_DATA, 0},
-        {"TEXCOORD", 0, DXGI_FORMAT_R32G32B32_FLOAT, 0, 12, D3D11_INPUT_PER_VERTEX_DATA, 0}, {"COLOR", 0, DXGI_FORMAT_R8G8B8A8_UNORM, 0, 24, D3D11_INPUT_PER_VERTEX_DATA, 0},
-        {"FOG", 0, DXGI_FORMAT_R8G8B8A8_UNORM, 0, 28, D3D11_INPUT_PER_VERTEX_DATA, 0},
-    };
-    g_dev->CreateInputLayout(elements, 5, b->GetBufferPointer(), b->GetBufferSize(), &g_layout);
     b->Release();
     if (!compile("vs_quad", "vs_5_0", &b)) return false;
     g_dev->CreateVertexShader(b->GetBufferPointer(), b->GetBufferSize(), nullptr, &g_vs_quad);
@@ -466,8 +471,16 @@ bool open_device() {
         if (!g_ps_rov) std::fprintf(stderr, "[native] the card has no rasterizer ordered views: blends are rounded as the card does it\n");
     }
     D3D11_BUFFER_DESC bd{};
-    bd.ByteWidth = kVbBytes, bd.Usage = D3D11_USAGE_DYNAMIC, bd.BindFlags = D3D11_BIND_VERTEX_BUFFER, bd.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
+    bd.ByteWidth = kVbBytes, bd.Usage = D3D11_USAGE_DYNAMIC, bd.BindFlags = D3D11_BIND_SHADER_RESOURCE, bd.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE, bd.MiscFlags = D3D11_RESOURCE_MISC_BUFFER_ALLOW_RAW_VIEWS;
     g_dev->CreateBuffer(&bd, nullptr, &g_vb);
+    if (g_vb) {
+        D3D11_SHADER_RESOURCE_VIEW_DESC vd{};
+        vd.Format = DXGI_FORMAT_R32_TYPELESS, vd.ViewDimension = D3D11_SRV_DIMENSION_BUFFEREX, vd.BufferEx.NumElements = kVbBytes / 4, vd.BufferEx.Flags = D3D11_BUFFEREX_SRV_FLAG_RAW;
+        g_dev->CreateShaderResourceView(g_vb, &vd, &g_vb_srv);
+        D3D11_FEATURE_DATA_D3D11_OPTIONS o{};
+        g_append = SUCCEEDED(g_dev->CheckFeatureSupport(D3D11_FEATURE_D3D11_OPTIONS, &o, sizeof o)) && o.MapNoOverwriteOnDynamicBufferSRV;
+    }
+    bd.MiscFlags = 0;
     bd.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
     bd.ByteWidth = 16;
     g_dev->CreateBuffer(&bd, nullptr, &g_cb_vs);
@@ -501,7 +514,7 @@ bool open_device() {
     g_dev->CreateShaderResourceView(g_zscratch, nullptr, &g_zscratch_srv);
     g_dev->CreateRenderTargetView(g_one, nullptr, &g_one_rtv);
     g_dev->CreateShaderResourceView(g_one, nullptr, &g_one_srv);
-    return g_vs && g_ps && g_layout && g_vb && g_cb_ps;
+    return g_vs && g_ps && g_vb_srv && g_cb_ps;
 }
 
 // a helper pass: a rectangle with one of the small pixel shaders. Leaves nothing bound that a batch relies on.
@@ -1728,12 +1741,12 @@ void bind_draw(ID3D11RenderTargetView *rtv, ID3D11DepthStencilView *dsv, u32 w, 
                ID3D11DepthStencilState *ds, ID3D11UnorderedAccessView *uav = nullptr, float zmax = 4294967296.0f, ID3D11UnorderedAccessView *zuav = nullptr) {
     Bound &b = g_bound;
     if (!b.valid) {
-        const UINT stride = sizeof(GpuVertex), offset = 0;
-        g_ctx->IASetInputLayout(g_layout);
+        g_ctx->IASetInputLayout(nullptr);
         g_ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
-        g_ctx->IASetVertexBuffers(0, 1, &g_vb, &stride, &offset);
         g_ctx->VSSetShader(g_vs, nullptr, 0);
-        g_ctx->VSSetConstantBuffers(0, 1, &g_cb_vs);
+        ID3D11Buffer *const both[2] = {g_cb_vs, g_cb_ps};
+        g_ctx->VSSetConstantBuffers(0, 2, both);
+        g_ctx->VSSetShaderResources(2, 1, &g_vb_srv);
         g_ctx->PSSetShader(g_ps, nullptr, 0);
         g_ctx->PSSetConstantBuffers(0, 1, &g_cb_ps);
         g_ctx->RSSetState(g_rs);
@@ -1792,7 +1805,7 @@ void set_ps_const(const PsConst &pc) {
 u32 upload_vertices() {
     const u32 bytes = static_cast<u32>(g_bv.size() * sizeof(GpuVertex));
     D3D11_MAP how = D3D11_MAP_WRITE_NO_OVERWRITE;
-    if (g_vb_at + bytes > kVbBytes) g_vb_at = 0, how = D3D11_MAP_WRITE_DISCARD;
+    if (g_vb_at + bytes > kVbBytes || !g_append) g_vb_at = 0, how = D3D11_MAP_WRITE_DISCARD;
     D3D11_MAPPED_SUBRESOURCE m{};
     if (FAILED(g_ctx->Map(g_vb, 0, how, 0, &m))) return 0;
     std::memcpy(static_cast<u8 *>(m.pData) + g_vb_at, g_bv.data(), bytes);
@@ -1974,7 +1987,7 @@ bool try_shuffle(const Context &c) {
     float height = 0;
     u64 seen = 0;
     for (u32 k = 0; k < g_bprims; ++k) {
-        const GpuVertex &a = g_bv[k * 6], &b = g_bv[k * 6 + 5];
+        const GpuVertex &a = g_bv[k * 6 + 2], &b = g_bv[k * 6 + 5];
         if (tfx == 0 && a.rgba != 0x80808080u) return false;
         const float j = (a.x - 8.0f) / 16.0f;
         if (j < 0 || j >= static_cast<float>(columns) || j != std::floor(j) || b.x != a.x + 8.0f || a.y != 0.0f || b.y <= 0.0f) return false;
@@ -2274,6 +2287,7 @@ void draw_batch() {
     }
     const u32 first = upload_vertices();
     const u32 count = static_cast<u32>(g_bv.size());
+    pc.first = first, pc.rect = g_bvpp != 3;
     Target *size_of = tc ? tc : tz;
     g_draw_s = size_of->s;
     const s32 sc[4] = {std::max(scx0, 0), std::max(scy0, 0), std::min(scx1, static_cast<s32>(size_of->w)), std::min(scy1, static_cast<s32>(size_of->h))};
@@ -2302,7 +2316,7 @@ void draw_batch() {
                 set_ps_const(pc);
                 for_copy()->CopyResource(g_zrov, tz->tex);
                 bind_draw(nullptr, nullptr, size_of->w, size_of->h, sc, tex.srv, nullptr, g_blend_off, g_ds_off, tc->uav, 4294967296.0f, g_zrov_uav);
-                g_ctx->Draw(count, first);
+                g_ctx->Draw(count, 0);
                 bind_draw(tc->rtv, nullptr, size_of->w, size_of->h, sc, nullptr, nullptr, g_blend_off, g_ds_off);  // (lets go of the copy)
                 for_copy()->CopyResource(tz->tex, g_zrov);
                 g_n.draws++;
@@ -2310,7 +2324,7 @@ void draw_batch() {
             }
             set_ps_const(pc);
             bind_draw(nullptr, dsv, size_of->w, size_of->h, sc, tex.srv, nullptr, g_blend_off, ds, tc->uav, pc.zmax);
-            g_ctx->Draw(count, first);
+            g_ctx->Draw(count, 0);
             g_n.draws++;
             continue;
         }
@@ -2333,15 +2347,18 @@ void draw_batch() {
                     if (bx0 >= bx1 || by0 >= by1) continue;
                     const D3D11_BOX box{static_cast<UINT>(bx0) * g_draw_s, static_cast<UINT>(by0) * g_draw_s, 0, static_cast<UINT>(bx1) * g_draw_s, static_cast<UINT>(by1) * g_draw_s, 1};
                     for_copy()->CopySubresourceRegion(g_dstcopy, 0, box.left, box.top, 0, tc->tex, 0, &box);
-                    g_ctx->Draw(g_bvpp, first + k * g_bvpp);
+                    pc.first = first + k * g_bvpp;
+                    set_ps_const(pc);
+                    g_ctx->Draw(g_bvpp, 0);
                     g_n.draws++;
                 }
+                pc.first = first;
             } else {
                 g_n.sw_inexact++;
                 const D3D11_BOX box{static_cast<UINT>(std::max(x0, sc[0])) * g_draw_s, static_cast<UINT>(std::max(y0, sc[1])) * g_draw_s, 0, static_cast<UINT>(std::min(x1, sc[2])) * g_draw_s, static_cast<UINT>(std::min(y1, sc[3])) * g_draw_s, 1};
                 if (box.left < box.right && box.top < box.bottom) {
                     for_copy()->CopySubresourceRegion(g_dstcopy, 0, box.left, box.top, 0, tc->tex, 0, &box);
-                    g_ctx->Draw(count, first);
+                    g_ctx->Draw(count, 0);
                     g_n.draws++;
                 }
             }
@@ -2355,7 +2372,7 @@ void draw_batch() {
             pc.flags = flags | 8192u;
             set_ps_const(pc);
             bind_draw(rtv, dsv, size_of->w, size_of->h, sc, tex.srv, nullptr, blend_state(true, hb.src, hb.dst, hb.op, ps.cmask), ds);
-            g_ctx->Draw(count, first);
+            g_ctx->Draw(count, 0);
             if (g_opt.over3 && ba == 0 && bb == 1 && bd == 1 && bc != 1) {
                 // (Cs - Cd)*f + Cd with f = 1 + g over 1 is Cs*f - Cd*g. The card does that in three steps without reading the buffer:
                 // Cd*g, then Cs*f as far as 255 minus that, then the rest of Cs*f on top. Each step ends in 0..255 exactly where the
@@ -2365,15 +2382,15 @@ void draw_batch() {
                 pc.blend = 6;
                 set_ps_const(pc);
                 bind_draw(rtv, dsv, size_of->w, size_of->h, sc, tex.srv, nullptr, blend_state(true, D3D11_BLEND_ZERO, D3D11_BLEND_SRC1_COLOR, D3D11_BLEND_OP_ADD, ps.cmask & 7), test_only);
-                g_ctx->Draw(count, first);
+                g_ctx->Draw(count, 0);
                 pc.blend = 7;
                 set_ps_const(pc);
                 bind_draw(rtv, dsv, size_of->w, size_of->h, sc, tex.srv, nullptr, blend_state(true, D3D11_BLEND_ONE, D3D11_BLEND_ONE, D3D11_BLEND_OP_SUBTRACT, ps.cmask & 7), test_only);
-                g_ctx->Draw(count, first);
+                g_ctx->Draw(count, 0);
                 pc.blend = 8;
                 set_ps_const(pc);
                 bind_draw(rtv, dsv, size_of->w, size_of->h, sc, tex.srv, nullptr, blend_state(true, D3D11_BLEND_ONE, D3D11_BLEND_ONE, D3D11_BLEND_OP_ADD, ps.cmask), ds);
-                g_ctx->Draw(count, first);
+                g_ctx->Draw(count, 0);
                 g_n.draws += 4, g_n.over3++;
                 pc.flags = flags;
                 continue;
@@ -2387,7 +2404,7 @@ void draw_batch() {
                 bind_draw(rtv, dsv, size_of->w, size_of->h, sc, tex.srv, nullptr, g_blend_off, ds);
                 for_copy()->CopySubresourceRegion(g_dstcopy, 0, box.left, box.top, 0, tc->tex, 0, &box);
                 bind_draw(rtv, dsv, size_of->w, size_of->h, sc, tex.srv, g_dstcopy_srv, g_blend_off, ds);
-                g_ctx->Draw(count, first);
+                g_ctx->Draw(count, 0);
             }
             g_n.draws += 2;
             pc.flags = flags;
@@ -2396,18 +2413,18 @@ void draw_batch() {
         set_ps_const(pc);
         if (!ps.cmask) {
             bind_draw(rtv, dsv, size_of->w, size_of->h, sc, tex.srv, nullptr, g_blend_none, ds);
-            g_ctx->Draw(count, first);
+            g_ctx->Draw(count, 0);
             g_n.draws++;
         } else if (two) {
             g_n.two_pass++;
             bind_draw(rtv, dsv, size_of->w, size_of->h, sc, tex.srv, nullptr, blend_state(true, hb.src, hb.dst, hb.op, ps.cmask & 7), tz ? depth_state(static_cast<int>(ztst), false) : g_ds_off);
-            g_ctx->Draw(count, first);
+            g_ctx->Draw(count, 0);
             bind_draw(rtv, dsv, size_of->w, size_of->h, sc, tex.srv, nullptr, blend_state(true, hb.src, hb.dst, hb.op, ps.cmask), ds);
-            g_ctx->Draw(count, first);
+            g_ctx->Draw(count, 0);
             g_n.draws += 2;
         } else {
             bind_draw(rtv, dsv, size_of->w, size_of->h, sc, tex.srv, nullptr, blend_state(blending, hb.src, hb.dst, hb.op, ps.cmask), ds);
-            g_ctx->Draw(count, first);
+            g_ctx->Draw(count, 0);
             g_n.draws++;
         }
     }
@@ -2519,7 +2536,8 @@ void draw_prim() {
     if (cls == 0) {
         const QueuedVertex *v = g_q;
         const float x0 = px(v[0]), y0 = py(v[0]), x1 = px(v[1]), y1 = py(v[1]), x2 = px(v[2]), y2 = py(v[2]);
-        if ((x1 - x0) * (y2 - y0) - (x2 - x0) * (y1 - y0) == 0.0f) return;
+        const float area = (x1 - x0) * (y2 - y0) - (x2 - x0) * (y1 - y0);
+        if (area == 0.0f) return;
         GpuVertex *o = g_bv.grow(3);
         const u32 flat = v[2].rgba;
         if (!tme) {
@@ -2535,6 +2553,7 @@ void draw_prim() {
             o[1] = GpuVertex{x1, y1, v[1].z, v[1].s * tw, v[1].t * th, v[1].q, iip ? v[1].rgba : flat, v[1].f};
             o[2] = GpuVertex{x2, y2, v[2].z, v[2].s * tw, v[2].t * th, v[2].q, flat, v[2].f};
         }
+        put_area(o, area);
         g_bounds_done = false, g_vbounds_done = !tme;
         ++g_bprims;
         return;
@@ -2546,7 +2565,7 @@ void draw_prim() {
         const float s0 = ts(a), t0 = tt(a), s1 = ts(b), t1 = tt(b);
         // the texture coordinate at a pixel is counted from the first corner, whichever side that is on
         const float xs[2] = {x0, x1}, ys[2] = {y0, y1}, ss[2] = {s0, s1}, tts[2] = {t0, t1};
-        const int order[6][2] = {{0, 0}, {1, 0}, {0, 1}, {0, 1}, {1, 0}, {1, 1}};
+        const int order[6][2] = {{0, 1}, {1, 0}, {0, 0}, {0, 1}, {1, 0}, {1, 1}};
         for (const auto &o : order) add_vertex(xs[o[0]], ys[o[1]], b.z, ss[o[0]], tts[o[1]], q, b.rgba, b.f);
         if (tme) {
             // where the texture is read: at the first and the last pixel of each direction, not at the corners
@@ -2569,7 +2588,7 @@ void draw_prim() {
         const u32 rgba = a.rgba;
         const float s = ts(a), t = tt(a), q = tq(a);
         const float xs[2] = {x0, x1}, ys[2] = {y0, y1};
-        const int order[6][2] = {{0, 0}, {1, 0}, {0, 1}, {0, 1}, {1, 0}, {1, 1}};
+        const int order[6][2] = {{0, 1}, {1, 0}, {0, 0}, {0, 1}, {1, 0}, {1, 1}};
         for (const auto &o : order) add_vertex(xs[o[0]], ys[o[1]], a.z, s, t, q, rgba, a.f);
         if (tme) bbox_uv(s, t, q);
         ++g_bprims;
@@ -2599,7 +2618,7 @@ void draw_prim() {
         const double za = static_cast<double>(a.z), zb = static_cast<double>(b.z);
         const u32 z = static_cast<u32>(std::clamp(za + (zb - za) * static_cast<double>(t) + (zb - za) * 0.0, 0.0, 4294967295.0));
         const float xs[2] = {lx, lx + 1.0f}, ys[2] = {ly, ly + 1.0f};
-        const int order[6][2] = {{0, 0}, {1, 0}, {0, 1}, {0, 1}, {1, 0}, {1, 1}};
+        const int order[6][2] = {{0, 1}, {1, 0}, {0, 0}, {0, 1}, {1, 0}, {1, 1}};
         for (const auto &o : order) add_vertex(xs[o[0]], ys[o[1]], z, s, tt2, q, rgba, fog);
         if (tme) bbox_uv(s, tt2, q);
         ++g_bprims;
@@ -2855,10 +2874,11 @@ bool packed_triangles(const u8 *data, u32 n, bool xyzf) {
                 if (!g_bv.empty() && (g_bvpp != 3 || g_bsprite || g_bv.size() >= 180000)) flush_batch();
                 g_bvpp = 3, g_bsprite = false, first = false;
             }
-            if ((cv[1].x - cv[0].x) * (cv[2].y - cv[0].y) - (cv[2].x - cv[0].x) * (cv[1].y - cv[0].y) != 0.0f) {
+            if (const float area = (cv[1].x - cv[0].x) * (cv[2].y - cv[0].y) - (cv[2].x - cv[0].x) * (cv[1].y - cv[0].y); area != 0.0f) {
                 GpuVertex *o = g_bv.grow(3);
                 o[0] = cv[0], o[1] = cv[1], o[2] = cv[2];
                 if (!iip) o[0].rgba = o[1].rgba = cv[2].rgba;
+                put_area(o, area);
                 g_bounds_done = false, g_vbounds_done = !tme;
                 ++g_bprims;
             }
