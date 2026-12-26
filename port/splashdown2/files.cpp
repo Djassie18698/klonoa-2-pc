@@ -9,13 +9,17 @@
 // and sectors the program carries at 0x003B28D0. Nothing is kept outside the game's memory: the position stays in the
 // game's handle, so a saved state loads with the hooks on or off.
 //
-// PS2_NATIVE=files           on: Read from the folder; ReadSectorsAsync stays the game's own (no run has called it
-//                            yet, so the native one has never been checked against it)
-// PS2_NATIVE=files=async     Read and ReadSectorsAsync from the folder
+// PS2_NATIVE=files           on: Read and ReadSectorsAsync from the folder (files=async says the same)
+// PS2_NATIVE=files=sync      Read from the folder; ReadSectorsAsync stays the game's own
 // PS2_NATIVE=-files (or 0)   off: the game's own code reads the disc
 // PS2_NATIVE=files=compare   the game's own code reads the disc, and every result is compared with what the native
 //                            read gives (bytes, return value, new position); differences are printed and counted
+// Nothing in the game reaches ReadSectorsAsync: its one caller (0x002E6040, once a frame) looks at a list at +A8 of the
+// user interface manager that only the constructor writes, with 0. Checked with a list put there for a test: 3300 reads
+// of all files at varied positions, in menus and a race, gave the disc image's sectors, with either code.
 // The folder: PS2_NATIVE_DISC=<folder>, else the --disc folder when the disc is one, else <game folder>/files.
+
+#include "disc_files.hpp"
 
 #include "ps2/memory.hpp"
 #include "ps2/native.hpp"
@@ -23,6 +27,7 @@
 #include "ps2/system.hpp"
 
 #include <algorithm>
+#include <cctype>
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
@@ -46,7 +51,7 @@ struct DiscFile {
 
 std::vector<DiscFile> g_files;  // by first sector
 bool g_compare = false;
-bool g_async_native = false;
+bool g_async_native = true;
 
 struct Count {
     std::uint64_t reads = 0, bytes = 0, differences = 0, unchecked = 0, left = 0;
@@ -333,7 +338,7 @@ void report() {
                      static_cast<unsigned long long>(g_sync.reads), static_cast<unsigned long long>(g_sync.bytes), static_cast<unsigned long long>(g_async.reads),
                      static_cast<unsigned long long>(g_async.bytes));
         if (g_async.left)
-            std::fprintf(stderr, "[native] files: %llu sector reads were left to the game's code (PS2_NATIVE=files=async takes them)\n",
+            std::fprintf(stderr, "[native] files: %llu sector reads were left to the game's code (PS2_NATIVE=files takes them)\n",
                          static_cast<unsigned long long>(g_async.left));
     }
 }
@@ -359,9 +364,9 @@ std::string files_root() {
 
 bool start(const std::string &mode) {
     g_compare = mode == "compare";
-    g_async_native = mode == "async";
-    if (!mode.empty() && !g_compare && !g_async_native) {
-        std::fprintf(stderr, "[native] files: PS2_NATIVE=files=%s is not a mode (compare and async are)\n", mode.c_str());
+    g_async_native = mode.empty() || mode == "async";
+    if (!g_async_native && !g_compare && mode != "sync") {
+        std::fprintf(stderr, "[native] files: PS2_NATIVE=files=%s is not a mode (compare, async and sync are)\n", mode.c_str());
         return false;
     }
     const std::string root = files_root();
@@ -424,4 +429,19 @@ constexpr native::Hook kHooks[] = {
 constexpr native::Group kGroup = {"files", "Splashdown: Rides Gone Wild, SLUS-20686", true, kChecks, std::size(kChecks), kHooks, std::size(kHooks), start};
 const native::Register g_register(kGroup);
 
+}
+
+bool sd2files::find(const std::string &name, Found &out) {
+    const std::string want = "\\" + name + ";1";  // as the game's Open builds it
+    for (std::uint32_t i = 0; i < kFileCount; ++i) {
+        const std::uint32_t at = kFileTable + i * kRecord, text = ld32(at);
+        bool same = true;
+        for (std::uint32_t k = 0; k <= want.size() && same; ++k)
+            same = std::toupper(ld8(text + k)) == std::toupper(k < want.size() ? static_cast<unsigned char>(want[k]) : 0);
+        if (!same) continue;
+        out = {ld32(at + 8u), ld32(at + 32u), {}};
+        if (const DiscFile *f = file_at(out.lba)) out.path = f->path;
+        return true;
+    }
+    return false;
 }

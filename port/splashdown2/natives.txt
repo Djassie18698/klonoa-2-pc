@@ -74,3 +74,14 @@
 003A93B4 sceMcInit returns
 003A95B0 sceMcGetSlotMax returns
 003A9D0C sceMcSync returns
+
+# ---- film (film.cpp): the game's film player, PSXMpegVideo ----
+001C4D10 PSXMpegStream::Open(name, whole)
+001C4FC0 PSXMpegStream::Rewind()
+001C5030 PSXMpegStream::Close()
+001C5650 PSXMpegDemux::Pump(mpeg, wait)
+001C6580 PSXMpegDecoder::NextPicture()
+001C666C PSXMpegDecoder::NextPicture, where it returns (compare mode)
+001C7410 PSXMpegAudio::Send(to, from, bytes)
+0038A0C8 sceMpegInit()
+0038A4E0 sceMpegReset(mpeg)
