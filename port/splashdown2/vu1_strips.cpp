@@ -9,14 +9,16 @@
 // vertex. Then triangles that face away get their "no triangle" bit (flag 0x20), and the packet is kicked.
 //
 // The loops that clip test each triangle against the guard band. One that is wholly outside is not drawn; one that has to be cut goes
-// to the resident clipper. That is left to the program: the handler finds out first and refuses the whole batch.
+// to the resident clipper. That is left to the program: the handler finds out first and refuses the whole batch, and the clipper it
+// calls is native again (vu1_clipper.cpp).
 //
-// A loop that has not been seen in the game has no entry here (its batches stay with the program), because nothing could be compared.
+// Every loop of the 29 strip modules is here, and so is the module's start with an object's first batch: from 0x1530, where the prologue
+// stops, a stub jumps to it. Modules that no recorded scene of the game uses are off by default: nothing in the game could be compared.
 //
-// The numbers are the programs' bit for bit; `PS2_VU1_NATIVE=<name>=verify` checks that. What a loop leaves in registers that the next
+// The numbers are the programs' bit for bit; `PS2_VU1_NATIVE=<name>=strict` checks that. What a loop leaves in registers that the next
 // batch loads again is not written.
 //
-// Switch names: strip-prelit, strip-diffuse, strip-diffuse-transform, strip-specular, strip-dual, sky, wake, foam, kick.
+// Switch names: strip-... for each module (at the end of this file), strip-dual, sky, wake, foam, rain, kick.
 
 #include "vu1_simd.hpp"
 
@@ -42,24 +44,6 @@ struct IntRow {
     alignas(32) std::uint32_t v[kMost + 8];
     I8 &operator[](unsigned g) { return reinterpret_cast<I8 *>(v)[g]; }
 };
-
-inline F8 mul(F8 a, F8 b) { return _mm256_mul_ps(a, b); }
-inline F8 add(F8 a, F8 b) { return _mm256_add_ps(a, b); }
-inline F8 sub(F8 a, F8 b) { return _mm256_sub_ps(a, b); }
-inline F8 to_float(I8 v) { return _mm256_cvtepi32_ps(v); }
-// FTOI4, FTOI0: what does not fit becomes the largest or smallest integer
-inline I8 to_int(F8 v, float scale) {
-    const F8 f = mul(v, splat(scale));
-    return _mm256_xor_si256(_mm256_cvttps_epi32(f), _mm256_castps_si256(_mm256_cmp_ps(f, splat(2147483648.0f), _CMP_GE_OQ)));
-}
-
-// Eight quadwords as four rows of eight.
-inline void columns4(const std::uint8_t *p, I8 &x, I8 &y, I8 &z, I8 &w) {
-    const auto pair = [&](unsigned i) { return _mm256_inserti128_si256(_mm256_castsi128_si256(_mm_loadu_si128(reinterpret_cast<const __m128i *>(p + i * 16))), _mm_loadu_si128(reinterpret_cast<const __m128i *>(p + (i + 4) * 16)), 1); };
-    const I8 a = pair(0), b = pair(1), c = pair(2), d = pair(3);
-    const I8 ab = _mm256_unpacklo_epi32(a, b), cd = _mm256_unpacklo_epi32(c, d), ab2 = _mm256_unpackhi_epi32(a, b), cd2 = _mm256_unpackhi_epi32(c, d);
-    x = _mm256_unpacklo_epi64(ab, cd), y = _mm256_unpackhi_epi64(ab, cd), z = _mm256_unpacklo_epi64(ab2, cd2), w = _mm256_unpackhi_epi64(ab2, cd2);
-}
 
 // How a module makes the colour of a vertex.
 enum class Colour {
@@ -719,12 +703,14 @@ __attribute__((noinline)) bool sky(Call &c, Batch &b) {
     }
     return true;
 }
-constexpr Family kSky{{{{{0x1A00, sky}, {}}, {}}, {}}, 4};
+constexpr Family kSky{{{{{0x1A00, sky}, {}}, {{0x1A00, sky}, {}}}, {}}, 4, [](Call &) {}};
 bool run_sky(Call &c) { return run_family(c, kSky); }
 
-// ---- Vu1WakeFroth, Vu1WaterFoam: particles that fly by themselves: a place, a speed and a time of birth per vertex.
-template <bool kFoam>
+// ---- Vu1WakeFroth, Vu1WaterFoam, Vu1RainSimulation: triangles that fly by themselves: a place, a speed and a time of birth per vertex.
+enum class Drops { wake, foam, rain };
+template <Drops kWhat>
 __attribute__((noinline)) bool froth(Call &c, Batch &b) {
+    constexpr bool kFoam = kWhat == Drops::foam, kWake = kWhat == Drops::wake;
     const Vu0Regs &r = c.r;
     const std::uint32_t n = b.n, first = b.first;
     const std::uint32_t ages = first + n * 4, coordinates = first + n * (word(c, kPass, 0) & 1u ? 4 : 2), colours = first + n * 3;
@@ -743,7 +729,7 @@ __attribute__((noinline)) bool froth(Call &c, Batch &b) {
         for (unsigned i = 0; i < 3; ++i) {
             const F8 v1 = mul(clamp(_mm256_castsi256_ps(v[i])), t), v2 = mul(v1, t), v3 = mul(v2, t);
             F8 to = add(sub(add(clamp(_mm256_castsi256_ps(p[i])), v1), mul(v2, brake)), mul(v3, fall));
-            if constexpr (!kFoam) to = sub(to, mul(mul(v3, t), splat(0x3C54FDF4u)));
+            if constexpr (kWake) to = sub(to, mul(mul(v3, t), splat(0x3C54FDF4u)));
             pos[i][g] = to;
             b.colour[i][g] = _mm256_castsi256_ps(k[i]);
         }
@@ -754,7 +740,9 @@ __attribute__((noinline)) bool froth(Call &c, Batch &b) {
             alpha = mul(alpha, sub(in, out));
         } else {
             alpha = sub(alpha, mul(clamp(_mm256_castsi256_ps(v[3])), t));
-            gone = _mm256_or_ps(gone, add(sub(zero, t), life));
+            const F8 left = add(sub(zero, t), life);
+            gone = kWake ? _mm256_or_ps(gone, left) : left;
+            if constexpr (!kWake) alpha = _mm256_min_ps(alpha, mul(left, splat(200.0f)));
         }
         b.colour[3][g] = _mm256_castsi256_ps(to_int(_mm256_max_ps(alpha, zero), 1.0f));
         const I8 hidden = _mm256_and_si256(_mm256_srai_epi32(_mm256_castps_si256(gone), 31), _mm256_set1_epi32(256));
@@ -774,11 +762,22 @@ __attribute__((noinline)) bool froth(Call &c, Batch &b) {
     write(c, b, b.out, b.st, b.colour, one, q);
     return true;
 }
-// (their other loop, without the test against the guard band, has not been seen in the game)
-constexpr Family kWake{{{{{}, {0x1908, froth<false>}}, {}}, {}}, 5};
-constexpr Family kFoam{{{{{}, {0x1910, froth<true>}}, {}}, {}}, 5};
+// What the module's start reads: the time, the forces and how long one lives, and the size of the texture.
+template <Drops kWhat>
+void froth_start(Call &c) {
+    auto &vf = c.r.vf;
+    vf[5].w[0] = word(c, 66, 0), vf[6].w[1] = word(c, 66, 1), vf[7].w[2] = word(c, 66, 2);
+    if (kWhat != Drops::foam) vf[8].w[3] = word(c, 66, 3);
+    vf[kWhat == Drops::foam ? 8 : 9].w[3] = word(c, kQuant, 3);
+}
+// (their other loop, without the test against the guard band, has not been seen in the game; the fog's flag means nothing to them)
+constexpr Family froth_family(const Path &p, void (*start_of_it)(Call &)) { return Family{{{{{}, p}, {{}, p}}, {}}, 5, start_of_it}; }
+constexpr Family kWake = froth_family({0x1908, froth<Drops::wake>}, froth_start<Drops::wake>);
+constexpr Family kFoam = froth_family({0x1910, froth<Drops::foam>}, froth_start<Drops::foam>);
+constexpr Family kRain = froth_family({0x18D0, froth<Drops::rain>}, froth_start<Drops::rain>);
 bool run_wake(Call &c) { return run_family(c, kWake); }
 bool run_foam(Call &c) { return run_family(c, kFoam); }
+bool run_rain(Call &c) { return run_family(c, kRain); }
 
 // ---- The two-pass module of the riders and craft: a lit texture, then a reflection whose coordinates come from the eye and the
 // normal, as two packets (at TOP + 99 and 49 further) with a packet of the object's own before each and after both.
@@ -843,11 +842,23 @@ __attribute__((noinline)) void dual(Call &c, Batch &b) {
     write(c, b, b.out, b.st, b.colour, one, q);
     write(c, b, b.out + kSecond, st, colour, splat(r.vf[19].w[3]), q);
 }
+void dual_start(Call &c) {
+    auto &vf = c.r.vf;
+    vf[8].w[2] = as_bits(kInteger), vf[18].w[2] = as_bits(kInteger + 255.0f);
+    vf[19].w[3] = vf[20].w[0] = vf[20].w[1] = as_bits(1.0f);
+    for (unsigned i = 9; i <= 12; ++i) {
+        const __m128 v = _mm_mul_ps(clean(_mm_loadu_ps(reinterpret_cast<const float *>(&vf[i]))), quad(c, 65));
+        std::memcpy(&vf[i], &v, 16);
+    }
+    vf[5].w[3] = as_bits(divide(1.0f, _mm256_cvtss_f32(constant(c, kQuant, 1))));
+}
 bool run_dual(Call &c) {
     Batch b;
-    if (c.pc != kDualResume || !open_batch(c, b, word(c, kPass, 0) & 1u ? 5 : 3, 99, kSecond) || 1 + b.n * 3 > kSecond || (b.flags & kFlagClip)) return false;
+    if (c.pc == kStub ? static_cast<std::int16_t>(word(c, kBones, 3)) <= 0 : c.pc != kDualResume) return false;
+    if (!open_batch(c, b, word(c, kPass, 0) & 1u ? 5 : 3, 99, kSecond) || 1 + b.n * 3 > kSecond || (b.flags & kFlagClip)) return false;
     {
         const VuFloat mode;
+        if (c.pc == kStub) dual_start(c);
         dual(c, b);
     }
     c.r.tpc = kDualResume;
@@ -870,19 +881,19 @@ using ps2::vu1native::Register;
 const Register g_prelit({"strip-prelit", "SLUS-20686", 0x1580, 818 * 8, 0x72F8F6A2E48AC565ull, run<kPrelit>, true, 0,
     kFromPrologue
     "@28D0 vf1 vf2 vf3 vf4 @1C20 vf1 vf2 vf3 vf4 vf18.zw vf5.w vf6.w @1848 vf18.zw vf5.w vf6.w @2388 vf18.zw vf5.w vf6.w @1EE8 vf18.zw vf5.w vf6.w", kStub});
-const Register g_prelit_uncompressed({"strip-prelit-float", "SLUS-20686", 0x1580, 438 * 8, 0x93D097E01630CECAull, run<kPrelitUncompressed>, false, 0,
+const Register g_prelit_uncompressed({"strip-prelit-float", "SLUS-20686", 0x1580, 438 * 8, 0x93D097E01630CECAull, run<kPrelitUncompressed>, true, 0,
     kFromPrologue
     "@21E0 vf1 vf2 vf3 vf4 @1C70 vf1 vf2 vf3 vf4 vf18.zw vf5.w vf6.w @1838 vf18.zw vf5.w vf6.w", kStub});
 const Register g_prelit_scaled({"strip-prelit-scaled", "SLUS-20686", 0x1580, 441 * 8, 0x7D4BE047ED3F35B9ull, run<kPrelitScaled>, false, 0,
     "vf7" kFromPrologue
     "@21F8 vf1 vf2 vf3 vf4 @1C68 vf1 vf2 vf3 vf4 vf18.zw vf5.w vf6.w @1878 vf18.zw vf5.w vf6.w", kStub});
-const Register g_prelit_tex_transform({"strip-prelit-transform", "SLUS-20686", 0x1580, 857 * 8, 0xE8AAF0B415F70643ull, run<kPrelitTexTransform>, false, 0,
+const Register g_prelit_tex_transform({"strip-prelit-transform", "SLUS-20686", 0x1580, 857 * 8, 0xE8AAF0B415F70643ull, run<kPrelitTexTransform>, true, 0,
     "vf23.xy vf24.xy vf30.xy" kFromPrologue
     "@29D8 vf1 vf2 vf3 vf4 @1CF8 vf1 vf2 vf3 vf4 vf18.zw vf5.w vf6.w @1860 vf18.zw vf5.w vf6.w @2448 vf18.zw vf5.w vf6.w @1FC8 vf18.zw vf5.w vf6.w", kStub});
-const Register g_prelit_scaled_tex_transform({"strip-prelit-scaled-transform", "SLUS-20686", 0x1580, 898 * 8, 0x6E54D4831B81DE1Dull, run<kPrelitScaledTexTransform>, false, 0,
+const Register g_prelit_scaled_tex_transform({"strip-prelit-scaled-transform", "SLUS-20686", 0x1580, 898 * 8, 0x6E54D4831B81DE1Dull, run<kPrelitScaledTexTransform>, true, 0,
     "vf7 vf23.xy vf24.xy vf30.xy" kFromPrologue
     "@2B20 vf1 vf2 vf3 vf4 @1D50 vf1 vf2 vf3 vf4 vf18.zw vf5.w vf6.w @1880 vf18.zw vf5.w vf6.w @2548 vf18.zw vf5.w vf6.w @2028 vf18.zw vf5.w vf6.w", kStub});
-const Register g_prelit_refl_xyenvmap({"strip-prelit-reflect-xy", "SLUS-20686", 0x1580, 462 * 8, 0x4F069122920A1C5Bull, run<kPrelitReflXYEnvmap>, false, 0,
+const Register g_prelit_refl_xyenvmap({"strip-prelit-reflect-xy", "SLUS-20686", 0x1580, 462 * 8, 0x4F069122920A1C5Bull, run<kPrelitReflXYEnvmap>, true, 0,
     kFromPrologue
     "@22A0 vf17.xyz vf1 vf2 vf3 vf4 @1C50 vf1 vf2 vf3 vf4 vf18.zw vf5.w vf6.w @1850 vf18.zw vf5.w vf6.w", kStub});
 const Register g_prelit_refl_xzenvmap({"strip-prelit-reflect-xz", "SLUS-20686", 0x1580, 462 * 8, 0x4F6A58FB45A21B90ull, run<kPrelitReflXZEnvmap>, false, 0,
@@ -891,25 +902,25 @@ const Register g_prelit_refl_xzenvmap({"strip-prelit-reflect-xz", "SLUS-20686", 
 const Register g_ambient({"strip-ambient", "SLUS-20686", 0x1580, 820 * 8, 0x64FA295FBCD5AB12ull, run<kAmbient>, false, 0,
     "vf7" kFromPrologue
     "@2900 vf1 vf2 vf3 vf4 @1C20 vf1 vf2 vf3 vf4 vf18.zw vf5.w vf6.w @1858 vf18.zw vf5.w vf6.w @2340 vf18.zw vf5.w vf6.w @1EC8 vf18.zw vf5.w vf6.w", kStub});
-const Register g_ambient_refl_envmap({"strip-ambient-reflect", "SLUS-20686", 0x1580, 856 * 8, 0xBA96A2AC8ABC7A1Eull, run<kAmbientReflEnvmap>, false, 0,
+const Register g_ambient_refl_envmap({"strip-ambient-reflect", "SLUS-20686", 0x1580, 856 * 8, 0xBA96A2AC8ABC7A1Eull, run<kAmbientReflEnvmap>, true, 0,
     "vf7" kFromPrologue
     "@28E0 vf17.xyz vf1 vf2 vf3 vf4 @1C68 vf1 vf2 vf3 vf4 vf18.zw vf5.w vf6.w @1858 vf18.zw vf5.w vf6.w @2278 vf18.zw vf5.w vf6.w @1F30 vf18.zw vf5.w vf6.w", kStub});
-const Register g_constant_color({"strip-constant", "SLUS-20686", 0x1580, 749 * 8, 0x571D7544FFB2DE40ull, run<kConstantColor>, false, 0,
+const Register g_constant_color({"strip-constant", "SLUS-20686", 0x1580, 749 * 8, 0x571D7544FFB2DE40ull, run<kConstantColor>, true, 0,
     "vf7" kFromPrologue
     "@26C8 vf1 vf2 vf3 vf4 @1BA0 vf1 vf2 vf3 vf4 vf18.zw vf5.w vf6.w @1860 vf18.zw vf5.w vf6.w @21C0 vf18.zw vf5.w vf6.w @1E48 vf18.zw vf5.w vf6.w", kStub});
-const Register g_constant_color_tex_transform({"strip-constant-transform", "SLUS-20686", 0x1580, 859 * 8, 0x92706C276D63B520ull, run<kConstantColorTexTransform>, false, 0,
+const Register g_constant_color_tex_transform({"strip-constant-transform", "SLUS-20686", 0x1580, 859 * 8, 0x92706C276D63B520ull, run<kConstantColorTexTransform>, true, 0,
     "vf7 vf23.xy vf24.xy vf30.xy" kFromPrologue
     "@2A28 vf1 vf2 vf3 vf4 @1D00 vf1 vf2 vf3 vf4 vf18.zw vf5.w vf6.w @1870 vf18.zw vf5.w vf6.w @2440 vf18.zw vf5.w vf6.w @1FC0 vf18.zw vf5.w vf6.w", kStub});
-const Register g_constant_color_tex_transform_uncompressed({"strip-constant-transform-float", "SLUS-20686", 0x1580, 442 * 8, 0x7B264CC5DE12181Eull, run<kConstantColorTexTransformUncompressed>, false, 0,
+const Register g_constant_color_tex_transform_uncompressed({"strip-constant-transform-float", "SLUS-20686", 0x1580, 442 * 8, 0x7B264CC5DE12181Eull, run<kConstantColorTexTransformUncompressed>, true, 0,
     "vf7 vf23.xy vf24.xy vf30.xy" kFromPrologue
     "@2200 vf1 vf2 vf3 vf4 @1C78 vf1 vf2 vf3 vf4 vf18.zw vf5.w vf6.w @1850 vf18.zw vf5.w vf6.w", kStub});
-const Register g_constant_color_projtex({"strip-constant-projected", "SLUS-20686", 0x1580, 451 * 8, 0x3DCB8DCC05744A38ull, run<kConstantColorProjtex>, false, 0,
+const Register g_constant_color_projtex({"strip-constant-projected", "SLUS-20686", 0x1580, 451 * 8, 0x3DCB8DCC05744A38ull, run<kConstantColorProjtex>, true, 0,
     "vf8 vf23.xy vf24.xy vf30.xy vf31.xy" kFromPrologue
     "@2248 vf1 vf2 vf3 vf4 @1CE0 vf1 vf2 vf3 vf4 vf18.zw vf6.w vf7.w @18D8 vf18.zw vf6.w vf7.w", kStub});
-const Register g_constant_color_projtex_uncompressed({"strip-constant-projected-float", "SLUS-20686", 0x1580, 433 * 8, 0x5721F97583FDFACEull, run<kConstantColorProjtexUncompressed>, false, 0,
+const Register g_constant_color_projtex_uncompressed({"strip-constant-projected-float", "SLUS-20686", 0x1580, 433 * 8, 0x5721F97583FDFACEull, run<kConstantColorProjtexUncompressed>, true, 0,
     "vf8 vf23.xy vf24.xy vf30.xy vf31.xy" kFromPrologue
     "@21B8 vf1 vf2 vf3 vf4 @1CB8 vf1 vf2 vf3 vf4 vf18.zw vf6.w vf7.w @18C0 vf18.zw vf6.w vf7.w", kStub});
-const Register g_constant_color_refl_envmap({"strip-constant-reflect", "SLUS-20686", 0x1580, 857 * 8, 0x2E02DEFB9E63B874ull, run<kConstantColorReflEnvmap>, false, 0,
+const Register g_constant_color_refl_envmap({"strip-constant-reflect", "SLUS-20686", 0x1580, 857 * 8, 0x2E02DEFB9E63B874ull, run<kConstantColorReflEnvmap>, true, 0,
     "vf7" kFromPrologue
     "@28E8 vf17.xyz vf1 vf2 vf3 vf4 @1C70 vf1 vf2 vf3 vf4 vf18.zw vf5.w vf6.w @1860 vf18.zw vf5.w vf6.w @2280 vf18.zw vf5.w vf6.w @1F38 vf18.zw vf5.w vf6.w", kStub});
 const Register g_constant_color_refl_envmap_uncompressed({"strip-constant-reflect-float", "SLUS-20686", 0x1580, 824 * 8, 0x8598E5631D15FC3Aull, run<kConstantColorReflEnvmapUncompressed>, false, 0,
@@ -918,13 +929,13 @@ const Register g_constant_color_refl_envmap_uncompressed({"strip-constant-reflec
 const Register g_diffuse({"strip-diffuse", "SLUS-20686", 0x1580, 939 * 8, 0xD7C621EB3029EC99ull, run<kDiffuse>, true, 0,
     "vf9 vf10 vf11 vf12 vf8.z vf19.z" kFromPrologue
     "@2BF8 vf1 vf2 vf3 vf4 vf5.xyz vf6.xyz vf7.xyz @2798 vf5.xyz vf6.xyz vf7.xyz @1D18 vf1 vf2 vf3 vf4 vf5.xyz vf6.xyz vf7.xyz vf18.zw vf5.w vf6.w @1888 vf5.xyz vf6.xyz vf7.xyz vf18.zw vf5.w vf6.w @2518 vf18.zw vf5.w vf6.w @2020 vf18.zw vf5.w vf6.w", kStub});
-const Register g_diffuse_uncompressed({"strip-diffuse-float", "SLUS-20686", 0x1580, 917 * 8, 0x0952294BE7E39567ull, run<kDiffuseUncompressed>, false, 0,
+const Register g_diffuse_uncompressed({"strip-diffuse-float", "SLUS-20686", 0x1580, 917 * 8, 0x0952294BE7E39567ull, run<kDiffuseUncompressed>, true, 0,
     "vf9 vf10 vf11 vf12 vf8.z vf19.z" kFromPrologue
     "@2B60 vf1 vf2 vf3 vf4 vf5.xyz vf6.xyz vf7.xyz @2790 vf5.xyz vf6.xyz vf7.xyz @1D68 vf1 vf2 vf3 vf4 vf5.xyz vf6.xyz vf7.xyz vf18.zw vf5.w vf6.w @1880 vf5.xyz vf6.xyz vf7.xyz vf18.zw vf5.w vf6.w @2530 vf18.zw vf5.w vf6.w @2058 vf18.zw vf5.w vf6.w", kStub});
-const Register g_diffuse_tex_transform({"strip-diffuse-transform", "SLUS-20686", 0x1580, 902 * 8, 0xF5182C06621A1A21ull, run<kDiffuseTexTransform>, false, 0,
+const Register g_diffuse_tex_transform({"strip-diffuse-transform", "SLUS-20686", 0x1580, 902 * 8, 0xF5182C06621A1A21ull, run<kDiffuseTexTransform>, true, 0,
     "vf9 vf10 vf11 vf12 vf8.z vf19.z vf23.xy vf24.xy vf30.xy" kFromPrologue
     "@2A90 vf1 vf2 vf3 vf4 vf5.xyz vf6.xyz vf7.xyz @2690 vf5.xyz vf6.xyz vf7.xyz @1C90 vf1 vf2 vf3 vf4 vf5.xyz vf6.xyz vf7.xyz vf18.zw vf5.w vf6.w @18B0 vf5.xyz vf6.xyz vf7.xyz vf18.zw vf5.w vf6.w @23F0 vf18.zw vf5.w vf6.w @1FB8 vf18.zw vf5.w vf6.w", kStub});
-const Register g_diffuse_scaled({"strip-diffuse-scaled", "SLUS-20686", 0x1580, 939 * 8, 0xF9297AC8B6EA7549ull, run<kDiffuseScaled>, false, 0,
+const Register g_diffuse_scaled({"strip-diffuse-scaled", "SLUS-20686", 0x1580, 939 * 8, 0xF9297AC8B6EA7549ull, run<kDiffuseScaled>, true, 0,
     "vf9 vf10 vf11 vf12 vf8.z vf19.z" kFromPrologue
     "@2C00 vf1 vf2 vf3 vf4 vf5.xyz vf6.xyz vf7.xyz @27A0 vf5.xyz vf6.xyz vf7.xyz @1D38 vf1 vf2 vf3 vf4 vf5.xyz vf6.xyz vf7.xyz vf18.zw vf5.w vf6.w @18A8 vf5.xyz vf6.xyz vf7.xyz vf18.zw vf5.w vf6.w @2520 vf18.zw vf5.w vf6.w @2040 vf18.zw vf5.w vf6.w", kStub});
 const Register g_diffuse_scaled_tex_transform({"strip-diffuse-scaled-transform", "SLUS-20686", 0x1580, 933 * 8, 0xCA73643C56A08035ull, run<kDiffuseScaledTexTransform>, true, 0,
@@ -933,16 +944,16 @@ const Register g_diffuse_scaled_tex_transform({"strip-diffuse-scaled-transform",
 const Register g_specular_map({"strip-specular-map", "SLUS-20686", 0x1580, 886 * 8, 0x786F489DC2DD6372ull, run<kSpecularMap>, true, 0,
     "vf9 vf10 vf11 vf12 vf8.z vf22.z" kFromPrologue
     "@2A48 vf1 vf2 vf3 vf4 vf5.xyz vf6.xyz vf7.xyz vf19.xy vf20.xy vf21.xy @2688 vf5.xyz vf6.xyz vf7.xyz vf19.xy vf20.xy vf21.xy @1C38 vf1 vf2 vf3 vf4 vf5.xyz vf6.xyz vf7.xyz vf19.xy vf20.xy vf21.xy vf18.zw vf5.w vf6.w @18A0 vf5.xyz vf6.xyz vf7.xyz vf19.xy vf20.xy vf21.xy vf18.zw vf5.w vf6.w @2448 vf18.zw vf5.w vf6.w @1F30 vf18.zw vf5.w vf6.w", kStub});
-const Register g_brdf_shading_nl({"strip-shade-light", "SLUS-20686", 0x1580, 996 * 8, 0x1E7A6E69E169D3AFull, run<kBrdfShadingNL>, false, 0,
+const Register g_brdf_shading_nl({"strip-shade-light", "SLUS-20686", 0x1580, 996 * 8, 0x1E7A6E69E169D3AFull, run<kBrdfShadingNL>, true, 0,
     "vf9 vf10 vf11 vf12 vf7.w vf8.z vf18.y vf19.z" kFromPrologue
     "@2C70 vf17.xyz vf1 vf2 vf3 vf4 vf5.xyz vf6.xyz vf7.xyz @2838 vf5.xyz vf6.xyz vf7.xyz @1D60 vf1 vf2 vf3 vf4 vf5.xyz vf6.xyz vf7.xyz vf18.zw vf5.w vf6.w @18F8 vf5.xyz vf6.xyz vf7.xyz vf18.zw vf5.w vf6.w @2570 vf18.zw vf5.w vf6.w @20B8 vf18.zw vf5.w vf6.w", kStub});
 const Register g_brdf_shading_ne({"strip-shade-eye", "SLUS-20686", 0x1580, 1041 * 8, 0x70EF8D0BDF3D7E98ull, run<kBrdfShadingNE>, false, 0,
     "vf9 vf10 vf11 vf12 vf7.w vf8.z vf18.xy vf19.z" kFromPrologue
     "@2D88 vf17.xyz vf1 vf2 vf3 vf4 vf5.xyz vf6.xyz vf7.xyz @2888 vf5.xyz vf6.xyz vf7.xyz @1D70 vf1 vf2 vf3 vf4 vf5.xyz vf6.xyz vf7.xyz vf18.zw vf5.w vf6.w @1910 vf5.xyz vf6.xyz vf7.xyz vf18.zw vf5.w vf6.w @25A8 vf18.zw vf5.w vf6.w @20E0 vf18.zw vf5.w vf6.w", kStub});
-const Register g_refraction({"strip-refraction", "SLUS-20686", 0x1580, 954 * 8, 0x0BD00CF79B650B7Eull, run<kRefraction>, false, 0,
+const Register g_refraction({"strip-refraction", "SLUS-20686", 0x1580, 954 * 8, 0x0BD00CF79B650B7Eull, run<kRefraction>, true, 0,
     "vf7.w vf8" kFromPrologue
     "@2BD8 vf17.xyz vf1 vf2 vf3 vf4 @1CC8 vf1 vf2 vf3 vf4 vf18.zw vf5.w vf6.w @18A8 vf18.zw vf5.w vf6.w @2420 vf18.zw vf5.w vf6.w @1FD0 vf18.zw vf5.w vf6.w", kStub});
-const Register g_specular({"strip-specular", "SLUS-20686", 0x1580, 1159 * 8, 0x93A1F2559BE20E59ull, run<kSpecular>, false, 0,
+const Register g_specular({"strip-specular", "SLUS-20686", 0x1580, 1159 * 8, 0x93A1F2559BE20E59ull, run<kSpecular>, true, 0,
     "vf9 vf10 vf11 vf12.xyz vf7.w vf8.z vf19.z" kFromPrologue
     "@30D8 vf17.xyz vf1 vf2 vf3 vf4 vf5.xyz vf6.xyz vf7.xyz @2B00 vf5.xyz vf6.xyz vf7.xyz @1EA8 vf1 vf2 vf3 vf4 vf5.xyz vf6.xyz vf7.xyz vf18.zw vf5.w vf6.w @19A0 vf5.xyz vf6.xyz vf7.xyz vf18.zw vf5.w vf6.w @2798 vf18.zw vf5.w vf6.w @2248 vf18.zw vf5.w vf6.w", kStub});
 const Register g_specular_and_prelit_scaled({"strip-specular-prelit", "SLUS-20686", 0x1580, 1225 * 8, 0xC57ADC1163D14392ull, run<kSpecularAndPrelitScaled>, false, 0,
@@ -951,14 +962,16 @@ const Register g_specular_and_prelit_scaled({"strip-specular-prelit", "SLUS-2068
 const Register g_chameleon({"strip-chameleon", "SLUS-20686", 0x1580, 1229 * 8, 0x4C8C180F7B2A82CDull, run<kChameleon>, false, 0,
     "vf9 vf10 vf11 vf12.xyz vf7.w vf8.z vf19.z" kFromPrologue
     "@3260 vf17.xyz vf1 vf2 vf3 vf4 vf5.xyz vf6.xyz vf7.xyz @2C68 vf5.xyz vf6.xyz vf7.xyz @1F48 vf1 vf2 vf3 vf4 vf5.xyz vf6.xyz vf7.xyz vf18.zw vf5.w vf6.w @19E8 vf5.xyz vf6.xyz vf7.xyz vf18.zw vf5.w vf6.w @28F0 vf18.zw vf5.w vf6.w @2330 vf18.zw vf5.w vf6.w", kStub});
-const Register g_chameleon_prelit({"strip-chameleon-prelit", "SLUS-20686", 0x1580, 1241 * 8, 0xA7134798E996CDF0ull, run<kChameleonPrelit>, false, 0,
+const Register g_chameleon_prelit({"strip-chameleon-prelit", "SLUS-20686", 0x1580, 1241 * 8, 0xA7134798E996CDF0ull, run<kChameleonPrelit>, true, 0,
     "vf9 vf10 vf11 vf12.xyz vf7.w vf8.z vf19.z" kFromPrologue
     "@3298 vf17.xyz vf1 vf2 vf3 vf4 vf5.xyz vf6.xyz vf7.xyz @2C28 vf5.xyz vf6.xyz vf7.xyz @1F20 vf1 vf2 vf3 vf4 vf5.xyz vf6.xyz vf7.xyz vf18.zw vf5.w vf6.w @19B8 vf5.xyz vf6.xyz vf7.xyz vf18.zw vf5.w vf6.w @28C8 vf18.zw vf5.w vf6.w @2308 vf18.zw vf5.w vf6.w", kStub});
 
-const ps2::vu1native::Register g_sky({"sky", "SLUS-20686", 0x1580, 152 * 8, 0x0763F6EBB29BB407ull, run_sky, true, 0, "@1A00 vf1 vf2 vf3 vf4"});
-const ps2::vu1native::Register g_wake({"wake", "SLUS-20686", 0x1580, 287 * 8, 0xC02866BF4290F133ull, run_wake, true, 0, "vf5.x vf6.y vf7.z vf8.w vf9.w"});
-const ps2::vu1native::Register g_foam({"foam", "SLUS-20686", 0x1580, 295 * 8, 0x91182915DB7BAB67ull, run_foam, true, 0, "vf5.x vf6.y vf7.z vf8.w"});
-const ps2::vu1native::Register g_dual({"strip-dual", "SLUS-20686", 0x1580, 832 * 8, 0x31C39D59CBE838AEull, run_dual, true, 0xFu << 9, "vf5.w vf8.z vf18.z vf19.w vf20.xy"});
+const ps2::vu1native::Register g_sky({"sky", "SLUS-20686", 0x1580, 152 * 8, 0x0763F6EBB29BB407ull, run_sky, true, 0, "@1530 vf1 vf2 vf3 vf4 @1A00 vf1 vf2 vf3 vf4", kStub});
+const ps2::vu1native::Register g_wake({"wake", "SLUS-20686", 0x1580, 287 * 8, 0xC02866BF4290F133ull, run_wake, true, 0, "@1908 vf5.x vf6.y vf7.z vf8.w vf9.w", kStub});
+const ps2::vu1native::Register g_foam({"foam", "SLUS-20686", 0x1580, 295 * 8, 0x91182915DB7BAB67ull, run_foam, true, 0, "@1910 vf5.x vf6.y vf7.z vf8.w", kStub});
+const ps2::vu1native::Register g_rain({"rain", "SLUS-20686", 0x1580, 277 * 8, 0xC69544B221CCAA14ull, run_rain, true, 0, "@18D0 vf5.x vf6.y vf7.z vf8.w vf9.w", kStub});
+#define kDualLeaves "vf9 vf10 vf11 vf12 vf5.w vf8.z vf18.z vf19.w vf20.xy"
+const ps2::vu1native::Register g_dual({"strip-dual", "SLUS-20686", 0x1580, 832 * 8, 0x31C39D59CBE838AEull, run_dual, true, 0, "@1530 vf5 vf6 vf7 vf9 vf10 vf11 vf12 @2E30 " kDualLeaves, kStub});
 const ps2::vu1native::Register g_kick({"kick", "SLUS-20686", 0, 0x20, 0x5D4A58BA32AD3A7Cull, run_kick, true, 0});
 
 }

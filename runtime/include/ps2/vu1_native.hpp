@@ -47,8 +47,10 @@ struct Module {
     bool on_by_default;
     std::uint32_t vf_checked;  // verify: the VF registers that must come out equal (bit n = vf n); data memory and tpc always are
     const char *live = nullptr;  // verify: single lanes and integer registers that must come out equal too, as "vf2.xyz vf6.z vi3";
-                                // after "@2BF8" only where the program stops there
+                                // after "@2BF8" only where the program stops there; "clip" is the clip flag
     std::uint32_t entry = 0;    // one more place the module is started at, outside its own code (a stub that jumps to it); 0: none
+    bool inner = false;         // a subroutine of other programs (JALR to `address`), which goes back through a register: the handler takes
+                                // its place in the middle of a program, and sets `tpc` to where that goes on
 };
 
 struct Register {
@@ -70,6 +72,9 @@ bool verifying();    // the last dispatch asked for a comparison after the progr
 bool program_dry();  // and the program's own packets must not go out (shadow)
 void compare(Vu0Regs &r, std::uint8_t *mem);
 void program_packet(const std::uint8_t *mem, std::uint32_t address, std::uint32_t start, std::uint32_t count, bool first);
+std::uint32_t returns_to();
+bool inner(std::uint32_t pc);  // a program that jumps to `pc` may be calling a module with `inner`: dispatch_inner knows
+bool dispatch_inner(Vu0Regs &r, std::uint8_t *mem, const std::uint8_t *code, std::uint32_t generation, std::uint32_t pc, std::uint32_t top, std::uint32_t itop);
 
 // How the interpreter (vu_micro.cpp) reaches the functions above: through this table, which vu1_native.cpp hands over when it
 // is linked in. The tests that build vu_micro.cpp on its own have no table, and the interpreter then runs every program itself.
@@ -81,6 +86,9 @@ struct Hook {
     void (*compare)(Vu0Regs &r, std::uint8_t *mem);
     // while `verifying`: the program sends `count` quadwords from `start` (its packet lies at `address`; `first`: they begin it)
     void (*program_packet)(const std::uint8_t *mem, std::uint32_t address, std::uint32_t start, std::uint32_t count, bool first);
+    bool (*inner)(std::uint32_t pc);
+    std::uint32_t (*returns_to)();  // where the module asked last goes back to, when it is compared
+    bool (*dispatch_inner)(Vu0Regs &r, std::uint8_t *mem, const std::uint8_t *code, std::uint32_t generation, std::uint32_t pc, std::uint32_t top, std::uint32_t itop);
 };
 void set_hook(const Hook *hook);  // defined in vu_micro.cpp
 

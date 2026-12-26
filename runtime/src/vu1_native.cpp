@@ -23,7 +23,7 @@ struct Entry {
     struct Live {
         std::uint32_t pc = ~0u;
         std::uint32_t lanes[32] = {};  // of each VF register (bit n = lane n)
-        std::uint32_t integers = 0;
+        std::uint32_t integers = 0;  // bit 16: the clip flag
     };
     std::vector<Live> live;
     std::uint32_t lanes(std::uint32_t pc, unsigned reg) const {
@@ -52,6 +52,7 @@ std::vector<Entry> &entries() {
 }
 
 bool g_ready = false, g_any = false, g_stats = false;
+std::uint32_t g_inner = ~0u;  // where the module with `inner` lies (one is enough so far), if it is on
 // PS2_VU1_NATIVE_DUMP=<folder>: the state every program starts from, for writing a module: the first PS2_VU1_NATIVE_DUMP_N (4) starts
 // of each (module at 0x1580, start address) as <hash of the first 64 bytes at 0x1580>_<pc>_<n>.bin: data memory (16 KiB), the 32 vector
 // registers, the 16 integer registers, then pc, top, itop as 32-bit words.
@@ -159,6 +160,7 @@ void setup() {
     }
     for (const Entry &e : list) {
         g_any = g_any || e.on;
+        if (e.on && e.module.inner) g_inner = e.module.address;
         if (e.on) std::fprintf(stderr, "[vu1-native] %s (%s) on%s%s\n", e.module.name, e.module.game, e.verify ? ", verify" : "", e.mode.empty() ? "" : (", " + e.mode).c_str());
     }
     g_stats = !os::env("PS2_VU1_NATIVE_STATS").empty();
@@ -182,6 +184,11 @@ Register::Register(const Module &module) {
             e.live.emplace_back();
             e.live.back().pc = static_cast<std::uint32_t>(std::strtoul(p + 1, &end, 16));
             p = end;
+            continue;
+        }
+        if (std::strncmp(p, "clip", 4) == 0) {
+            e.live.back().integers |= 1u << 16;
+            p += 4;
             continue;
         }
         if (p[0] != 'v') break;
@@ -306,15 +313,15 @@ void find_modules(const std::uint8_t *code) {
 }
 }
 
-bool dispatch(Vu0Regs &r, std::uint8_t *mem, const std::uint8_t *code, std::uint32_t generation, std::uint32_t pc, std::uint32_t top, std::uint32_t itop) {
+namespace {
+bool offer(Vu0Regs &r, std::uint8_t *mem, const std::uint8_t *code, std::uint32_t generation, std::uint32_t pc, std::uint32_t top, std::uint32_t itop, bool inner) {
     auto &list = entries();
-    if (!g_dump.empty()) [[unlikely]] dump(r, mem, code, pc, top, itop);
     if (generation != g_generation) {
         g_generation = generation;
         find_modules(code);
     }
     for (Entry &e : list) {
-        if (!e.present || ((pc < e.module.address || pc >= e.module.address + e.module.size) && (!e.module.entry || pc != e.module.entry))) continue;
+        if (!e.present || e.module.inner != inner || ((pc < e.module.address || pc >= e.module.address + e.module.size) && (!e.module.entry || pc != e.module.entry))) continue;
         ++e.calls;
         Call call{r, mem, pc, top, itop, e.mode};
         if (!e.verify) {
@@ -365,6 +372,19 @@ bool dispatch(Vu0Regs &r, std::uint8_t *mem, const std::uint8_t *code, std::uint
     }
     return false;
 }
+}
+
+bool dispatch(Vu0Regs &r, std::uint8_t *mem, const std::uint8_t *code, std::uint32_t generation, std::uint32_t pc, std::uint32_t top, std::uint32_t itop) {
+    if (!g_dump.empty()) [[unlikely]] dump(r, mem, code, pc, top, itop);
+    return offer(r, mem, code, generation, pc, top, itop, false);
+}
+
+bool inner(std::uint32_t pc) { return pc == g_inner; }
+std::uint32_t returns_to() { return g_native.tpc; }
+// Not while the program around it is being compared: its own code is what counts there.
+bool dispatch_inner(Vu0Regs &r, std::uint8_t *mem, const std::uint8_t *code, std::uint32_t generation, std::uint32_t pc, std::uint32_t top, std::uint32_t itop) {
+    return !g_pending && offer(r, mem, code, generation, pc, top, itop, true);
+}
 
 void compare(Vu0Regs &r, std::uint8_t *mem) {
     Entry &e = *g_pending;
@@ -380,6 +400,7 @@ void compare(Vu0Regs &r, std::uint8_t *mem) {
     std::uint32_t vi = 0;
     for (unsigned i = 0; i < 16; ++i)
         if ((e.integers(r.tpc) >> i & 1u) && r.vi[i] != g_native.vi[i]) vi |= 1u << i;
+    if ((e.integers(r.tpc) >> 16 & 1u) && r.clip != g_native.clip) vi |= 1u << 16;
     const bool same_packets = g_native_packets == g_program_packets;
     if (same_mem && same_packets && !vf && !vi && r.tpc == g_native.tpc) return;
     if (++e.differed > 8) return;
@@ -417,7 +438,7 @@ void compare(Vu0Regs &r, std::uint8_t *mem) {
 }
 
 namespace {
-const Hook kHook{any, dispatch, verifying, program_dry, compare, program_packet};
+const Hook kHook{any, dispatch, verifying, program_dry, compare, program_packet, inner, returns_to, dispatch_inner};
 const struct HookSetter { HookSetter() { set_hook(&kHook); } } g_hook_setter;
 }
 

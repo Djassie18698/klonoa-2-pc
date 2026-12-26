@@ -1886,6 +1886,14 @@ void run_chain(std::uint32_t pc) {
     // could go on for ever: no program in it is long, and only the interpreter counts across the jumps. It gets the same limit here.
     const std::uint32_t chain_limit = step_limit(1);
     const bool lost = vif::lost_stream(1);  // VIF1 reads nothing while VU1 runs, so this holds for the whole chain
+    // Native code for a subroutine of the programs (vu1native::Module::inner): the packet that is still going out goes first, then the
+    // handler takes the subroutine's place. When it is compared the subroutine runs too, up to the place it goes back to (`back`).
+    const vu1native::Hook *const native = g_vu1_native;
+    std::uint32_t back = ~0u;
+    const bool dry = g_reference_dry;
+    const auto finish_packet = [&] {
+        if (Kick &packet = g_vu1_entry.packet; packet.active()) kick(packet, kVu1Qwords);
+    };
     for (std::uint32_t chains = 0;; ++chains) {
         if (chains >= chain_limit || (!(chains & 0xFFu) && chains && halted())) [[unlikely]] {
             abort_kick(g_vu1_entry.packet);
@@ -1913,6 +1921,28 @@ void run_chain(std::uint32_t pc) {
         if (g_chained < 0) break;
         pc = static_cast<std::uint32_t>(g_chained);
         g_chained = -1;
+        if (native && !lost) {
+            if (pc == back) [[unlikely]] {
+                finish_packet();
+                g_note_packets = false;
+                back = ~0u;
+                g_reference_dry = dry;
+                g_vu1.tpc = pc;
+                native->compare(g_vu1, g_vu1_mem);
+            } else if (native->inner(pc) && back == ~0u) {
+                finish_packet();
+                if (native->dispatch_inner(g_vu1, g_vu1_mem, g_vu1_code, g_generation[1], pc, g_top, g_itop)) {
+                    pc = g_vu1.tpc;
+                    g_vu1_entry.pending = nullptr;
+                    g_vu1_entry.q_wait = g_vu1_entry.p_wait = 0;
+                    g_vu1_entry.cycle = kStartCycle;
+                } else if (!g_note_packets && native->verifying()) {
+                    g_note_packets = true;
+                    g_reference_dry = dry || native->program_dry();
+                    back = native->returns_to();
+                }
+            }
+        }
         if (g_vu1_entry.cycle >= 0x40000000u && !g_vu1_entry.packet.active()) [[unlikely]] g_vu1_entry.cycle = kStartCycle;
         if (((g_vu1_entry.pending != nullptr) | ((g_vu1_entry.q_wait | g_vu1_entry.p_wait) != 0)) && packet_waits(pc & 16383u, g_vu1_entry)) {
             g_trace_vu1_pc = pc;
