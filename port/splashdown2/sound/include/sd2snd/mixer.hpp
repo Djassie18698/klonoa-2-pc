@@ -6,10 +6,11 @@
 // flags (the loop address survives a key on, as on the emulated chip), the pitch counter (0x1000 = one sample a sample) with the
 // four-point Gaussian interpolation, the ADSR envelope, voice volumes of 15 bits whose sign bit inverts the phase, volume sweeps,
 // both cores' master volume with core 0 passing through core 1, saturation at each stage, and the block-transfer input of core 0
-// (film sound). Left out: noise, pitch modulation, the IRQ address, the output rings in sound memory, and the reverb unit, which is
-// behind the small Effect interface below (nothing was ever routed to it in the recorded runs).
+// (film sound), and the effect unit in the one mode the driver uses (echo.hpp). Left out: noise, pitch modulation, the IRQ address and
+// the output rings in sound memory.
 #pragma once
 
+#include "sd2snd/echo.hpp"
 #include "sd2snd/iface.hpp"
 
 #include <cstddef>
@@ -26,12 +27,6 @@ struct BlockSource {
     virtual const std::uint8_t *block(std::uint32_t index) = 0;
 };
 using SourcePtr = std::shared_ptr<BlockSource>;
-
-// The reverb unit of a core: one stereo sample of everything sent to it in, one stereo sample of echo out.
-struct Effect {
-    virtual ~Effect() = default;
-    virtual void run(const std::int32_t in[2], std::int32_t out[2]) = 0;
-};
 
 class Mixer {
 public:
@@ -52,12 +47,15 @@ public:
     void key_off(int core, std::uint32_t mask);
     std::uint32_t ended(int core) const;  // ENDX
     void set_dry(int core, std::uint32_t mask) { cores_[core].dry = mask; }  // VMIXL and VMIXR
-    void set_wet(int core, std::uint32_t mask) { cores_[core].wet = mask; }  // VMIXEL and VMIXER
-    std::uint32_t wet(int core) const { return cores_[core].wet; }
+    void set_wet(int core, std::uint32_t mask) {  // VMIXEL and VMIXER
+        if (tap) tapped_wet_[core] = mask;
+        if (!tap || !tap(core, 0x18C, mask)) cores_[core].wet = mask;
+    }
+    std::uint32_t wet(int core) const { return tap ? tapped_wet_[core] : cores_[core].wet; }  // (the driver reads back what it wrote)
     // core registers
     void set_master_volume(int core, int side, std::uint16_t value);  // MVOLL / MVOLR
-    void set_effect_volume(int core, std::int16_t value) { cores_[core].evol = value; }  // EVOLL and EVOLR
-    void set_effect(int core, std::unique_ptr<Effect> effect) { cores_[core].effect = std::move(effect); }
+    void set_effect_volume(int core, std::int16_t value) { if (!tap || !tap(core, 0x1004, static_cast<std::uint16_t>(value))) cores_[core].evol = value; }  // EVOLL and EVOLR
+    void set_echo(int core, std::uint32_t delay, std::uint32_t feedback) { cores_[core].echo = std::make_unique<Echo>(delay, feedback); }  // sceSdSetEffectAttr
     void set_input_volume(std::int16_t left, std::int16_t right);  // BVOLL / BVOLR of core 0
     // sceSdBlockTrans on core 0: `pull` hands over the next 1024 bytes (512 left, 512 right) each time 256 frames of room are free
     void start_input(std::function<bool(std::uint8_t *)> pull);
@@ -75,6 +73,14 @@ public:
         std::function<SourcePtr(std::uint32_t)> source_of;
     };
     void state(Archive &a, const Names &names, std::function<bool(std::uint8_t *)> pull);
+
+    // where the voice's reader goes on after the blocks it has decoded (the chip's NAX): the block's index in what it plays
+    std::uint32_t next_block(int core, int voice) const { return cores_[core].voices[voice].next.index; }
+
+    // for tools (replay --writes): sees every register write before it takes effect, by the chip's register offset (0x1000 + offset for the
+    // cores' volumes). True: the tool keeps it and brings it back with apply() when it is due.
+    std::function<bool(int core, std::uint32_t offset, std::uint32_t value)> tap;
+    void apply(int core, std::uint32_t offset, std::uint32_t value);
 
     // for tests and reports
     bool sounding(int core, int voice) const;
@@ -108,7 +114,7 @@ private:
         std::uint16_t mvol[2] = {0, 0};
         Envelope master[2];
         std::int16_t evol = 0, bvol[2] = {0, 0};
-        std::unique_ptr<Effect> effect;
+        std::unique_ptr<Echo> echo;  // nothing: the effect unit is off
     };
 
     void decode(Voice &v, int slot);
@@ -118,6 +124,7 @@ private:
     void feed_input();
 
     Core cores_[kCores];
+    std::uint32_t tapped_wet_[kCores] = {0xFFFFFF, 0xFFFFFF};
     std::function<bool(std::uint8_t *)> pull_;
     std::int16_t input_[512][2] = {};
     unsigned input_read_ = 0, input_count_ = 0, since_feed_ = 0, input_phase_ = 0;

@@ -9,6 +9,7 @@
 //   0x001C5650 Pump                                        takes the program stream apart: video to a queue here, sound to the game's ring
 //   0x001C6580 NextPicture                                 decodes a picture (film/src/mpeg2.cpp) into the game's picture buffer
 //   0x001C7410 Send                                        sound for the driver's film buffer: a copy instead of a SIF transfer
+//   0x003A90C0 the drive's stream (sceCdStInit, StStart, StSeek, StStop)  answered at once: the film's bytes are read here
 //   0x0038A0C8, 0x0038A4E0 sceMpegInit, sceMpegReset       nothing to do: no IPU, no DMA
 // The queue and the sound ring have the sizes of the game's, and are filled packet by packet as it does, so the sound starts at the same
 // picture. Everything the game reads of its objects is written as its own code would.
@@ -33,6 +34,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <string>
 #include <vector>
@@ -288,7 +290,18 @@ std::string text(std::uint32_t at) {
 
 bool native_now() { return g_film.open && !g_compare; }
 
+// The time the game's own player waits for the disc: it reads the file in pieces of 0x4000 bytes, each a sceCdStRead that takes 2 ms here
+// (runtime/src/iop/cdvdfsv.cpp, delay(8)) plus the call itself. Without it a film starts 2 pictures sooner, and the frames after it are others.
+// PS2_NATIVE_FILM_READ_US=<microseconds> for tests; 0: no waiting.
+std::int32_t g_read_cycles = 0;
+void wait_for_disc(Cpu &c, std::uint32_t from) {
+    const std::uint32_t reads = (g_film.position + kChunk - 1) / kChunk - (from + kChunk - 1) / kChunk;
+    c.budget -= static_cast<std::int32_t>(std::min<std::uint32_t>(reads, 64)) * g_read_cycles;
+}
+
 void answer(Cpu &c, std::int32_t v) { c.r[2].sd[0] = v; }
+
+bool g_own_open = true;  // PS2_NATIVE_FILM_OPEN=0, for tests: without the game's own Open
 
 bool stream_open(Cpu &c) {
     const std::uint32_t object = c.r[4].w[0], name_at = c.r[5].w[0];
@@ -296,6 +309,9 @@ bool stream_open(Cpu &c) {
         for (std::uint32_t i = 0; i <= g_play.size(); ++i) st8(name_at + i, i < g_play.size() ? static_cast<std::uint8_t>(g_play[i]) : 0);
     const std::string name = text(name_at);
     if (!open_film(name) || g_compare) return false;
+    // The game's own Open runs: it looks the file up, allocates its stream buffer (0x28010 bytes) and starts the drive's stream, which
+    // cd_stream() answers. The buffer is not used, but without it every later allocation of the game would land at another address.
+    if (!c.r[6].w[0] && g_own_open) return false;
     // what the game's Open leaves in its object: the name, the first sector and size; no buffers of its own
     for (std::uint32_t i = 0; i <= name.size(); ++i) st8(object + i, i < name.size() ? static_cast<std::uint8_t>(name[i]) : 0);
     st32(object + 0x100, 0);
@@ -319,15 +335,26 @@ bool stream_rewind(Cpu &c) {
 
 bool stream_close(Cpu &c) {
     const bool native = native_now();
+    if (native && ld32(c.r[4].w[0] + 0x12C)) return false;  // the game's Close stops the stream (cd_stream() closes the film) and frees the buffer
     close_film();
     if (!native) return false;
     answer(c, 1);
     return true;
 }
 
+// libcdvd's stream call, for sceCdStInit (5), StStart (1), StSeek (9), StStop (3): the drive has nothing to do for a film that is read here.
+bool cd_stream(Cpu &c) {
+    if (!native_now()) return false;
+    if (c.r[7].w[0] == 3) close_film();
+    answer(c, 1);
+    return true;
+}
+
 bool demux_pump(Cpu &c) {
     if (!native_now()) return false;
+    const std::uint32_t from = g_film.position;
     answer(c, static_cast<std::int32_t>(pump(ld32(c.r[4].w[0] + 0x20), kChunk, false)));
+    wait_for_disc(c, from);
     return true;
 }
 
@@ -379,6 +406,7 @@ bool decoder_next(Cpu &c) {
     st32(0x10000810u, 0x83);  // timer 1 counts lines from here: the game fills its rings until 500 have passed
     st32(0x10000800u, 0);
     const auto begin = std::chrono::steady_clock::now();
+    const std::uint32_t from = f.position;
     if (next_picture(ld32(ld32(ld32(object + 0x14) + 0x50) + 0x20))) {
         const std::uint32_t size = picture_size();
         std::uint8_t *out = size <= kPictureBytes ? guest(buffer, size) : nullptr;
@@ -390,6 +418,7 @@ bool decoder_next(Cpu &c) {
         ++g_total.pictures;
     }
     st32(entry + 0x1C, ld32(mpeg + 8));
+    wait_for_disc(c, from);
     const auto micros = static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - begin).count());
     f.micros += micros;
     f.most = std::max(f.most, micros);
@@ -549,6 +578,9 @@ bool start(const std::string &mode) {
         return false;
     }
     g_play = os::env("PS2_NATIVE_FILM_PLAY");
+    g_own_open = os::env("PS2_NATIVE_FILM_OPEN") != "0";
+    const std::string read = os::env("PS2_NATIVE_FILM_READ_US");
+    g_read_cycles = static_cast<std::int32_t>((read.empty() ? 2500.0 : std::atof(read.c_str())) * 294.912);
     static bool reporting = false;
     if (!reporting) {
         reporting = true;
@@ -571,6 +603,7 @@ constexpr native::Hook kHooks[] = {
     {0x001C6580u, decoder_next, "PSXMpegDecoder::NextPicture"},
     {0x001C666Cu, decoder_next_returns, "PSXMpegDecoder::NextPicture.returns"},
     {0x001C7410u, audio_send, "PSXMpegAudio::Send"},
+    {0x003A90C0u, cd_stream, "sceCdSt*"},
     {0x0038A0C8u, mpeg_init, "sceMpegInit"},
     {0x0038A4E0u, mpeg_reset, "sceMpegReset"},
 };

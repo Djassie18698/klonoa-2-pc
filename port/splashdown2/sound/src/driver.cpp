@@ -87,10 +87,33 @@ struct Driver::Sound {     // gSounds[i], 0x18 bytes
 //  - looping: the last block is replaced by zeros and the flags of the one before it are cleared, then the file starts over
 //    (ReadNextIStreamBufferCD);
 //  - a short file is uploaded as it is, with its own flags.
+// A looping file of one channel is the exception: the driver's code for the end of such a file is faulty (it halves the bytes that are
+// left, which is right for a left/right pair only), so what is heard there is not the file from its start. LoopWindow is that code.
+struct LoopWindow {  // the fields of gStreams[i] it uses, and the driver's buffers
+    std::uint8_t sound[0x6000] = {};    // the slot's window of sound memory
+    std::uint8_t buffer[0x6000] = {};   // +0x95C gStreamingVagBuffer: what goes there next
+    std::uint8_t temp[0x10000] = {};    // gTempReadNextBuffer (one for all streams there; here from 0x1000 on)
+    std::uint8_t saved[0x800] = {};     // +0x140
+    std::int32_t first = 0, last = 0;   // +0x130, +0x134 the file's sectors
+    std::int32_t next = 0;              // +0x138
+    std::int32_t skip = 0;              // +0x13C bytes of the next sector that were used already
+    std::int32_t saved_bytes = 0;       // +0x940
+    std::int32_t bytes = 0;             // +0x944
+    std::uint8_t half = 0;              // +0x950
+    std::uint8_t wanted = 0;            // +0x951 the next half must be read
+    std::uint8_t state = 0;             // +0x955
+
+    bool preload(DiscReader &disc);     // PreLoadStreamCD
+    void transfer();                    // XferNextStreamBuffer
+    bool read_next(DiscReader &disc);   // ReadNextStreamBufferCD
+    void archive(Archive &a);
+};
+
 struct StreamSource : BlockSource {
     std::shared_ptr<StreamFile> file;
     std::uint32_t base = 0, stride = 16, count = 0;
     bool loop = false, small = false;
+    std::shared_ptr<LoopWindow> window;
     std::uint8_t scratch[16] = {};
     const std::uint8_t *block(std::uint32_t index) override;
 };
@@ -107,6 +130,7 @@ struct Driver::Stream {    // gStreams[i], 0x964 bytes
     std::uint8_t playing = 0;              // +0x029
     std::uint16_t pitch = 0x1000;          // +0x02C the file's own
     std::uint32_t lsn = 0xFFFFFFFFu;       // +0x130
+    std::uint32_t last = 0xFFFFFFFFu;      // +0x134
     std::uint32_t bytes = 0;               // +0x944
     std::uint32_t duration = 0;            // +0x94C ms
     std::uint8_t loop = 0;                 // +0x952
@@ -138,7 +162,167 @@ struct Driver::Voice {     // gVoices[core][voice], 0x38 bytes
     Stream *stream = nullptr;                      // +0x34
 };
 
+bool LoopWindow::preload(DiscReader &disc) {
+    std::uint8_t *const b = buffer;
+    if (!disc.read(static_cast<std::uint32_t>(first), 12, b)) return false;
+    b[0x41] |= 6;
+    b[0x5FF1] |= 3;
+    std::memcpy(sound, b + 0x40, 0x5FC0);
+    if (!disc.read(static_cast<std::uint32_t>(first + 12), 12, b)) return false;
+    next = first + 24;
+    std::int32_t end = 0x6000;
+    if (last < next) {
+        end = std::min(bytes - 0x6000, 0x6000);
+        state = end < 0x3000 ? 2 : 3;
+    }
+    b[1] |= 6;
+    if (state == 0) b[end - 0xF] |= 3;
+    else if (end >= 0x20) {
+        b[end - 0x1F] = 1;
+        b[end - 0xF] = 7;
+    }
+    return true;
+}
+
+void LoopWindow::transfer() {
+    const std::uint32_t at = half ? 0x3000 : 0;
+    std::memcpy(sound + at, buffer + at, 0x3000);
+    if (state == 0) wanted = 1;
+    if (state > 1) {
+        --state;
+        half = half ? 0 : 1;
+    }
+}
+
+bool LoopWindow::read_next(DiscReader &disc) {
+    std::uint8_t nothing = 0;
+    const auto t = [&](std::int32_t at) -> std::uint8_t & { return at >= -0x1000 && at < 0xF000 ? temp[0x1000 + at] : nothing = 0; };
+    const auto read = [&](std::int32_t sectors, std::int32_t at) {
+        return sectors > 0 && at >= -0x1000 && at + sectors * 0x800 <= 0xF000 && disc.read(static_cast<std::uint32_t>(next), static_cast<std::uint32_t>(sectors), temp + 0x1000 + at);
+    };
+    const auto halved = [](std::int32_t v) { return (v < 0 ? v + 1 : v) >> 1; };
+    const std::int32_t rest = bytes & 0x7FF;  // bytes of the file in its last sector
+    const bool second = half != 0;
+    std::int32_t to = second ? 0x3000 : 0, size = 0x3000, left = 0;
+    bool exact = false, kept = false;
+    half = second ? 0 : 1;
+    if (saved_bytes < 1) {
+        if (!read(skip < 1 ? 6 : 7, 0)) return false;
+        next += 6;
+    } else {
+        for (std::int32_t i = 0; i < saved_bytes && i < 0x800; ++i) t(i) = saved[i];
+        next = last + 1;
+    }
+    // the rest of this half comes from the file's start again, behind its first 0x40 bytes
+    const auto start_over = [&](std::int32_t missing, std::int32_t read_to, std::int32_t shift_at) {
+        std::int32_t sectors = missing >> 11;
+        left = missing & 0x7FF;
+        if (left > 0) ++sectors;
+        if (sectors <= 0) return true;
+        if (!read(sectors, read_to)) return false;
+        next += sectors;
+        for (std::int32_t i = 0; i < missing; ++i) t(shift_at + i) = t(shift_at + i + 0x40);
+        if (left > 0) --next;
+        if (left > 0x40) left -= 0x40;
+        else if (left < 0x40) {
+            left = 0x800 - (0x40 - left);
+            --next;
+        } else {
+            left = 0;
+            exact = true;
+        }
+        return true;
+    };
+    if (last < next) {
+        size = saved_bytes;
+        if (size < 1) {
+            size = bytes - (skip + (next - 6 - first) * 0x800);
+            next = first;
+            if (size < 1 && skip < 1) {
+                if (!read(12, 0)) return false;
+                next += 12;
+                size = halved(bytes);
+                skip = 0;
+                if (second) {
+                    std::memset(buffer + 0x2FF0, 0, 0x10);
+                    buffer[0x2FE1] = 0;
+                } else {
+                    std::memset(buffer + 0x5FF0, 0, 0x10);
+                    buffer[0x5FE1] = 0;
+                }
+            } else {
+                const std::int32_t from = std::max(skip, 0);
+                for (std::int32_t i = 0; i < 0x10; ++i) t(size + from - 0x10 + i) = 0;
+                t(size + from - 0x1F) = 0;
+                const std::int32_t missing = 0x3000 - size;
+                if (missing > 0) {
+                    if (!start_over(missing, size + from, size + from)) return false;
+                    size += missing;
+                }
+            }
+        } else saved_bytes = 0;
+    } else if (next >= last) {
+        size = halved(bytes - (skip + (next - 6 - first) * 0x800));
+        if (skip > 0) {
+            if (rest - 0x40 < 0x800 - skip) {
+                next = first;
+                size = rest + 0x27C0;
+            } else {
+                const std::int32_t more = rest - 0x40 - (0x800 - skip);
+                size = 0x3000;
+                for (std::int32_t i = 0; i < more; ++i) saved[i] = t(skip + i + 0x3000);
+                for (std::int32_t i = 0; i < 0x10; ++i)
+                    if (more - 0x20 + i >= 0) saved[more - 0x20 + i] = 0;
+                if (more >= 0x1F) saved[more - 0x1F] = 0;
+                saved_bytes = more;
+                kept = true;
+                next = first;
+            }
+        }
+        if (!kept) {
+            const std::int32_t from = skip < 1 ? 0 : rest - 0x40;
+            for (std::int32_t i = 0; i < 0x10; ++i) t(size + from - 0x10 + i) = 0;
+            t(size + from - 0x1F) = 0;
+            const std::int32_t missing = 0x3000 - size;
+            if (missing > 0) {
+                if (!start_over(missing, size + from, size + std::max(skip, 0))) return false;
+                size = 0x3000;
+            }
+        }
+    }
+    for (std::int32_t i = 0; i < size && to + i < 0x6000; ++i) buffer[to + i] = t(skip + i);
+    if (left > 0) skip = left;
+    if (exact) skip = 0;
+    const auto flag = [&](std::int32_t at) -> std::uint8_t & { return at >= 0 && at < 0x6000 ? buffer[at] : nothing = 0; };
+    if (second) {
+        if (state == 0) flag(to + size - 0xF) |= 3;
+        else flag(to + size - 0xF) = 3;
+    } else {
+        flag(to + 1) |= 6;
+        if (state != 0) flag(size < 0x20 ? 0x5FF1 : to + size - 0xF) = 3;
+    }
+    return true;
+}
+
+void LoopWindow::archive(Archive &a) {
+    a.pod(sound);
+    a.pod(buffer);
+    a.pod(temp);
+    a.pod(saved);
+    a.pod(first);
+    a.pod(last);
+    a.pod(next);
+    a.pod(skip);
+    a.pod(saved_bytes);
+    a.pod(bytes);
+    a.pod(half);
+    a.pod(wanted);
+    a.pod(state);
+    if (a.loading() && (saved_bytes < 0 || saved_bytes > 0x800)) saved_bytes = 0;
+}
+
 const std::uint8_t *StreamSource::block(std::uint32_t index) {
+    if (window) return index < 0x600 ? window->sound + index * 16 : nullptr;
     if (!count) return nullptr;
     if (loop) index %= count;
     else if (index >= count) return nullptr;
@@ -442,6 +626,7 @@ std::uint32_t Driver::Init(const std::uint32_t *w) {
     // both cores: effect (reverb) enabled in mode 7 "echo" with delay 0x30 and feedback 0x18, effect volume 0, every voice to the
     // dry and the wet mix, master volume 0x3FFF
     for (int core = 0; core < 2; ++core) {
+        mixer_.set_echo(core, 0x30, 0x18);
         mixer_.set_effect_volume(core, 0);
         mixer_.set_wet(core, 0xFFFFFF);
         mixer_.set_dry(core, 0xFFFFFF);
@@ -464,7 +649,8 @@ void Driver::SetMasterReverb(const std::uint32_t *w) {
     else reverb_ = static_cast<std::int16_t>(reverb_ * static_cast<std::int16_t>(w[1]));
     if (reverb_ > 0x3FFF) reverb_ = 0x3FFF;
     if (reverb_ < 0) reverb_ = 0;
-    // (with w2 or w3 given the IRX sets the echo's delay and feedback again and clears its memory: the Effect's business)
+    if (w[2] != 0xFFFFFFFFu || w[3] != 0xFFFFFFFFu)  // the echo is set again, its memory cleared (console: that takes about 60 ms, here none)
+        for (int core = 0; core < 2; ++core) mixer_.set_echo(core, w[2], w[3]);
     mixer_.set_effect_volume(0, reverb_);
     mixer_.set_effect_volume(1, reverb_);
 }
@@ -551,6 +737,7 @@ void Driver::LoadStreamCD(const std::uint32_t *w) {
     if (!stereo) {
         init_stream(s, left, false);
         s.lsn = w[2];
+        s.last = w[4];
         s.bytes = w[8];
         s.free = 0;
         s.side = 0;
@@ -1153,6 +1340,13 @@ bool Driver::preload(Stream &s) {
         source->stride = 16;
         source->count = s.bytes > 0x40 ? (s.bytes - 0x40) / 16 : 0;
         source->small = static_cast<std::int32_t>(s.bytes) < 0x6000;
+        if (s.loop && static_cast<std::int32_t>(s.bytes) > 0x6000) {
+            source->window = std::make_shared<LoopWindow>();
+            source->window->first = static_cast<std::int32_t>(s.lsn);
+            source->window->last = static_cast<std::int32_t>(s.last);
+            source->window->bytes = static_cast<std::int32_t>(s.bytes);
+            if (!source->window->preload(disc_)) source->window = nullptr;
+        }
     }
     s.source = std::move(source);
     return true;
@@ -1238,7 +1432,16 @@ void Driver::service_streams() {
                         }
                     }
                 }
-                // (here the IRX moves the next half of the slot's window into sound memory; the StreamSource reads the disc itself)
+                // the next half of the slot's window goes into sound memory once the voice plays the other one (a StreamSource without a
+                // window reads the disc itself)
+                if (LoopWindow *w = s.source ? s.source->window.get() : nullptr; w && w->state != 1 && !w->wanted) {
+                    const std::uint32_t at = mixer_.next_block(core, n) * 16;
+                    if (w->half ? at < 0x3000 : at > 0x3000) w->transfer();
+                    if (w->wanted) {
+                        w->wanted = 0;
+                        if (!w->read_next(disc_)) s.stop_requested = 1;
+                    }
+                }
                 // the end of a stream that does not loop: its last block has stopped the voice
                 if (s.loop == 0 && mixer_.envelope(core, n) == 0 && (mixer_.ended(core) >> n & 1u)) {
                     end_stream_voice(v, core, n);
@@ -1393,7 +1596,7 @@ void Driver::run(std::size_t frames, AudioSink &sink) {
 namespace sd2snd {
 
 namespace {
-constexpr std::uint32_t kStateMagic = 0x53324453u, kStateVersion = 1;  // "SD2S"
+constexpr std::uint32_t kStateMagic = 0x53324453u, kStateVersion = 2;  // "SD2S"; 1: without the echo and the looping streams' windows
 // names of what a mixer voice reads from (Mixer::Names): 0 nothing, 1 + i the sound i, 0x1000 + i the stream slot i
 constexpr std::uint32_t kNameSound = 1, kNameStream = 0x1000;
 }
@@ -1424,10 +1627,11 @@ bool Driver::state(Archive &a) {
     std::uint32_t magic = kStateMagic, version = kStateVersion;
     a.pod(magic);
     a.pod(version);
-    if (a.loading() && (!a.ok() || magic != kStateMagic || version != kStateVersion)) {
+    if (a.loading() && (!a.ok() || magic != kStateMagic || version < 1 || version > kStateVersion)) {
         clear();
         return false;
     }
+    a.version = version;
     // the sounds: an entry's fields, and for a loaded one where its data came from
     for (unsigned i = 0; i < kSounds; ++i) {
         Sound &s = sounds_[i];
@@ -1504,15 +1708,28 @@ bool Driver::state(Archive &a) {
         a.pod(count);
         a.pod(loop);
         a.pod(small);
+        std::uint8_t windowed = a.saving() && has && s.source->window;
+        if (a.version >= 2) {
+            a.pod(s.last);
+            a.pod(windowed);
+        }
+        std::shared_ptr<LoopWindow> window;
+        if (windowed) {
+            if (a.loading()) window = std::make_shared<LoopWindow>();
+            (window ? *window : *s.source->window).archive(a);
+        }
         if (a.saving()) continue;
         if (!has) {
             s.source = nullptr;
             continue;
         }
         const StreamSource *now = s.source.get();
-        if (now && now->file->lsn == lsn && now->base == base && now->stride == stride && now->count == count && now->loop == (loop != 0) && now->small == (small != 0))
+        if (now && now->file->lsn == lsn && now->base == base && now->stride == stride && now->count == count && now->loop == (loop != 0) && now->small == (small != 0)) {
+            s.source->window = std::move(window);
             continue;  // the same file through the same window: keep it, with what it has read ahead
+        }
         auto source = std::make_shared<StreamSource>();
+        source->window = std::move(window);
         source->file = std::make_shared<StreamFile>(disc_, lsn);
         source->base = base;
         source->stride = stride ? stride : 16;

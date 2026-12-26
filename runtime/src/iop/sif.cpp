@@ -958,6 +958,7 @@ void exec_finish(iop::Cpu &c) {
 }
 
 void install_iop_side() {
+    iop::kernel::register_job(iop::kernel::kJobHleComplete, [](const iop::kernel::Job &j) { complete_call(j.a); });
     iop::kernel::register_job(iop::kernel::kJobSifDmaCallback, [](const iop::kernel::Job &j) { iop::kernel::call_guest(j.a, j.b); });
     iop::kernel::register_job(iop::kernel::kJobSifReply, [](const iop::kernel::Job &j) {
         if (j.a == kIopBindRetryJob) {
@@ -1977,6 +1978,8 @@ std::optional<std::uint32_t> held_method(std::uint32_t id) {
     if (it == g_held_calls.end()) return std::nullopt;
     return it->second.rpc_number;
 }
+
+void complete_call_at(std::uint64_t time, std::uint32_t id) { iop::kernel::schedule(time, iop::kernel::Job{iop::kernel::kJobHleComplete, id}); }
 
 void complete_call(std::uint32_t id) {
     auto it = g_held_calls.find(id);
