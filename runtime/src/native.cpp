@@ -1,4 +1,4 @@
-// Native hooks (ps2/native.hpp, docs/native-hooks.md): the table of handlers that translated code asks, and the switch.
+// Native hooks (ps2/native.hpp): the table of handlers that translated code asks, and the switch.
 //
 // PS2_NATIVE (environment or switches.txt), a list separated by commas, read from left to right, starting from every
 // group's own default:

@@ -258,7 +258,7 @@ fi
 echo "${elf#$ROOT/}"
 toggles=()
 [ ! -f "$game/toggles.txt" ] || toggles=(--toggles "$game/toggles.txt")  # instructions a patch switches at run time (pnach.py)
-# Native hooks (docs/native-hooks.md): the addresses where native code may take over, one per line, in natives.txt of the game
+# Native hooks (runtime/include/ps2/native.hpp): the addresses where native code may take over, one per line, in natives.txt of the game
 # folder. A game with native code in the source tree (port/<name>/) brings its own list, which is used when the game folder has none,
 # and that folder's .cpp files are compiled into the game's program. Neither there: nothing changes.
 natives=()

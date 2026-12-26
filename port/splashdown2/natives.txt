@@ -1,4 +1,4 @@
-# Splashdown: Rides Gone Wild (USA, SLUS-20686): where native code may take over (docs/native-hooks.md).
+# Splashdown: Rides Gone Wild (USA, SLUS-20686): where native code may take over (runtime/include/ps2/native.hpp).
 # One address a line, then the name the native code gives it. scripts/port.sh hands this file to eerecomp --natives
 # unless games/splashdown2/natives.txt exists. Addresses are those of the boot program SLUS_206.86.
 

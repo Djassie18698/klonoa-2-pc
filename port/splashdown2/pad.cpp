@@ -31,9 +31,10 @@ constexpr std::uint32_t kMotorArea = 0x004A0B00u;  // 0x80 a port, 0x20 a slot
 constexpr std::uint32_t kInitFlag = 0x003BAB10u;
 
 // the buffer of a port (the first of its two 128-byte halves), as PADMAN lays it out
+// (read off a run with PADMAN, PS2_NATIVE=pad=watch; the names are those of the open ps2sdk's libpad where it has one)
 constexpr std::uint32_t kData = 0, kActAlign = 40, kActData = 48, kCombData = 64, kModeTable = 80, kFrame = 88, kLength = 96, kModeConfig = 100, kModeCurId = 101,
-                        kModel = 102, kNrOfModes = 104, kModeCurOffs = 105, kNrOfActuators = 106, kNrOfCombs = 107, kLock = 110, kState = 112, kReqState = 113,
-                        kOk = 114, kButtonMask = 121;
+                        kModel = 102, kDataReady = 103, kNrOfModes = 104, kModeCurOffs = 105, kNrOfActuators = 106, kNrOfCombs = 107, kPressMode = 108,
+                        kMainMode = 109, kLock = 110, kState = 112, kReqState = 113, kOk = 114, kButtonMask = 121;
 
 constexpr std::uint8_t kDigital = 0x41, kAnalog = 0x73, kPressure = 0x79;
 constexpr std::uint32_t kStateDisconnected = 0, kStateStable = 6, kNotOpen = 99;
@@ -47,24 +48,39 @@ std::uint32_t buffer(std::uint32_t port, std::uint32_t slot) { return ld32(entry
 
 void result(Cpu &c, std::int32_t v) { c.r[2].sd[0] = v; }
 
-// A controller that has just been found: a DualShock 2 in digital mode, as after power-on.
+// The button mask a DualShock 2 reports once it is in analog mode (all 18 buttons); nothing in digital mode.
+void set_button_mask(std::uint32_t buf, bool analog) {
+    static const std::uint8_t kMask[4] = {0xFF, 0xFF, 0x03, 0x00};
+    for (std::uint32_t i = 0; i < 4; ++i) st8(buf + kButtonMask + i, analog ? kMask[i] : 0);
+}
+
+// A controller that has just been found: a DualShock 2 in digital mode, as after power-on. The values are the ones
+// PADMAN writes for the emulated controller.
 void plug_in(std::uint32_t buf) {
+    for (std::uint32_t i = 0; i < 128; i += 4) st32(buf + i, 0);
     st8(buf + kModeConfig, 2);
     st8(buf + kModeCurId, kDigital);
     st8(buf + kModel, 3);
+    st8(buf + kDataReady, 1);
     st8(buf + kNrOfModes, 2);
-    st8(buf + kModeCurOffs, 0);
     st8(buf + kNrOfActuators, 2);
     st8(buf + kNrOfCombs, 1);
-    st8(buf + kLock, 0);
     st8(buf + kOk, 1);
-    st16(buf + kModeTable, 4);
-    st16(buf + kModeTable + 2u, 7);
-    // the two motors: small (on/off), large (strength), as the controller answers the question
-    static const std::uint8_t kActuators[8] = {0x00, 0x01, 0x02, 0x00, 0x0A, 0x01, 0x01, 0x14};
+    st16(buf + kModeTable, 4);       // digital
+    st16(buf + kModeTable + 2u, 7);  // analog
+    // the two motors: the small one (on or off) and the large one (a strength)
+    static const std::uint8_t kActuators[8] = {0x01, 0x02, 0x00, 0x0A, 0x01, 0x01, 0x01, 0x14};
     for (std::uint32_t i = 0; i < 8; ++i) st8(buf + kActData + i, kActuators[i]);
+    static const std::uint8_t kCombs[4] = {0x02, 0x00, 0x01, 0x00};
+    for (std::uint32_t i = 0; i < 4; ++i) st8(buf + kCombData + i, kCombs[i]);
     for (std::uint32_t i = 0; i < 6; ++i) st8(buf + kActAlign + i, 0xFF);
-    for (std::uint32_t i = 0; i < 4; ++i) st8(buf + kButtonMask + i, i < 2 ? 0xFF : i == 2 ? 0x03 : 0x00);
+    st8(buf + kActAlign + 6u, 6);
+    set_button_mask(buf, false);
+    st32(buf + kLength, 32);
+    st8(buf + kData + 31u, 0x5A);
+    st8(buf + kData + 1u, kDigital);
+    st8(buf + kData + 2u, 0xFF);
+    st8(buf + kData + 3u, 0xFF);
     st8(buf + kReqState, 0);
     st8(buf + kState, kStateStable);
 }
@@ -80,6 +96,7 @@ native::Pad sync(std::uint32_t port, std::uint32_t slot) {
             st8(buf + kReqState, 0);
             st8(buf + kOk, 0);
             st32(buf + kLength, 0);
+            native::set_rumble(native::pad_index(static_cast<int>(port), static_cast<int>(slot)), false, 0);
         }
     } else if (state != kStateStable) {
         plug_in(buf);
@@ -134,22 +151,21 @@ bool pad_port_open(Cpu &c) {
     return true;
 }
 
-// The controller's report as PADMAN hands it on: status, id, two bytes of buttons (0 = pressed), the sticks, the
-// twelve pressures. Returns its length.
-std::uint32_t report(const native::Pad &p, std::uint8_t id, std::uint8_t *out) {
-    std::memset(out, 0xFF, 32);
-    out[0] = 0x00;
+// The 32 bytes scePadRead hands the game, as PADMAN lays them out: status, id, two bytes of buttons (0 = pressed),
+// in analog mode the four sticks, in pressure mode the twelve pressures; the rest 0 and 0x5A at the end.
+void report(const native::Pad &p, std::uint8_t id, std::uint8_t *out) {
+    std::memset(out, 0, 32);
+    out[31] = 0x5A;
     out[1] = id;
     const std::uint16_t raw = static_cast<std::uint16_t>(~p.buttons);
     out[2] = static_cast<std::uint8_t>(raw);
     out[3] = static_cast<std::uint8_t>(raw >> 8);
-    if (id == kDigital) return 4;
+    if (id == kDigital) return;
     std::memcpy(out + 4, p.axes, 4);
-    if (id != kPressure) return 8;
+    if (id != kPressure) return;
     // right, left, up, down, triangle, circle, cross, square, l1, r1, l2, r2
     static const int kBits[12] = {5, 7, 4, 6, 12, 13, 14, 15, 10, 11, 8, 9};
     for (int i = 0; i < 12; ++i) out[8 + i] = p.pressure[kBits[i]];
-    return 20;
 }
 
 bool pad_read(Cpu &c) {
@@ -241,7 +257,10 @@ bool pad_set_main_mode(Cpu &c) {
     const std::uint32_t buf = buffer(port, slot);
     st8(buf + kModeCurId, mode ? kAnalog : kDigital);  // leaving or entering analog also ends the pressure mode
     st8(buf + kModeCurOffs, mode ? 1 : 0);
+    st8(buf + kMainMode, mode ? 1 : 0);
+    st8(buf + kPressMode, 0);
     st8(buf + kLock, static_cast<std::uint8_t>(lock));
+    set_button_mask(buf, mode != 0);
     st8(buf + kReqState, 0);
     result(c, 1);
     return true;
@@ -283,7 +302,8 @@ bool pad_info_press_mode(Cpu &c) {
     if (g_watch) return false;
     const std::uint32_t port = c.r[4].w[0], slot = c.r[5].w[0];
     if (!valid(port, slot)) return false;
-    result(c, is_open(port, slot) && sync(port, slot).connected ? 1 : 0);  // a DualShock 2 has pressure-sensitive buttons
+    // a DualShock 2 has pressure-sensitive buttons; it says so (the button mask) once it is in analog mode
+    result(c, is_open(port, slot) && sync(port, slot).connected && ld8(buffer(port, slot) + kModeCurId) != kDigital ? 1 : 0);
     return true;
 }
 
@@ -294,7 +314,10 @@ bool pad_enter_press_mode(Cpu &c) {
     result(c, 0);
     if (!is_open(port, slot) || !sync(port, slot).connected) return true;
     const std::uint32_t buf = buffer(port, slot);
-    if (ld8(buf + kModeCurId) != kDigital) st8(buf + kModeCurId, kPressure);
+    if (ld8(buf + kModeCurId) != kDigital) {
+        st8(buf + kModeCurId, kPressure);
+        st8(buf + kPressMode, 1);
+    }
     st8(buf + kReqState, 0);
     result(c, 1);
     return true;
@@ -416,7 +439,7 @@ constexpr native::Hook kHooks[] = {
     {0x0038C80Cu, returns_pad_enter_press_mode, "scePadEnterPressMode.returns"},
 };
 
-constexpr native::Group kGroup = {"pad", "Splashdown: Rides Gone Wild, SLUS-20686", false, kChecks, std::size(kChecks), kHooks, std::size(kHooks), start};
+constexpr native::Group kGroup = {"pad", "Splashdown: Rides Gone Wild, SLUS-20686", true, kChecks, std::size(kChecks), kHooks, std::size(kHooks), start};
 const native::Register g_register(kGroup);
 
 }

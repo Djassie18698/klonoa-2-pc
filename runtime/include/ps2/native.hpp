@@ -1,6 +1,6 @@
 #pragma once
 
-// Native hooks: places in a game's translated code where native C++ may take over (docs/native-hooks.md).
+// Native hooks: places in a game's translated code where native C++ may take over.
 //
 // The translator writes a call to native_call() before every instruction listed with `eerecomp --natives <file>`
 // (scripts/port.sh: games/<name>/natives.txt, or port/<name>/natives.txt). Mostly that is the first instruction of one of

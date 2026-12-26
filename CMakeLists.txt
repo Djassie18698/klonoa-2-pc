@@ -14,7 +14,7 @@ set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
 set(PS2_GENERATED "" CACHE PATH "Folder with the C++ generated for a game")
-set(PS2_PORT_DIR "" CACHE PATH "Folder with native code for this game (port/<game>, see docs/native-hooks.md): its .cpp files are compiled into ps2run")
+set(PS2_PORT_DIR "" CACHE PATH "Folder with native code for this game (port/<game>, see runtime/include/ps2/native.hpp): its .cpp files are compiled into ps2run")
 set(PS2_RUNTIME_LIB "" CACHE FILEPATH "libps2runtime.a built earlier from this source tree (scripts/runtime.sh); a game links it instead of compiling the runtime again")
 
 # ps2run.exe with no DLL next to it (SDL2 and winpthread linked in): the single-file pack (scripts/extract_disc.py bundle). The normal Windows build

@@ -9,7 +9,10 @@
 // and sectors the program carries at 0x003B28D0. Nothing is kept outside the game's memory: the position stays in the
 // game's handle, so a saved state loads with the hooks on or off.
 //
-// PS2_NATIVE=files           on            PS2_NATIVE=-files (or 0)   off: the game's own code reads the disc
+// PS2_NATIVE=files           on: Read from the folder; ReadSectorsAsync stays the game's own (no run has called it
+//                            yet, so the native one has never been checked against it)
+// PS2_NATIVE=files=async     Read and ReadSectorsAsync from the folder
+// PS2_NATIVE=-files (or 0)   off: the game's own code reads the disc
 // PS2_NATIVE=files=compare   the game's own code reads the disc, and every result is compared with what the native
 //                            read gives (bytes, return value, new position); differences are printed and counted
 // The folder: PS2_NATIVE_DISC=<folder>, else the --disc folder when the disc is one, else <game folder>/files.
@@ -43,9 +46,10 @@ struct DiscFile {
 
 std::vector<DiscFile> g_files;  // by first sector
 bool g_compare = false;
+bool g_async_native = false;
 
 struct Count {
-    std::uint64_t reads = 0, bytes = 0, differences = 0, unchecked = 0;
+    std::uint64_t reads = 0, bytes = 0, differences = 0, unchecked = 0, left = 0;
 };
 Count g_sync, g_async;
 int g_printed = 0;
@@ -234,6 +238,10 @@ bool psx_read_sectors(Cpu &c) {
         g_async_read = {p.takes, false, buf, p, h};
         return false;
     }
+    if (!g_async_native) {
+        ++g_async.left;
+        return false;
+    }
     if (!p.takes) return false;
     std::uint32_t bytes = 0;
     if (p.sectors > 0) {
@@ -324,6 +332,9 @@ void report() {
         std::fprintf(stderr, "[native] files: %llu Read calls (%llu bytes) and %llu sector reads (%llu bytes) from the folder\n",
                      static_cast<unsigned long long>(g_sync.reads), static_cast<unsigned long long>(g_sync.bytes), static_cast<unsigned long long>(g_async.reads),
                      static_cast<unsigned long long>(g_async.bytes));
+        if (g_async.left)
+            std::fprintf(stderr, "[native] files: %llu sector reads were left to the game's code (PS2_NATIVE=files=async takes them)\n",
+                         static_cast<unsigned long long>(g_async.left));
     }
 }
 
@@ -348,8 +359,9 @@ std::string files_root() {
 
 bool start(const std::string &mode) {
     g_compare = mode == "compare";
-    if (!mode.empty() && !g_compare) {
-        std::fprintf(stderr, "[native] files: PS2_NATIVE=files=%s is not a mode (compare is)\n", mode.c_str());
+    g_async_native = mode == "async";
+    if (!mode.empty() && !g_compare && !g_async_native) {
+        std::fprintf(stderr, "[native] files: PS2_NATIVE=files=%s is not a mode (compare and async are)\n", mode.c_str());
         return false;
     }
     const std::string root = files_root();
@@ -409,7 +421,7 @@ constexpr native::Hook kHooks[] = {
     {0x00267CD0u, psx_finish_returns, "PSXFileIO::Finish.returns"},
 };
 
-constexpr native::Group kGroup = {"files", "Splashdown: Rides Gone Wild, SLUS-20686", false, kChecks, std::size(kChecks), kHooks, std::size(kHooks), start};
+constexpr native::Group kGroup = {"files", "Splashdown: Rides Gone Wild, SLUS-20686", true, kChecks, std::size(kChecks), kHooks, std::size(kHooks), start};
 const native::Register g_register(kGroup);
 
 }
