@@ -40,8 +40,9 @@ void set_host_rumble(int pad, std::uint16_t motors);
 void flush_cards();
 void flush_cards_now(bool hurry);
 bool card_image(std::vector<std::uint8_t> &out, bool wait);
-// The card in the slot is to be taken as put in anew: its terminator byte goes back to the one a card has after it is plugged in, which
-// is how a card driver (mcman) notices a change. For a save state that is loaded next to a card with other contents than the one it
+// The card in the slot is to be taken as put in anew: its terminator byte becomes 0x66. Measured with Splashdown 2's MCMAN: it sets the
+// terminator to 0x55 itself and asks for it with every probe (command 0x11); on 0x66 it probes five times, then reads the card anew
+// and reports a changed card, while 0x55 (what this function wrote at first) changes nothing. For a save state that is loaded next to a card with other contents than the one it
 // was saved with: the driver in the state would go on trusting what it had read from the old card.
 void card_reinserted();
 // a card image (16384 pages of 528 bytes): what is wrong with it, empty when it is whole; the 16 spare bytes of a page's 512 data bytes

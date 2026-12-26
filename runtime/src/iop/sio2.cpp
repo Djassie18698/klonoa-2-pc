@@ -642,7 +642,7 @@ void memory_card(std::size_t at, std::uint32_t out_size) {
     };
     static const bool trace_enabled = std::getenv("PS2_TRACE_MC") != nullptr;
     const bool trace = trace_enabled && !snapshot::speculating();
-    if (trace) std::fprintf(stderr, "[mc] cmd %02X in %zu out %zu page %zu packet %u\n", cmd, in.size(), n, c.address / kPageBytes, g_index);
+    if (trace) std::fprintf(stderr, "[mc] cmd %02X in %zu out %zu page %zu packet %u term %02X\n", cmd, in.size(), n, c.address / kPageBytes, g_index, c.term);
     switch (cmd) {
     case 0x21: case 0x22: case 0x23: {
         const std::uint32_t page = in.size() > 5 ? static_cast<std::uint32_t>(in[2] | (in[3] << 8) | (in[4] << 16) | (in[5] << 24)) : 0u;
@@ -975,7 +975,7 @@ bool card_image(std::vector<std::uint8_t> &out, bool wait) {
 void card_reinserted() {
     Card &c = g_card;
     std::lock_guard<std::mutex> hold(c.lock);
-    c.term = 0x55;
+    c.term = 0x66;
 }
 
 std::uint32_t read(std::uint32_t a) {

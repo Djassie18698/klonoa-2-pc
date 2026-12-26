@@ -20,6 +20,7 @@
 #include "ps2/os.hpp"
 #include "ps2/system.hpp"
 
+#include <algorithm>
 #include <cstdio>
 #include <cstring>
 #include <string>
@@ -109,6 +110,19 @@ native::Pad sync(std::uint32_t port, std::uint32_t slot) {
         plug_in(buf);
     }
     return p;
+}
+
+// what the game asked of the motors this run (scePadSetActDirect), for the line at exit
+struct Rumble {
+    std::uint64_t commands = 0, small_on = 0, large_on = 0;
+    std::uint8_t strongest = 0;
+} g_rumble;
+
+void rumble_report() {
+    if (g_rumble.commands)
+        std::fprintf(stderr, "[native] pad: the game sent %llu motor commands to the host controller: %llu with the small motor on, %llu with the large motor on (strongest %u of 255)\n",
+                     static_cast<unsigned long long>(g_rumble.commands), static_cast<unsigned long long>(g_rumble.small_on), static_cast<unsigned long long>(g_rumble.large_on),
+                     g_rumble.strongest);
 }
 
 // ------------------------------------------------------------------------------------------------- the calls
@@ -301,6 +315,10 @@ bool pad_set_act_direct(Cpu &c) {
         if (which == 1) large = value;
     }
     native::set_rumble(native::pad_index(static_cast<int>(port), static_cast<int>(slot)), small_motor, large);
+    ++g_rumble.commands;
+    if (small_motor) ++g_rumble.small_on;
+    if (large) ++g_rumble.large_on;
+    g_rumble.strongest = std::max(g_rumble.strongest, large);
     result(c, 1);
     return true;
 }
@@ -500,6 +518,7 @@ bool start(const std::string &mode) {
     g_native = !g_watch;
     if (!g_filter_set) {
         g_filter_set = true;
+        os::at_exit(rumble_report);
         sif::add_module_filter([](const std::string &path) {
             if (!g_native) return false;
             const std::string name = upper_name(path);
