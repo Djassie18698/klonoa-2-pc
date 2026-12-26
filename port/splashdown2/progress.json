@@ -39,8 +39,8 @@
     },
     {
       "name": "Vertex programs (VU1)",
-      "percent": 45,
-      "state": "9 of the game's 53 modules run as PC code (C++ with AVX2), the water, sky, wake and foam among them, with 0 differences in about 670 million compared calls over all courses. They cover most of the time: translated PS2 vector-unit code is down from about 8 ms to 0.65 ms a frame. The other modules, the clipper and per-object setup are still translated code, and none are GPU shaders."
+      "percent": 80,
+      "state": "35 of the game's 53 modules run as PC code (C++ with AVX2) by default, among them the triangle clipper and the setup of every object, with 0 differences in about 152 million compared calls over boot, menus, 47 race starts, Versus, Training and the Warehouse. 7 more are written but stay off because no scene uses them; 11 that no scene was seen to use are not ported. Batches with a cut triangle still go through translated code, and none are GPU shaders."
     },
     {
       "name": "Films",

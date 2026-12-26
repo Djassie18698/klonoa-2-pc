@@ -23,7 +23,7 @@ struct Entry {
     struct Live {
         std::uint32_t pc = ~0u;
         std::uint32_t lanes[32] = {};  // of each VF register (bit n = lane n)
-        std::uint32_t integers = 0;
+        std::uint32_t integers = 0;  // bit 16: the clip flag
     };
     std::vector<Live> live;
     std::uint32_t lanes(std::uint32_t pc, unsigned reg) const {
@@ -52,6 +52,7 @@ std::vector<Entry> &entries() {
 }
 
 bool g_ready = false, g_any = false, g_stats = false;
+std::uint32_t g_inner = ~0u;  // where the module with `inner` lies (one is enough so far), if it is on
 // PS2_VU1_NATIVE_DUMP=<folder>: the state every program starts from, for writing a module: the first PS2_VU1_NATIVE_DUMP_N (4) starts
 // of each (module at 0x1580, start address) as <hash of the first 64 bytes at 0x1580>_<pc>_<n>.bin: data memory (16 KiB), the 32 vector
 // registers, the 16 integer registers, then pc, top, itop as 32-bit words.
@@ -65,6 +66,22 @@ Entry *g_pending = nullptr;
 Vu0Regs g_before, g_native;
 std::vector<std::uint8_t> g_before_mem, g_native_mem;
 std::uint32_t g_pending_pc = 0, g_pending_top = 0;
+// verify: the packets each side sends, in order
+struct Packet {
+    std::uint32_t address;
+    std::vector<std::uint8_t> bytes;
+    bool operator==(const Packet &) const = default;
+};
+std::vector<Packet> g_native_packets, g_program_packets;
+bool g_recording = false;
+void record(std::vector<Packet> &to, const std::uint8_t *mem, std::uint32_t address, std::uint32_t start, std::uint32_t count, bool first) {
+    if (first || to.empty()) to.push_back({address, {}});
+    auto &bytes = to.back().bytes;
+    for (std::uint32_t i = 0; i < count; ++i) {
+        const std::uint8_t *const q = mem + ((start + i) & (kQwords - 1)) * 16;
+        bytes.insert(bytes.end(), q, q + 16);
+    }
+}
 
 unsigned long long g_program_start = 0, g_kick_ticks = 0;
 unsigned long long ticks() {
@@ -127,7 +144,7 @@ void setup() {
         if (const auto eq = word.find('='); eq != std::string::npos) mode = word.substr(eq + 1), word.erase(eq);
         bool found = false;
         for (Entry &e : list) {
-            if (word != e.module.name) continue;
+            if (word != e.module.name && word != "all") continue;
             found = true;
             if (off || mode == "0" || mode == "off") {
                 e.on = false;
@@ -143,6 +160,7 @@ void setup() {
     }
     for (const Entry &e : list) {
         g_any = g_any || e.on;
+        if (e.on && e.module.inner) g_inner = e.module.address;
         if (e.on) std::fprintf(stderr, "[vu1-native] %s (%s) on%s%s\n", e.module.name, e.module.game, e.verify ? ", verify" : "", e.mode.empty() ? "" : (", " + e.mode).c_str());
     }
     g_stats = !os::env("PS2_VU1_NATIVE_STATS").empty();
@@ -166,6 +184,11 @@ Register::Register(const Module &module) {
             e.live.emplace_back();
             e.live.back().pc = static_cast<std::uint32_t>(std::strtoul(p + 1, &end, 16));
             p = end;
+            continue;
+        }
+        if (std::strncmp(p, "clip", 4) == 0) {
+            e.live.back().integers |= 1u << 16;
+            p += 4;
             continue;
         }
         if (p[0] != 'v') break;
@@ -192,7 +215,7 @@ bool any() {
 // As the vector unit's XGKICK reads a packet (vu_micro.cpp, xgkick): tag after tag from `address` until one has EOP; a "tag" whose data
 // is more than the memory holds ends it too, and a packet without an end is closed for the GIF.
 void kick(Call &c, std::uint32_t address) {
-    if (g_dry) return;
+    if (g_dry && !g_recording) return;
     const KickTime time;
     const std::uint32_t first = address & (kQwords - 1);
     std::uint32_t end = 0;
@@ -209,6 +232,10 @@ void kick(Call &c, std::uint32_t address) {
         eop = (tag >> 15) & 1u;
     }
     end = std::min(end, kQwords);
+    if (g_recording) {
+        if (end) record(g_native_packets, c.mem, first, first, end, true);
+        if (g_dry) return;
+    }
     if (end) {
         if (first + end <= kQwords) {
             gif::transfer(1, c.mem + first * 16, end);
@@ -228,6 +255,8 @@ void send(Call &, const void *packet, std::uint32_t count) {
     const KickTime time;
     gif::transfer(1, static_cast<const std::uint8_t *>(packet), count);
 }
+
+void program_packet(const std::uint8_t *mem, std::uint32_t address, std::uint32_t start, std::uint32_t count, bool first) { record(g_program_packets, mem, address, start, count, first); }
 
 bool verifying() { return g_pending != nullptr; }
 bool program_dry() { return g_program_dry; }
@@ -284,15 +313,15 @@ void find_modules(const std::uint8_t *code) {
 }
 }
 
-bool dispatch(Vu0Regs &r, std::uint8_t *mem, const std::uint8_t *code, std::uint32_t generation, std::uint32_t pc, std::uint32_t top, std::uint32_t itop) {
+namespace {
+bool offer(Vu0Regs &r, std::uint8_t *mem, const std::uint8_t *code, std::uint32_t generation, std::uint32_t pc, std::uint32_t top, std::uint32_t itop, bool inner) {
     auto &list = entries();
-    if (!g_dump.empty()) [[unlikely]] dump(r, mem, code, pc, top, itop);
     if (generation != g_generation) {
         g_generation = generation;
         find_modules(code);
     }
     for (Entry &e : list) {
-        if (!e.present || pc < e.module.address || pc >= e.module.address + e.module.size) continue;
+        if (!e.present || e.module.inner != inner || ((pc < e.module.address || pc >= e.module.address + e.module.size) && (!e.module.entry || pc != e.module.entry))) continue;
         ++e.calls;
         Call call{r, mem, pc, top, itop, e.mode};
         if (!e.verify) {
@@ -307,12 +336,24 @@ bool dispatch(Vu0Regs &r, std::uint8_t *mem, const std::uint8_t *code, std::uint
         }
         g_before = r;
         g_before_mem.assign(mem, mem + kQwords * 16);
+        // strict: what the module does not name as living across the resume is spoiled. If it mattered to the program, the program goes
+        // wrong; if the handler looks at it, the handler does (it gets other numbers than the program, so the two cannot agree by chance)
+        const auto spoil = [&](std::uint32_t vf, std::uint16_t vi) {
+            for (unsigned i = 1; i < 32; ++i)
+                for (unsigned k = 0; k < 4; ++k)
+                    if (!(e.lanes(pc, i) >> k & 1u)) r.vf[i].w[k] = vf;
+            for (unsigned i = 1; i < 16; ++i)
+                if (!(e.integers(pc) >> i & 1u)) r.vi[i] = vi;
+        };
+        if (e.strict) spoil(0x42F6E979u, 0x2351u);
         g_dry = !e.shadow;
+        g_native_packets.clear(), g_program_packets.clear();
+        g_recording = true;
         const unsigned long long start = ticks();
         const bool done = e.module.run(call);
         g_program_start = ticks();
         if (done) e.native_ticks += g_program_start - start;
-        g_dry = false;
+        g_dry = g_recording = false;
         g_program_dry = e.shadow && done;
         if (done) {
             ++e.handled;
@@ -325,18 +366,24 @@ bool dispatch(Vu0Regs &r, std::uint8_t *mem, const std::uint8_t *code, std::uint
         }
         r = g_before;
         std::memcpy(mem, g_before_mem.data(), kQwords * 16);
-        if (e.strict && done) {
-            // what the module does not name as living across the resume is spoiled: if it mattered, the program goes wrong
-            for (unsigned i = 1; i < 32; ++i)
-                for (unsigned k = 0; k < 4; ++k)
-                    if (!(e.lanes(pc, i) >> k & 1u)) r.vf[i].w[k] = 0xC2F6E979u;
-            for (unsigned i = 1; i < 16; ++i)
-                if (!(e.integers(pc) >> i & 1u)) r.vi[i] = 0x1235u;
-        }
+        if (e.strict && done) spoil(0xC2F6E979u, 0x1235u);
         g_program_start = ticks();
         return false;
     }
     return false;
+}
+}
+
+bool dispatch(Vu0Regs &r, std::uint8_t *mem, const std::uint8_t *code, std::uint32_t generation, std::uint32_t pc, std::uint32_t top, std::uint32_t itop) {
+    if (!g_dump.empty()) [[unlikely]] dump(r, mem, code, pc, top, itop);
+    return offer(r, mem, code, generation, pc, top, itop, false);
+}
+
+bool inner(std::uint32_t pc) { return pc == g_inner; }
+std::uint32_t returns_to() { return g_native.tpc; }
+// Not while the program around it is being compared: its own code is what counts there.
+bool dispatch_inner(Vu0Regs &r, std::uint8_t *mem, const std::uint8_t *code, std::uint32_t generation, std::uint32_t pc, std::uint32_t top, std::uint32_t itop) {
+    return !g_pending && offer(r, mem, code, generation, pc, top, itop, true);
 }
 
 void compare(Vu0Regs &r, std::uint8_t *mem) {
@@ -353,9 +400,22 @@ void compare(Vu0Regs &r, std::uint8_t *mem) {
     std::uint32_t vi = 0;
     for (unsigned i = 0; i < 16; ++i)
         if ((e.integers(r.tpc) >> i & 1u) && r.vi[i] != g_native.vi[i]) vi |= 1u << i;
-    if (same_mem && !vf && !vi && r.tpc == g_native.tpc) return;
+    if ((e.integers(r.tpc) >> 16 & 1u) && r.clip != g_native.clip) vi |= 1u << 16;
+    const bool same_packets = g_native_packets == g_program_packets;
+    if (same_mem && same_packets && !vf && !vi && r.tpc == g_native.tpc) return;
     if (++e.differed > 8) return;
     std::fprintf(stderr, "[vu1-native] %s differs from the program started at 0x%04X: tpc 0x%04X (program) 0x%04X (native), vf mask %08X, vi mask %04X", e.module.name, g_pending_pc, r.tpc, g_native.tpc, vf, vi);
+    if (!same_packets) {
+        std::fprintf(stderr, "\n    %zu packets (program) %zu (native)", g_program_packets.size(), g_native_packets.size());
+        for (std::size_t i = 0; i < std::min(g_program_packets.size(), g_native_packets.size()); ++i) {
+            const Packet &a = g_program_packets[i], &b = g_native_packets[i];
+            if (a == b) continue;
+            std::size_t at = 0;
+            while (at < std::min(a.bytes.size(), b.bytes.size()) && a.bytes[at] == b.bytes[at]) ++at;
+            std::fprintf(stderr, "; packet %zu: 0x%03X, %zu quadwords (program) 0x%03X, %zu (native), the same up to quadword %zu", i, a.address, a.bytes.size() / 16, b.address, b.bytes.size() / 16, at / 16);
+            break;
+        }
+    }
     if (!same_mem) {
         unsigned shown = 0, total = 0;
         for (std::uint32_t q = 0; q < kQwords; ++q) {
@@ -378,7 +438,7 @@ void compare(Vu0Regs &r, std::uint8_t *mem) {
 }
 
 namespace {
-const Hook kHook{any, dispatch, verifying, program_dry, compare};
+const Hook kHook{any, dispatch, verifying, program_dry, compare, program_packet, inner, returns_to, dispatch_inner};
 const struct HookSetter { HookSetter() { set_hook(&kHook); } } g_hook_setter;
 }
 

@@ -47,6 +47,24 @@ inline F8 clamp(F8 x) { return _mm256_castsi256_ps(clamp(_mm256_castps_si256(x))
 inline F8 splat(std::uint32_t bits) { return clamp(_mm256_castsi256_ps(_mm256_set1_epi32(static_cast<int>(bits)))); }
 inline F8 splat(float v) { return _mm256_set1_ps(v); }
 
+inline F8 mul(F8 a, F8 b) { return _mm256_mul_ps(a, b); }
+inline F8 add(F8 a, F8 b) { return _mm256_add_ps(a, b); }
+inline F8 sub(F8 a, F8 b) { return _mm256_sub_ps(a, b); }
+inline F8 to_float(I8 v) { return _mm256_cvtepi32_ps(v); }
+// FTOI4, FTOI0: what does not fit becomes the largest or smallest integer
+inline I8 to_int(F8 v, float scale) {
+    const F8 f = mul(v, splat(scale));
+    return _mm256_xor_si256(_mm256_cvttps_epi32(f), _mm256_castps_si256(_mm256_cmp_ps(f, splat(2147483648.0f), _CMP_GE_OQ)));
+}
+
+// Eight quadwords as four rows of eight.
+inline void columns4(const std::uint8_t *p, I8 &x, I8 &y, I8 &z, I8 &w) {
+    const auto pair = [&](unsigned i) { return _mm256_inserti128_si256(_mm256_castsi128_si256(_mm_loadu_si128(reinterpret_cast<const __m128i *>(p + i * 16))), _mm_loadu_si128(reinterpret_cast<const __m128i *>(p + (i + 4) * 16)), 1); };
+    const I8 a = pair(0), b = pair(1), c = pair(2), d = pair(3);
+    const I8 ab = _mm256_unpacklo_epi32(a, b), cd = _mm256_unpacklo_epi32(c, d), ab2 = _mm256_unpackhi_epi32(a, b), cd2 = _mm256_unpackhi_epi32(c, d);
+    x = _mm256_unpacklo_epi64(ab, cd), y = _mm256_unpackhi_epi64(ab, cd), z = _mm256_unpacklo_epi64(ab2, cd2), w = _mm256_unpackhi_epi64(ab2, cd2);
+}
+
 // 1 / x: the divider gives the largest number for a divisor of zero.
 inline F8 reciprocal(F8 x) { return clamp(_mm256_div_ps(_mm256_set1_ps(1.0f), x)); }
 
@@ -108,13 +126,13 @@ inline I8 square_bit(I8 a) {
     return _mm256_srai_epi32(_mm256_slli_epi32(_mm256_xor_si256(product.sum, _mm256_add_epi32(product.carry, correction[7])), 16), 31);
 }
 
-// ELENG: sqrt(x*x + y*y + z*z) as the EFU makes it, for `count` vectors (a multiple of 8; up to 64). It is what efu_squares_long and
+// ELENG: sqrt(x*x + y*y + z*z) as the EFU makes it, for `count` vectors (a multiple of 8; up to 112). It is what efu_squares_long and
 // efu_root do, in double precision: a double holds a product whole, and its sum of two cut numbers is right down to the cut. Where a
 // product may have lost a carry (efu_mul) the bit is worked out and taken off. The roots whose last digit is not settled by the
 // remainder are gathered and worked out sixteen at a time. Sums near the ends of the range go through the functions themselves.
 inline void lengths(const F8 *x, const F8 *y, const F8 *z, F8 *out, unsigned count) {
-    alignas(32) std::uint32_t open[80];
-    alignas(32) std::uint8_t open_at[80];
+    alignas(32) std::uint32_t open[112 + 16];
+    alignas(32) std::uint8_t open_at[112 + 16];
     unsigned opened = 0;
     float *const o = reinterpret_cast<float *>(out);
     const __m256d cut_mask = _mm256_castsi256_pd(_mm256_set1_epi64x(static_cast<long long>(~0ull << 29)));
@@ -211,6 +229,24 @@ inline void quadwords(F8 x, F8 y, F8 z, F8 w, __m128 (&out)[8]) {
 inline void store_xyz(std::uint8_t *p, __m128 v) {
     float *const f = reinterpret_cast<float *>(p);
     _mm_storeu_ps(f, _mm_blend_ps(v, _mm_loadu_ps(f), 8));
+}
+
+// One quadword at a time.
+using V = __m128;
+
+inline V clamp4(__m128i x) { return _mm_castsi128_ps(_mm_min_epi32(_mm_min_epu32(x, _mm_set1_epi32(static_cast<int>(0xFF7FFFFFu))), _mm_set1_epi32(0x7F7FFFFF))); }
+inline __m128i raw(const std::uint8_t *p) { return _mm_loadu_si128(reinterpret_cast<const __m128i *>(p)); }
+inline void put(std::uint8_t *p, __m128i v) { _mm_storeu_si128(reinterpret_cast<__m128i *>(p), v); }
+inline void put(std::uint8_t *p, V v) { put(p, _mm_castps_si128(v)); }
+inline V www(V v) { return _mm_shuffle_ps(v, v, 0xFF); }
+
+// FTOI: what does not fit becomes the largest integer of that sign (the processor gives 0x80000000 for both).
+inline __m128i to_int(V v) { return _mm_xor_si128(_mm_cvttps_epi32(v), _mm_castps_si128(_mm_cmpge_ps(v, _mm_set1_ps(2147483648.0f)))); }
+
+inline float divide(float a, float b) {
+    if ((as_bits(b) & 0x7F800000u) == 0) return as_float(((as_bits(a) ^ as_bits(b)) & 0x80000000u) | 0x7F7FFFFFu);
+    const float q = a / b;
+    return (as_bits(q) & 0x7F800000u) == 0x7F800000u ? as_float((as_bits(q) & 0x80000000u) | 0x7F7FFFFFu) : q;
 }
 
 }
