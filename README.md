@@ -25,10 +25,10 @@ ones.
 | Second processor (IOP) | 100% | `██████████` | None of the game's six PS2 modules are loaded. The emulated IOP runs 0 cycles of module code; it only passes sound output on. |
 | Sound | 95% | `██████████` | Own sound engine, matches the emulated chip in the compared scenes. The echo effect is not ported; menu music after quitting a race starts about 0.15 s late. |
 | Renderer | 85% | `████████░░` | Direct3D 11 renderer made for this game, 2x to 4x resolution, 60 fps. It still takes PS2-style draw commands. Some overlapping transparent shapes blend slightly wrong. |
-| Vertex programs (VU1) | 5% | `░░░░░░░░░░` | 2 of about 25 modules rewritten as PC code (off by default). The rest, the water among them, run as translated PS2 vector-unit code. |
+| Vertex programs (VU1) | 45% | `████░░░░░░` | 8 of the game's 53 modules run as PC code (C++ with AVX2), the water, sky, wake and foam among them, with 0 differences on three tracks. They cover most of the time: translated PS2 vector-unit code is down from about 8 ms to 0.65 ms a frame. The other modules, the clipper and per-object setup are still translated code, and none are GPU shaders. |
 | Films | 90% | `█████████░` | Own film player: all 18 films decode to the same pictures as the game's player, sound in sync, skipping works. Not yet watched and listened to by a person; some clips were only checked outside their own menus. |
 | Played and checked | 5% | `░░░░░░░░░░` | Menus, films and arcade races on two tracks, mostly by scripted runs. Career, Versus and most tracks are not played yet. |
-| **Total** | **78%** | `████████░░` | Plain average of the rows above. |
+| **Total** | **82%** | `████████░░` | Plain average of the rows above. |
 <!-- progress:end -->
 
 The numbers come from [`port/splashdown2/progress.json`](port/splashdown2/progress.json);
@@ -42,7 +42,7 @@ The numbers come from [`port/splashdown2/progress.json`](port/splashdown2/progre
 
 ## What does not
 
-- The vertex programs (the water above all) are still translated PS2 vector-unit code, not PC shaders.
+- Most of the game's vertex programs (45 of 53 modules, the rarely used ones) are still translated PS2 vector-unit code; the ones rewritten as PC code run on the processor, not as GPU shaders.
 - Most of the game has not been played on the port yet: Career, Versus and most tracks.
 - Windows only so far. Only the US disc (SLUS-20686) is supported.
 
