@@ -52,10 +52,12 @@ struct Options {
     u32 sw_prims = 8;        // PS2_NATIVE_SW_PRIMS: a batch that reads the destination with up to this many primitives is drawn one by one
     bool moves = true;       // PS2_NATIVE_MOVES=0: rows never go from one buffer to another on the card, always through graphics memory
     bool shuffle = true;     // PS2_NATIVE_SHUFFLE=0: the channel shuffle goes the general way, through graphics memory
+    bool fast_down = true;   // PS2_NATIVE_DOWNLOAD=0: a download goes through graphics memory, not straight from the card's copy
     bool pages = true;       // PS2_NATIVE_PAGES=0: a row another buffer takes a part of is written back whole, not kept page by page
     bool stats = false;      // PS2_NATIVE_STATS=1: the counters every 600 frames and at the end
 } g_opt;
 
+int g_xskip = 0;  // experiments
 void read_options() {
     const auto flag = [](const char *name, bool def) {
         const std::string v = os::env(name);
@@ -70,6 +72,8 @@ void read_options() {
     g_opt.moves = flag("PS2_NATIVE_MOVES", true);
     g_opt.shuffle = flag("PS2_NATIVE_SHUFFLE", true);
     g_opt.pages = flag("PS2_NATIVE_PAGES", true);
+    g_opt.fast_down = flag("PS2_NATIVE_DOWNLOAD", true);
+    g_xskip = std::atoi(os::env("PS2_NATIVE_XSKIP").c_str());
     if (const std::string v = os::env("PS2_NATIVE_SW_PRIMS"); !v.empty()) g_opt.sw_prims = static_cast<u32>(std::atoi(v.c_str()));
 }
 
@@ -83,9 +87,9 @@ void read_options() {
     } while (0)
 
 // PS2_NATIVE_STATS: where the drawing thread's time goes
-enum { kTimeBack, kTimeLoad, kTimeDecode, kTimeHash, kTimeBatch, kTimeClut, kTimeUpload, kTimePresent, kTimes };
+enum { kTimeBack, kTimeLoad, kTimeDecode, kTimeHash, kTimeBatch, kTimeClut, kTimeUpload, kTimePresent, kTimeWait, kTimes };
 double g_time[kTimes] = {};
-const char *const kTimeNames[kTimes] = {"read back", "load", "texture decode", "texture hash", "batches", "clut", "uploads", "present"};
+const char *const kTimeNames[kTimes] = {"read back", "load", "texture decode", "texture hash", "batches", "clut", "uploads", "present", "waiting for the card in downloads"};
 struct Timed {
     int what;
     LARGE_INTEGER t0;
@@ -517,6 +521,7 @@ struct Target {
     // Pages of a dirty row that another buffer has taken over since (it holds or wrote those bytes): they are not this buffer's any more.
     // Such a row is not in `have`; its other pages are still newer here than in memory.
     u32 gone[64] = {};
+    u64 stamp = 0;     // changes whenever what the card holds for it may have changed
     bool z32 = false;  // a 32-bit depth format was drawn: all four bytes go back to memory
     u64 used = 0;      // the frame it was last drawn into or read
     u32 row_height() const { return half_layout(layout) ? 64 : 32; }
@@ -559,7 +564,9 @@ void rows_bytes(const Target &t, u64 rows, u32 &a, u32 &b) {
     b = t.base() + static_cast<u32>(r1 + 1) * t.row_bytes();
 }
 
+u64 g_stamp = 0;
 void free_target(Target &t) {
+    t.stamp = ++g_stamp;
     release(t.rtv), release(t.dsv), release(t.srv), release(t.tex);
 }
 
@@ -583,6 +590,7 @@ bool alloc_target(Target &t, u32 h) {
     }
     t.have = t.dirty = 0;
     std::memset(t.gone, 0, sizeof t.gone);
+    t.stamp = ++g_stamp;
     return true;
 }
 
@@ -669,7 +677,8 @@ void sync_all() {
 
 // Graphics memory in [a, b) changed (an upload, a copy): no buffer on the card has those rows any more. Call sync_bytes first.
 void forget_bytes(u32 a, u32 b) {
-    for (auto &t : g_targets) t->have &= ~rows_touching(*t, a, b);
+    for (auto &t : g_targets)
+        if (const u64 cut = rows_touching(*t, a, b) & t->have) t->have &= ~cut, t->stamp = ++g_stamp;
 }
 
 std::vector<u32> g_scratch;
@@ -936,9 +945,11 @@ void prepare_rows(Target &t, u64 rows, u64 cover, bool writes) {
                     flush_rows(*o, lost);
                 }
             }
+            if (o->have & over) o->stamp = ++g_stamp;
             o->have &= ~over;
         }
     }
+    if (writes) t.stamp = ++g_stamp;
     for (s32 r = 0; r < 64; ++r)
         if ((rows >> r) & 1) t.gone[r] = 0;
     t.have |= rows;
@@ -962,6 +973,19 @@ inline u64 mix(u64 h, u64 v) {
     return h ^ (h >> 32);
 }
 u64 hash_bytes(const u8 *p, std::size_t n, u64 h) {
+    if (n >= 64) {
+        // four chains side by side: the multiplies of one do not wait for the other's
+        u64 a = h, b = h ^ 0x9E3779B97F4A7C15ull, c = h ^ 0xC2B2AE3D27D4EB4Full, d = h ^ 0x165667B19E3779F9ull;
+        for (; n >= 32; n -= 32, p += 32) {
+            u64 v[4];
+            std::memcpy(v, p, 32);
+            a = (a ^ v[0]) * 0xFF51AFD7ED558CCDull, a ^= a >> 29;
+            b = (b ^ v[1]) * 0xC4CEB9FE1A85EC53ull, b ^= b >> 31;
+            c = (c ^ v[2]) * 0x9FB21C651E98DF25ull, c ^= c >> 28;
+            d = (d ^ v[3]) * 0xD6E8FEB86659FD93ull, d ^= d >> 32;
+        }
+        h = mix(mix(a, b), mix(c, d));
+    }
     for (; n >= 8; n -= 8, p += 8) {
         u64 v;
         std::memcpy(&v, p, 8);
@@ -1206,7 +1230,17 @@ struct Transfer {
     u8 part[4] = {};
     u32 part_bytes = 0;
     bool synced = false;
+    bool direct = false;  // a download that reads the card's copy of a buffer, not graphics memory
 } g_xfer;
+
+// A download's source as it is on the card: the rows of one buffer, kept while nothing draws into it. The game reads three rectangles
+// of its wake map one after the other; this is one read back for the three, and nothing goes to graphics memory.
+struct Download {
+    const Target *t = nullptr;
+    u64 stamp = 0;
+    u32 y0 = 0, y1 = 0, w = 0;
+    std::vector<u32> px;
+} g_dl;
 
 void flush_batch();
 
@@ -1295,6 +1329,41 @@ void image_data(const u8 *data, std::size_t bytes) {
                 g_xfer.part_bytes = 0;
             }
         }
+    } else if ((psm == PSMT8 || psm == PSMT4 || psm == PSMCT32) && dx + w <= 2048 && dy + h <= 2048) {
+        // the three formats the game's textures and colour tables come in: row by row
+        std::size_t left = bytes * 8 / bits;  // pixels in this part
+        const u8 *src = data;
+        u32 nib = 0;  // for 4 bits: which half of *src is next
+        while (left && g_xfer.active) {
+            const u32 n = static_cast<u32>(std::min<std::size_t>(left, w - g_xfer.x));
+            const u32 y = dy + g_xfer.y;
+            u32 x = dx + g_xfer.x;
+            if (psm == PSMT8) {
+                const u32 *row = g_off8 + (y & 63) * 128;
+                const u32 base = bp * 256 + (y >> 6) * per_row8 * 8192;
+                for (u32 i = 0; i < n; ++i, ++x) g_mem[(base + (x >> 7) * 8192 + row[x & 127]) & kMemMask] = src[i];
+                src += n;
+            } else if (psm == PSMT4) {
+                const u32 *row = g_off4 + (y & 127) * 128;
+                const u32 base = bp * 256 + (y >> 7) * per_row8 * 8192;
+                for (u32 i = 0; i < n; ++i, ++x) {
+                    const u32 v = (*src >> (nib * 4)) & 15u, at = row[x & 127];
+                    u8 &b = g_mem[(base + (x >> 7) * 8192 + at / 2) & kMemMask];
+                    b = (at & 1u) ? static_cast<u8>((b & 0x0Fu) | (v << 4)) : static_cast<u8>((b & 0xF0u) | v);
+                    src += nib, nib ^= 1u;
+                }
+            } else {
+                const u32 *row = g_off[kC32] + (y & 31) * 64;
+                const u32 base = bp * 256 + (y >> 5) * bwp(bw) * 8192;
+                for (u32 i = 0; i < n; ++i, ++x) std::memcpy(g_mem + ((base + (x >> 6) * 8192 + row[x & 63]) & kMemMask), src + i * 4, 4);
+                src += n * 4;
+            }
+            left -= n;
+            if ((g_xfer.x += n) >= w) {
+                g_xfer.x = 0;
+                if (++g_xfer.y >= h) g_xfer.active = false;
+            }
+        }
     } else {
         for (std::size_t bit = 0; bit + bits <= bytes * 8 && g_xfer.active; bit += bits) {
             u32 v = 0;
@@ -1309,6 +1378,38 @@ void image_data(const u8 *data, std::size_t bytes) {
     touch_blocks(g_blocks_tmp);
 }
 
+// True when the rectangle of a 32-bit download lies in rows a colour buffer of that address holds on the card: g_dl then has them.
+bool download_direct(u32 psm, u32 bp, u32 bw, u32 sx, u32 sy, u32 w, u32 h) {
+    if (!g_opt.fast_down || psm != PSMCT32) return false;
+    Target *t = find_target(false, bp, bw, kC32);
+    if (!t || !t->tex || sx + w > t->w || sy + h > t->h) return false;
+    const u64 rows = row_mask(static_cast<s32>(sy / 32), static_cast<s32>((sy + h - 1) / 32));
+    if ((rows & ~t->have) || !(rows & t->dirty)) return false;
+    s32 r0, r1;
+    rows_span(rows, r0, r1);
+    const u32 y0 = static_cast<u32>(r0) * 32, y1 = std::min<u32>(static_cast<u32>(r1 + 1) * 32, t->h);
+    if (g_dl.t == t && g_dl.stamp == t->stamp && g_dl.y0 <= y0 && g_dl.y1 >= y1) return true;
+    // all the rows it holds that way around the ones asked for: the next rectangle is likely beside this one
+    Timed timed(kTimeBack);
+    const D3D11_BOX box{0, y0, 0, t->w, y1, 1};
+    g_ctx->CopySubresourceRegion(g_stage_rgba, 0, 0, 0, 0, t->tex, 0, &box);
+    D3D11_MAPPED_SUBRESOURCE m{};
+    {
+        Timed wait(kTimeWait);
+        if (FAILED(g_ctx->Map(g_stage_rgba, 0, D3D11_MAP_READ, 0, &m))) {
+            map_failed("download");
+            return false;
+        }
+    }
+    g_n.readbacks++, g_n.readback_pixels += static_cast<u64>(t->w) * (y1 - y0);
+    g_dl.px.resize(static_cast<std::size_t>(t->w) * (y1 - y0));
+    for (u32 y = 0; y < y1 - y0; ++y) std::memcpy(g_dl.px.data() + static_cast<std::size_t>(y) * t->w, static_cast<const u8 *>(m.pData) + static_cast<std::size_t>(y) * m.RowPitch, static_cast<std::size_t>(t->w) * 4);
+    g_ctx->Unmap(g_stage_rgba, 0);
+    g_dl.t = t, g_dl.stamp = t->stamp, g_dl.y0 = y0, g_dl.y1 = y1, g_dl.w = t->w;
+    NLOG("download from the card: colour %X bw %u rows %d-%d", t->bp, t->bw, r0, r1);
+    return true;
+}
+
 void read_image(u8 *data, u32 qwords) {
     const std::size_t bytes = static_cast<std::size_t>(qwords) * 16;
     std::memset(data, 0, bytes);
@@ -1318,15 +1419,19 @@ void read_image(u8 *data, u32 qwords) {
     u32 bp, bw, psm, sx, sy, w, h;
     transfer_rect(false, bp, bw, psm, sx, sy, w, h);
     if (!w || !h) return;
-    if (!g_xfer.synced) {
-        u32 a, b;
-        rect_bytes(storage_psm(psm), bp, bw, sx, sy, w, h, a, b);
-        sync_bytes(a, b);
+    if (!g_xfer.synced || g_xfer.direct) {
+        g_xfer.direct = download_direct(psm, bp, bw, sx, sy, w, h);
+        if (!g_xfer.direct) {
+            u32 a, b;
+            rect_bytes(storage_psm(psm), bp, bw, sx, sy, w, h, a, b);
+            sync_bytes(a, b);
+        }
         g_xfer.synced = true;
     }
     const u32 bits = psm_bits(psm);
+    const bool direct = g_xfer.direct;
     const auto next = [&]() {
-        const u32 v = read_pixel(psm, bp, bw, (sx + g_xfer.x) & 0x7FFu, (sy + g_xfer.y) & 0x7FFu);
+        const u32 v = direct ? g_dl.px[static_cast<std::size_t>(sy + g_xfer.y - g_dl.y0) * g_dl.w + sx + g_xfer.x] : read_pixel(psm, bp, bw, (sx + g_xfer.x) & 0x7FFu, (sy + g_xfer.y) & 0x7FFu);
         if (++g_xfer.x >= w) {
             g_xfer.x = 0;
             if (++g_xfer.y >= h) g_xfer.active = false;
@@ -1362,13 +1467,60 @@ struct QueuedVertex {
 QueuedVertex g_q[3];
 int g_qn = 0;
 
-std::vector<GpuVertex> g_bv;  // triangles, three vertices each
+// The batch's vertices (triangles, three vertices each): room for the largest batch from the start, so adding one checks nothing.
+struct VertexList {
+    static constexpr std::size_t kRoom = 180000 + 6 * 2100;  // draw_prim flushes at 180000; one line adds at most 6 * 2048
+    std::unique_ptr<GpuVertex[]> mem{new GpuVertex[kRoom]};
+    std::size_t n = 0;
+    bool empty() const { return n == 0; }
+    std::size_t size() const { return n; }
+    void clear() { n = 0; }
+    GpuVertex *data() { return mem.get(); }
+    GpuVertex &operator[](std::size_t i) { return mem[i]; }
+    GpuVertex &back() { return mem[n - 1]; }
+    GpuVertex *begin() { return mem.get(); }
+    GpuVertex *end() { return mem.get() + n; }
+    void push_back(const GpuVertex &v) {
+        if (n < kRoom) mem[n++] = v;
+    }
+    GpuVertex *grow(std::size_t k) {  // k more, for the caller to fill
+        GpuVertex *at = mem.get() + n;
+        n += k;
+        return at;
+    }
+} g_bv;
 u32 g_bprims = 0, g_bvpp = 3;   // primitives in it, and vertices each has (3, or 6: a sprite, a point, a line)
 bool g_bsprite = false;
 u32 g_bamax = 0;  // the largest alpha of its vertices
 float g_bx0, g_by0, g_bx1, g_by1, g_bu0, g_bv0, g_bu1, g_bv1;
 
+bool g_bounds_done = true, g_vbounds_done = true;  // triangles: the bounds are worked out when the batch is drawn
+// where the batch's triangles lie and their largest alpha
+void finish_bounds() {
+    if (g_bounds_done) return;
+    g_bounds_done = true;
+    float x0 = 1e30f, y0 = 1e30f, x1 = -1e30f, y1 = -1e30f;
+    u32 amax = 0;
+    for (const GpuVertex &v : g_bv) {
+        x0 = std::min(x0, v.x), x1 = std::max(x1, v.x), y0 = std::min(y0, v.y), y1 = std::max(y1, v.y);
+        amax = std::max(amax, v.rgba >> 24);
+    }
+    g_bx0 = std::min(g_bx0, x0), g_bx1 = std::max(g_bx1, x1), g_by0 = std::min(g_by0, y0), g_by1 = std::max(g_by1, y1);
+    g_bamax = std::max(g_bamax, amax);
+}
+// the rows of the texture its triangles read
+void finish_vbounds() {
+    if (g_vbounds_done) return;
+    g_vbounds_done = true;
+    float v0 = 1e30f, v1 = -1e30f;
+    for (const GpuVertex &v : g_bv) {
+        const float t = v.t / (v.q != 0.0f ? v.q : 1.0f);
+        v0 = std::min(v0, t), v1 = std::max(v1, t);
+    }
+    g_bv0 = std::min(g_bv0, v0), g_bv1 = std::max(g_bv1, v1);
+}
 void reset_batch() {
+    g_bounds_done = g_vbounds_done = true;
     g_bv.clear();
     g_bprims = 0;
     g_bamax = 0;
@@ -1496,6 +1648,7 @@ bool resolve_texture(const Context &c, const Target *drawn, const Target *drawn_
     s32 ylo = 0, yhi = size_h - 1;
     const u32 mxl0 = std::min<u32>(static_cast<u32>(c.tex1 >> 2) & 7u, 6u), mmag0 = static_cast<u32>(c.tex1 >> 5) & 1u, mmin0 = static_cast<u32>(c.tex1 >> 6) & 7u;
     const bool mip0 = mmag0 != static_cast<u32>(mmin0 == 1 || mmin0 >= 4) || (mxl0 > 0 && mmin0 >= 2);
+    finish_vbounds();
     if (wmt < 2 && g_bv0 <= g_bv1 && std::isfinite(g_bv0) && std::isfinite(g_bv1) && g_bv0 > -4096.0f && g_bv1 < 8192.0f) {
         // nearest reads floor(v); bilinear reads floor(v - 0.5) and the row after it, which counts only from a sixteenth on (the GS's weights)
         s32 lo, hi;
@@ -1650,6 +1803,8 @@ bool try_shuffle(const Context &c) {
 }
 
 void draw_batch() {
+    if (g_xskip == 2) return;
+    finish_bounds();
     const u32 attr = eff_prim();
     const Context &c = R.ctx[(attr >> 9) & 1u];
     const bool tme = attr & 0x10u, fge = attr & 0x20u, abe = attr & 0x40u;
@@ -1944,10 +2099,14 @@ void draw_batch() {
     }
 }
 
+u64 g_seen_prims = 0, g_seen_batches = 0;
 void flush_batch() {
     if (g_bv.empty()) return;
     Timed timed(kTimeBatch);
+    g_seen_prims += g_bprims, g_seen_batches++;
     draw_batch();
+    static const int every = std::atoi(os::env("PS2_NATIVE_XFLUSH").c_str());
+    if (every > 0 && g_seen_batches % static_cast<u64>(every) == 0) g_ctx->Flush();
     reset_batch();
 }
 
@@ -1961,14 +2120,25 @@ void add_vertex(float x, float y, u32 z, float s, float t, float q, u32 rgba, u8
 }
 
 void draw_prim() {
+    if (g_xskip == 1) return;
     const u32 attr = eff_prim(), prim = attr & 7u;
     const Context &c = R.ctx[(attr >> 9) & 1u];
+    // what only changes with PRIM, TEX0 and XYOFFSET, kept from one primitive to the next
+    static struct Setup {
+        u32 attr = ~0u;
+        u64 tex0 = ~0ull, xyoffset = ~0ull;
+        float ofx, ofy, tw, th;
+    } su;
+    if (su.attr != attr || su.tex0 != c.tex0 || su.xyoffset != c.xyoffset) [[unlikely]] {
+        su.attr = attr, su.tex0 = c.tex0, su.xyoffset = c.xyoffset;
+        su.ofx = static_cast<float>(c.xyoffset & 0xFFFFu), su.ofy = static_cast<float>((c.xyoffset >> 32) & 0xFFFFu);
+        su.tw = static_cast<float>(1u << std::min<u32>(static_cast<u32>(c.tex0 >> 26) & 0xFu, 10u)), su.th = static_cast<float>(1u << std::min<u32>(static_cast<u32>(c.tex0 >> 30) & 0xFu, 10u));
+    }
     const bool tme = attr & 0x10u, fst = attr & 0x100u, iip = attr & 0x8u;
-    const float ofx = static_cast<float>(c.xyoffset & 0xFFFFu), ofy = static_cast<float>((c.xyoffset >> 32) & 0xFFFFu);
-    const float tw = static_cast<float>(1u << std::min<u32>(static_cast<u32>(c.tex0 >> 26) & 0xFu, 10u)), th = static_cast<float>(1u << std::min<u32>(static_cast<u32>(c.tex0 >> 30) & 0xFu, 10u));
+    const float ofx = su.ofx, ofy = su.ofy, tw = su.tw, th = su.th;
     const u32 cls = prim == 6 ? 1u : prim >= 3 ? 0u : 2u;
     const u32 vpp = cls == 0 ? 3u : 6u;
-    if (!g_bv.empty() && (g_bvpp != vpp || g_bsprite != (cls == 1) || g_bv.size() >= 180000)) flush_batch();
+    if (!g_bv.empty() && (g_bvpp != vpp || g_bsprite != (cls == 1) || g_bv.size() >= 180000)) [[unlikely]] flush_batch();
     g_bvpp = vpp, g_bsprite = cls == 1;
     const auto px = [&](const QueuedVertex &v) { return (static_cast<float>(v.x) - ofx) / 16.0f; };
     const auto py = [&](const QueuedVertex &v) { return (static_cast<float>(v.y) - ofy) / 16.0f; };
@@ -1984,11 +2154,22 @@ void draw_prim() {
         const QueuedVertex *v = g_q;
         const float x0 = px(v[0]), y0 = py(v[0]), x1 = px(v[1]), y1 = py(v[1]), x2 = px(v[2]), y2 = py(v[2]);
         if ((x1 - x0) * (y2 - y0) - (x2 - x0) * (y1 - y0) == 0.0f) return;
-        for (int i = 0; i < 3; ++i) {
-            const float s = ts(v[i]), t = tt(v[i]), q = tq(v[i]);
-            add_vertex(px(v[i]), py(v[i]), v[i].z, s, t, q, iip ? v[i].rgba : v[2].rgba, v[i].f);
-            if (tme) bbox_uv(s, t, q);
+        GpuVertex *o = g_bv.grow(3);
+        const u32 flat = v[2].rgba;
+        if (!tme) {
+            o[0] = GpuVertex{x0, y0, v[0].z, 0.0f, 0.0f, 1.0f, iip ? v[0].rgba : flat, v[0].f};
+            o[1] = GpuVertex{x1, y1, v[1].z, 0.0f, 0.0f, 1.0f, iip ? v[1].rgba : flat, v[1].f};
+            o[2] = GpuVertex{x2, y2, v[2].z, 0.0f, 0.0f, 1.0f, flat, v[2].f};
+        } else if (fst) {
+            o[0] = GpuVertex{x0, y0, v[0].z, static_cast<float>(v[0].u) / 16.0f, static_cast<float>(v[0].v) / 16.0f, 1.0f, iip ? v[0].rgba : flat, v[0].f};
+            o[1] = GpuVertex{x1, y1, v[1].z, static_cast<float>(v[1].u) / 16.0f, static_cast<float>(v[1].v) / 16.0f, 1.0f, iip ? v[1].rgba : flat, v[1].f};
+            o[2] = GpuVertex{x2, y2, v[2].z, static_cast<float>(v[2].u) / 16.0f, static_cast<float>(v[2].v) / 16.0f, 1.0f, flat, v[2].f};
+        } else {
+            o[0] = GpuVertex{x0, y0, v[0].z, v[0].s * tw, v[0].t * th, v[0].q, iip ? v[0].rgba : flat, v[0].f};
+            o[1] = GpuVertex{x1, y1, v[1].z, v[1].s * tw, v[1].t * th, v[1].q, iip ? v[1].rgba : flat, v[1].f};
+            o[2] = GpuVertex{x2, y2, v[2].z, v[2].s * tw, v[2].t * th, v[2].q, flat, v[2].f};
         }
+        g_bounds_done = false, g_vbounds_done = !tme;
         ++g_bprims;
         return;
     }
@@ -2307,7 +2488,8 @@ PrivRegs g_regs{};
 bool g_have_regs = false;
 u64 g_presented = 0;
 LARGE_INTEGER g_freq{};
-double g_busy_ms = 0.0;
+double g_busy_ms = 0.0, g_xsync_ms = 0.0;
+double g_busy_part[4] = {};  // GIF data, downloads, vertical blank, picture
 
 struct Shown {
     bool ok = false;
@@ -2426,7 +2608,8 @@ void print_stats(const char *when) {
                  u(g_lines), u(g_points), g_targets.size(), g_textures.size());
     std::fprintf(stderr, "[native]   ms a frame: all %.2f", g_busy_ms / static_cast<double>(std::max<u64>(g_frame, 1)));
     for (int i = 0; i < kTimes; ++i) std::fprintf(stderr, ", %s %.2f", kTimeNames[i], g_time[i] / static_cast<double>(std::max<u64>(g_frame, 1)));
-    std::fprintf(stderr, " (batches hold the read backs, loads and textures they start)\n");
+    const double fr = static_cast<double>(std::max<u64>(g_frame, 1));
+    std::fprintf(stderr, " (batches hold the read backs, loads and textures they start) | GIF data %.2f, downloads %.2f, vertical blank %.2f, picture %.2f, card after the frame %.2f | a frame: %.0f primitives in %.0f batches\n", g_busy_part[0] / fr, g_busy_part[1] / fr, g_busy_part[2] / fr, g_busy_part[3] / fr, g_xsync_ms / fr, static_cast<double>(g_seen_prims) / fr, static_cast<double>(g_seen_batches) / fr);
     if (std::strcmp(when, "at")) {
         std::vector<std::pair<u32, std::pair<u64, u64>>> use(g_blend_use.begin(), g_blend_use.end());
         std::sort(use.begin(), use.end(), [](const auto &x, const auto &y) { return x.second.second > y.second.second; });
@@ -2443,11 +2626,13 @@ void print_stats(const char *when) {
 // ---------------------------------------------------------------------------------------------------------------- the renderer's calls
 struct Busy {
     LARGE_INTEGER t0;
-    Busy() { QueryPerformanceCounter(&t0); }
+    int part;
+    explicit Busy(int p = 0) : part(p) { QueryPerformanceCounter(&t0); }
     ~Busy() {
         LARGE_INTEGER t1;
         QueryPerformanceCounter(&t1);
-        g_busy_ms += static_cast<double>(t1.QuadPart - t0.QuadPart) * 1000.0 / static_cast<double>(g_freq.QuadPart);
+        const double ms = static_cast<double>(t1.QuadPart - t0.QuadPart) * 1000.0 / static_cast<double>(g_freq.QuadPart);
+        g_busy_ms += ms, g_busy_part[part] += ms;
     }
 };
 
@@ -2485,7 +2670,7 @@ void b_gif_reset() {
 void b_reset(bool power_on) {
     flush_batch();
     if (power_on) {
-        for (auto &t : g_targets) t->have = t->dirty = 0, std::memset(t->gone, 0, sizeof t->gone);
+        for (auto &t : g_targets) t->have = t->dirty = 0, t->stamp = ++g_stamp, std::memset(t->gone, 0, sizeof t->gone);
         std::memset(g_mem, 0, kMemorySize);
         touch_bytes(0, kMemorySize);
         R = Regs{};
@@ -2502,10 +2687,28 @@ void b_reset(bool power_on) {
 }
 
 void b_vsync(const PrivRegs &regs) {
-    Busy busy;
+    Busy busy(2);
     flush_batch();
     g_regs = regs, g_have_regs = true;
     present();
+    g_ctx->Flush();  // the card starts on the frame now, not at the next read back
+    static const bool xsync = !os::env("PS2_NATIVE_XSYNC").empty();  // measurement: how long the card still needs for the frame
+    if (xsync) {
+        static ID3D11Query *q = nullptr;
+        if (!q) {
+            const D3D11_QUERY_DESC d{D3D11_QUERY_EVENT, 0};
+            g_dev->CreateQuery(&d, &q);
+        }
+        if (q) {
+            LARGE_INTEGER a, b2;
+            QueryPerformanceCounter(&a);
+            g_ctx->End(q);
+            BOOL done = FALSE;
+            while (g_ctx->GetData(q, &done, sizeof done, 0) != S_OK || !done) {}
+            QueryPerformanceCounter(&b2);
+            g_xsync_ms += static_cast<double>(b2.QuadPart - a.QuadPart) * 1000.0 / static_cast<double>(g_freq.QuadPart);
+        }
+    }
     ++g_frame;
     age_textures();
     // a buffer nothing drew into for a while gives its memory back
@@ -2523,7 +2726,7 @@ void b_vsync(const PrivRegs &regs) {
 }
 
 void b_read_image(u8 *data, u32 qwords) {
-    Busy busy;
+    Busy busy(1);
     read_image(data, qwords);
 }
 
@@ -2533,7 +2736,7 @@ bool b_trip_read(u32, u8 *, u32) { return false; }
 void b_transfer_registers(u64 &buf, u64 &pos, u64 &reg) { buf = R.bitbltbuf, pos = R.trxpos, reg = R.trxreg; }
 
 bool b_picture(std::vector<u32> &rgba, u32 &width, u32 &height) {
-    Busy busy;
+    Busy busy(3);
     return picture(rgba, width, height);
 }
 
@@ -2582,7 +2785,7 @@ void b_wait_idle() {
 
 void b_load(const State &state, const u8 *mem, const Extras &extras) {
     reset_batch();
-    for (auto &t : g_targets) t->have = t->dirty = 0, std::memset(t->gone, 0, sizeof t->gone);
+    for (auto &t : g_targets) t->have = t->dirty = 0, t->stamp = ++g_stamp, std::memset(t->gone, 0, sizeof t->gone);
     if (mem != g_mem) std::memcpy(g_mem, mem, kMemorySize);
     touch_bytes(0, kMemorySize);
     R.prim = state.prim, R.prmode = state.prmode, R.prmodecont = state.prmodecont, R.rgbaq = state.rgbaq, R.st = state.st, R.uv = state.uv, R.fog = state.fog;
