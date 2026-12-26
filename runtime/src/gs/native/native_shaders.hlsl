@@ -203,6 +203,8 @@ PSOut ps_main(VSOut i) {
     if (f_blend == 1) rgb = min((c.rgb * factor) >> 7, 255);
     else if (f_blend == 2) rgb = min(c.rgb + ((c.rgb * factor) >> 7), 255);
     else if (f_blend == 3) rgb = max(c.rgb - ((c.rgb * factor) >> 7), 0);
+    else if (f_blend == 7) rgb = min((c.rgb * factor) >> 7, 255);            // Cs*f, the part up to 255
+    else if (f_blend == 8) rgb = max(((c.rgb * factor) >> 7) - 255, 0);     // and what is over it
     else if (f_blend == 5) {
         // the destination is read from a copy: the GS's own sum
         int4 d = int4(Dst.Load(int3(ip, 0)) * 255.0 + 0.5);
@@ -246,6 +248,11 @@ PSOut ps_main(VSOut i) {
     o.c0 = float4(float3(rgb), float(oa)) / 255.0;
     if (f_blend == 4) o.c0.rgb = float3(f1, f1, f1);
     o.c1 = float4(f1, f1, f1, f1);
+    if (f_blend == 6) {
+        // a factor over 1, first step: the destination times what the factor has over 1
+        float g = float(factor - 128) / 128.0;
+        o.c1 = float4(g, g, g, g);
+    }
     float z = min(floor(i.pos.z * 4294967296.0), f_zmax);
     o.depth = z / 4294967296.0;
     return o;

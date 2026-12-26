@@ -16,6 +16,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <map>
 #include <memory>
 #include <string>
 #include <unordered_map>
@@ -53,6 +54,11 @@ struct Options {
     bool moves = true;       // PS2_NATIVE_MOVES=0: rows never go from one buffer to another on the card, always through graphics memory
     bool shuffle = true;     // PS2_NATIVE_SHUFFLE=0: the channel shuffle goes the general way, through graphics memory
     bool fast_down = true;   // PS2_NATIVE_DOWNLOAD=0: a download goes through graphics memory, not straight from the card's copy
+    // Small batches (PS2_NATIVE_SW_PRIMS) that blend with the destination's alpha or a factor over 1 are drawn exactly, one primitive
+    // at a time from a copy, only in the narrow buffers (the wake maps, which feed on themselves from frame to frame, so that a
+    // rounding grows). PS2_NATIVE_EXACT_SMALL=1: in every buffer, as Stage 1 did (135 batches a frame more in the race).
+    bool exact_small = false;
+    bool over3 = true;       // PS2_NATIVE_OVER3=0: a blend factor over 1 is done from a copy of the buffer, not in three steps on the card
     bool pages = true;       // PS2_NATIVE_PAGES=0: a row another buffer takes a part of is written back whole, not kept page by page
     bool stats = false;      // PS2_NATIVE_STATS=1: the counters every 600 frames and at the end
 } g_opt;
@@ -72,6 +78,8 @@ void read_options() {
     g_opt.moves = flag("PS2_NATIVE_MOVES", true);
     g_opt.shuffle = flag("PS2_NATIVE_SHUFFLE", true);
     g_opt.pages = flag("PS2_NATIVE_PAGES", true);
+    g_opt.over3 = flag("PS2_NATIVE_OVER3", true);
+    g_opt.exact_small = flag("PS2_NATIVE_EXACT_SMALL", false);
     g_opt.fast_down = flag("PS2_NATIVE_DOWNLOAD", true);
     g_xskip = std::atoi(os::env("PS2_NATIVE_XSKIP").c_str());
     if (const std::string v = os::env("PS2_NATIVE_SW_PRIMS"); !v.empty()) g_opt.sw_prims = static_cast<u32>(std::atoi(v.c_str()));
@@ -1600,6 +1608,7 @@ u32 upload_vertices() {
 }
 
 // How ALPHA goes onto the card's own blending, where it can. C is As or FIX here: the factor is the pixel shader's second colour.
+std::map<u32, std::pair<u64, u64>> g_sw_where;  // PS2_NATIVE_STATS: the batches blended from a copy, by buffer
 struct HwBlend {
     u32 mode;  // what the shader puts out: 0 Cs, 1 Cs*f, 2 Cs*(1+f), 3 Cs*(1-f), 4 f
     D3D11_BLEND src, dst;
@@ -1868,7 +1877,7 @@ void draw_batch() {
                 if (framekind == 0 && ba == 0 && bb == 2 && bd == 1) hb = {0, D3D11_BLEND_DEST_ALPHA, D3D11_BLEND_ONE, D3D11_BLEND_OP_ADD}, two = true;
                 else if (framekind == 0 && ba == 2 && bb == 0 && bd == 1) hb = {0, D3D11_BLEND_DEST_ALPHA, D3D11_BLEND_ONE, D3D11_BLEND_OP_REV_SUBTRACT}, two = true;
                 else need_dst = true;
-                if (two && g_bprims <= g_opt.sw_prims) need_dst = true, two = false;  // few enough to do it exactly, one by one
+                if (two && g_bprims <= g_opt.sw_prims && (fbw <= 4 || g_opt.exact_small)) need_dst = true, two = false;  // few enough to do it exactly, one by one
             } else if (!hw_blend(ba, bb, bd, hb)) need_dst = true;
             else if (hb.mode == 2 && hb.op != D3D11_BLEND_OP_ADD) need_dst = true;  // Cs*(1+f) would be cut to 255 before Cd*f is taken off
         }
@@ -1908,8 +1917,8 @@ void draw_batch() {
             const bool tcc = (c.tex0 >> 34) & 1u;
             bound = !tme || !tcc ? av : tfx == 0 ? std::min(255u, (at * av) >> 7) : tfx == 2 ? std::min(255u, at + av) : at;
         }
-        if (limited && bound > 128) {
-            if (g_bprims <= g_opt.sw_prims) need_dst = true;
+        if (limited && bound > 128 && g_xskip != 3) {
+            if (g_bprims <= g_opt.sw_prims && (fbw <= 4 || g_opt.exact_small)) need_dst = true;
             else over = true, g_n.over_batches++;
         }
     }
@@ -2010,6 +2019,10 @@ void draw_batch() {
                         ((bc == 2 && abe ? fix : 0u) << 24);
         auto &e = g_blend_use[key];
         e.first++, e.second += g_bprims;
+        if (need_dst) {
+            auto &w = g_sw_where[(fbp << 8) | fbw | (g_bprims <= g_opt.sw_prims ? 0x80000000u : 0u)];
+            w.first++, w.second += static_cast<u64>(x1 - x0) * static_cast<u64>(y1 - y0);
+        }
     }
     const u32 first = upload_vertices();
     const u32 count = static_cast<u32>(g_bv.size());
@@ -2064,6 +2077,28 @@ void draw_batch() {
             set_ps_const(pc);
             bind_draw(rtv, dsv, size_of->w, size_of->h, sc, tex.srv, nullptr, blend_state(true, hb.src, hb.dst, hb.op, ps.cmask), ds);
             g_ctx->Draw(count, first);
+            if (g_opt.over3 && ba == 0 && bb == 1 && bd == 1 && bc != 1) {
+                // (Cs - Cd)*f + Cd with f = 1 + g over 1 is Cs*f - Cd*g. The card does that in three steps without reading the buffer:
+                // Cd*g, then Cs*f as far as 255 minus that, then the rest of Cs*f on top. Each step ends in 0..255 exactly where the
+                // GS's sum does. (Primitives of this batch that lie over each other take the steps together, not one after the other.)
+                ID3D11DepthStencilState *test_only = tz ? depth_state(static_cast<int>(ztst), false) : g_ds_off;
+                pc.flags = flags | 16384u;
+                pc.blend = 6;
+                set_ps_const(pc);
+                bind_draw(rtv, dsv, size_of->w, size_of->h, sc, tex.srv, nullptr, blend_state(true, D3D11_BLEND_ZERO, D3D11_BLEND_SRC1_COLOR, D3D11_BLEND_OP_ADD, ps.cmask & 7), test_only);
+                g_ctx->Draw(count, first);
+                pc.blend = 7;
+                set_ps_const(pc);
+                bind_draw(rtv, dsv, size_of->w, size_of->h, sc, tex.srv, nullptr, blend_state(true, D3D11_BLEND_ONE, D3D11_BLEND_ONE, D3D11_BLEND_OP_SUBTRACT, ps.cmask & 7), test_only);
+                g_ctx->Draw(count, first);
+                pc.blend = 8;
+                set_ps_const(pc);
+                bind_draw(rtv, dsv, size_of->w, size_of->h, sc, tex.srv, nullptr, blend_state(true, D3D11_BLEND_ONE, D3D11_BLEND_ONE, D3D11_BLEND_OP_ADD, ps.cmask), ds);
+                g_ctx->Draw(count, first);
+                g_n.draws += 4, g_n.over3++;
+                pc.flags = flags;
+                continue;
+            }
             pc.flags = flags | 16384u;
             pc.blend = 5;
             pc.fbmask = (mask | ps.mask_more) | ~bits_used;
@@ -2611,6 +2646,9 @@ void print_stats(const char *when) {
     const double fr = static_cast<double>(std::max<u64>(g_frame, 1));
     std::fprintf(stderr, " (batches hold the read backs, loads and textures they start) | GIF data %.2f, downloads %.2f, vertical blank %.2f, picture %.2f, card after the frame %.2f | a frame: %.0f primitives in %.0f batches\n", g_busy_part[0] / fr, g_busy_part[1] / fr, g_busy_part[2] / fr, g_busy_part[3] / fr, g_xsync_ms / fr, static_cast<double>(g_seen_prims) / fr, static_cast<double>(g_seen_batches) / fr);
     if (std::strcmp(when, "at")) {
+        for (const auto &e : g_sw_where)
+            std::fprintf(stderr, "[native]   from a copy, %s: buffer %X bw %u: %llu batches, %llu pixels of bounding boxes\n", e.first >> 31 ? "one by one" : "whole batch", (e.first >> 8) & 0x3FFFu, e.first & 0xFFu,
+                         u(e.second.first), u(e.second.second));
         std::vector<std::pair<u32, std::pair<u64, u64>>> use(g_blend_use.begin(), g_blend_use.end());
         std::sort(use.begin(), use.end(), [](const auto &x, const auto &y) { return x.second.second > y.second.second; });
         for (const auto &e : use) {
