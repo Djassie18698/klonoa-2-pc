@@ -1167,9 +1167,11 @@ void image_data(const u8 *data, std::size_t bytes) {
     }
     const u32 bits = psm_bits(psm);
     const u32 y_first = g_xfer.y;
+    const u32 per_row8 = std::max<u32>(1, bw >> 1);
     const auto pixel = [&](u32 v) {
         const u32 x = (dx + g_xfer.x) & 0x7FFu, y = (dy + g_xfer.y) & 0x7FFu;
         if (psm == PSMCT32) put32(addr(kC32, bp, bw, x, y), v);
+        else if (psm == PSMT8) g_mem[(bp * 256 + ((x >> 7) + (y >> 6) * per_row8) * 8192 + g_off8[(y & 63) * 128 + (x & 127)]) & kMemMask] = static_cast<u8>(v);
         else write_pixel(psm, bp, bw, x, y, v);
         if (++g_xfer.x >= w) {
             g_xfer.x = 0;
@@ -1972,6 +1974,15 @@ struct ClutKey {
     u32 cbp = ~0u, bits = ~0u, texclut = ~0u, checked = 0;
 } g_clut_key;
 
+// The colour tables the game loads over and over (its textures are re-uploaded into three slots, each with its own table): what the
+// chip's table was after each load, by where it was loaded from, good while those bytes and the table before are the same.
+struct ClutKept {
+    u32 checked = 0;
+    u64 before = 0, after = 0;
+    u32 clut[512];
+};
+std::unordered_map<u64, ClutKept> g_clut_kept;
+
 void tex0_clut(u64 tex0) {
     const u32 cld = static_cast<u32>(tex0 >> 61) & 7u;
     if (cld == 0) return;
@@ -1998,7 +2009,28 @@ void tex0_clut(u64 tex0) {
     const u64 before = g_clut_hash;
     u32 old[512];
     std::memcpy(old, g_clut, sizeof old);
-    load_clut(tex0);
+    {
+        const u64 key = cbp | (static_cast<u64>(bits) << 14) | (static_cast<u64>(texclut) << 32);
+        ClutKept &kept = g_clut_kept[key];
+        bool good = kept.checked && kept.before == before && texclut == 0;
+        if (good) {
+            for (const auto &t : g_targets)
+                if (t->dirty && (rows_touching(*t, cbp * 256, cbp * 256 + 8192) & t->dirty)) good = false;
+            for (u32 k = 0; k < 32 && good; ++k) good = g_block_gen[(cbp + k) & 16383] <= kept.checked;
+        }
+        if (good) {
+            std::memcpy(g_clut, kept.clut, sizeof g_clut);
+            g_clut_hash = kept.after;
+            if (cld == 2 || cld == 4) g_clut_cbp[0] = cbp;
+            if (cld == 3 || cld == 5) g_clut_cbp[1] = cbp;
+            kept.checked = g_gen;
+        } else {
+            load_clut(tex0);
+            kept.checked = g_gen, kept.before = before, kept.after = g_clut_hash;
+            std::memcpy(kept.clut, g_clut, sizeof g_clut);
+            if (g_clut_kept.size() > 4096) g_clut_kept.clear();
+        }
+    }
     if (g_clut_hash != before) {
         // the batch so far was made with the colours before
         if (!g_bv.empty()) {
