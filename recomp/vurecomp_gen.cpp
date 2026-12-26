@@ -506,6 +506,7 @@ Lower lower(std::uint32_t w, std::uint32_t pc, std::uint32_t code_mask = kMask, 
         case 0x43: c = std::format("r.r = (r.r ^ r.vf[{}].w[{}]) & 0x7FFFFFu; ", fs, fsf); break;
         case 0x64:
             if (ft) l.writes = static_cast<int>(ft);
+            c = "fl.sync_p(r); ";
             if (ft) for (int i = 0; i < 4; ++i) if (lane(dest, i)) c += std::format("r.vf[{}].w[{}] = r.p; ", ft, i); break;
         // Match the interpreter's lower(): VU0 has no TOP and reads ITOP from
         // VIF0; the no-argument helpers expose VU1's latched values.
@@ -516,7 +517,8 @@ Lower lower(std::uint32_t w, std::uint32_t pc, std::uint32_t code_mask = kMask, 
             c = std::format("packet = {{r.vi[{}], fl.t, start_pc}}; ", is);
             break;
         case 0x70: case 0x71: case 0x72: case 0x73: case 0x74: case 0x75: case 0x76: case 0x78: case 0x79: case 0x7A: case 0x7C: case 0x7D: case 0x7E:
-            c = std::format("efu(r, {}u, {}u, {}u); ", index, fs, fsf);
+            // the result is in P when the latency is over (FlagPipe::end_p): an MFP before that reads the one before
+            c = std::format("{{ const std::uint32_t pb = fl.begin_p(r); efu(r, {}u, {}u, {}u); fl.end_p(r, pb, {}u); }} ", index, fs, fsf, ps2::vu::p_unit_latency(w, 0));
             break;
         case 0x7B: break;
         default: l.supported = false; break;
@@ -1739,6 +1741,12 @@ std::string generate_as(const Program &p0, std::string &name, const std::vector<
         replace_all(o, "r.tpc = ", "fl.flush_q(r); r.tpc = ");
         replace_all(o, "vu::give_up(", "fl.flush_q(r); vu::give_up(");
     }
+    if (o.find("fl.end_p(") != std::string::npos) {
+        // a result still in the EFU is in P when the program is left
+        replace_all(o, "vu::interpret(", "fl.flush_p(r); vu::interpret(");
+        replace_all(o, "r.tpc = ", "fl.flush_p(r); r.tpc = ");
+        replace_all(o, "vu::give_up(", "fl.flush_p(r); vu::give_up(");
+    }
     if (p.unit == 0) {
         replace_all(o, "store_at(", "qword(mem, ");
         replace_all(o, "qword(mem,", "qword<255u>(mem,");
@@ -1824,7 +1832,8 @@ namespace ps2::vurecomp {
 //     (PR #328). The limit is 4000000 cycles.
 // 37: VU0 programs that call subroutines in their own code (BAL, JR back) are compiled, the divide unit included.
 // 38: a VU1 program the generator refused is tried again with the calls (BAL) and returns (JR) in its own code kept in one function.
-const char *const kGeneratorVersion = "vurecomp 38";
+// 39: the result of the EFU reaches P when its latency is over; an MFP before that reads the one before.
+const char *const kGeneratorVersion = "vurecomp 39";
 
 // The key a program is built and found under, worked out from its code: VU0 keeps program_key (the address counts), VU1 has program_key_moved
 // (the same code at any address is one program). A recording of the old kind (VU1, its name holds a key that counted the address) is a

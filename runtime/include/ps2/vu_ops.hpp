@@ -1351,6 +1351,11 @@ struct FlagPipe {
     std::uint32_t q_value = 0, q_ready = 0;
     bool q_pending = false;
     std::uint32_t p_ready = 0;  // the cycle a WAITP or the next EFU instruction may issue at (issue_cycle)
+    // The result of the EFU reaches P only when its latency is over: an MFP before that reads the result of the instruction before (as
+    // the divider's quotient). Programs laid out by Sony's VCL rely on it: they start the next ELENG one cycle before the MFP that fetches
+    // the last one. The next EFU instruction issues one cycle before the result is due (p_ready) and moves it into P.
+    std::uint32_t p_value = 0, p_visible = 0;
+    bool p_pending = false;
     std::uint8_t vf_rem[128] = {};  // remaining cycles (0..4) until each VF lane is ready across a JR/JALR pipe hop
     std::uint8_t vi_rem[16] = {};   // remaining cycles (0..4) until each VI load is ready across a JR/JALR pipe hop
 
@@ -1366,6 +1371,24 @@ struct FlagPipe {
     }
     PS2_VU_INLINE void sync_q(Vu0Regs &r) {
         if (q_pending && t >= q_ready) flush_q(r);
+    }
+    PS2_VU_INLINE std::uint32_t begin_p(Vu0Regs &r) {
+        flush_p(r);
+        return r.p;
+    }
+    PS2_VU_INLINE void end_p(Vu0Regs &r, std::uint32_t before, std::uint32_t latency) {
+        p_value = r.p;
+        r.p = before;
+        p_visible = t + latency;
+        p_pending = true;
+    }
+    PS2_VU_INLINE void sync_p(Vu0Regs &r) {
+        if (p_pending && t >= p_visible) flush_p(r);
+    }
+    PS2_VU_INLINE void flush_p(Vu0Regs &r) {
+        if (!p_pending) return;
+        r.p = p_value;
+        p_pending = false;
     }
     PS2_VU_INLINE void flush_q(Vu0Regs &r) {
         if (!q_pending) return;
