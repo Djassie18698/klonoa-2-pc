@@ -96,13 +96,17 @@ struct VSOut {
     nointerpolation float3 st0 : STQ0;
     nointerpolation float3 st1 : STQ1;
     nointerpolation float3 st2 : STQ2;
-    nointerpolation uint3 rgba : RGBA;
+    nointerpolation float4 ca : COLA;    // the first corner's colour, and what the others have over it (whole numbers)
+    nointerpolation float4 cb : COLB;
+    nointerpolation float4 cc : COLC;
+    nointerpolation float3 fog : FOG;    // the same of the fog
     nointerpolation uint3 zz : ZZZ;
-    nointerpolation uint3 fog : FOG;
 #ifdef ORDERED
     nointerpolation uint batch : BATCH;
 #endif
 };
+
+int4 bytes(uint v) { return int4(v & 255, (v >> 8) & 255, (v >> 16) & 255, v >> 24); }
 
 VSOut vs_main(uint id : SV_VertexID) {
     VSOut o;
@@ -116,9 +120,11 @@ VSOut vs_main(uint id : SV_VertexID) {
     o.p01 = asfloat(uint4(a0.xy, b0.xy));
     o.p2i = float3(asfloat(c0.xy), asfloat((a1.w >> 16) | (b1.w & 0xFFFF0000u)));
     o.st0 = asfloat(uint3(a0.w, a1.xy)), o.st1 = asfloat(uint3(b0.w, b1.xy)), o.st2 = asfloat(uint3(c0.w, c1.xy));
-    o.rgba = uint3(a1.z, b1.z, c1.z);
+    int4 col = bytes(a1.z);
+    o.ca = float4(col), o.cb = float4(bytes(b1.z) - col), o.cc = float4(bytes(c1.z) - col);
     o.zz = uint3(a0.z, b0.z, c0.z);
-    o.fog = uint3(a1.w, b1.w, c1.w) & 255;
+    int f0 = int(a1.w & 255);
+    o.fog = float3(f0, int(b1.w & 255) - f0, int(c1.w & 255) - f0);
     float2 pos = k == 0 ? o.p01.xy : k == 1 ? o.p01.zw : o.p2i.xy;
     // a GS pixel centre is a whole number, Direct3D's is half a pixel further. At a larger scale a GS pixel is a block of the card's
     // pixels and the first of them stands at the GS pixel's place: what covered a GS pixel covers its whole block.
@@ -143,7 +149,6 @@ struct Attr {
     int4 col;
     int fog;
 };
-int4 bytes(uint v) { return int4(v & 255, (v >> 8) & 255, (v >> 16) & 255, v >> 24); }
 // a / b rounded as the processor does it (Direct3D lets the card be one step off): the remainder, worked out without loss, mends it
 precise float2 div_exact(float2 a, float b) {
     precise float2 q = a / b;
@@ -180,16 +185,14 @@ Attr attributes(VSOut i, float2 p, float3 w) {
         precise float2 t = float2(div_exact(n.xx, d.x).x, div_exact(n.yy, d.y).x);
         precise float2 st = sfrom + (sto - sfrom) * t;
         o.stq = float3(st, i.st0.z);
-        o.col = bytes(i.rgba.x);
+        o.col = int4(i.ca);
         o.fog = int(i.fog.x);
         return o;
     }
     float w0 = w.x, w1 = w.y, w2 = w.z;
     precise float3 stq = i.st0 * w0 + i.st1 * w1 + i.st2 * w2;
-    float4 ca = float4(bytes(i.rgba.x)), cb = float4(bytes(i.rgba.y)), cc = float4(bytes(i.rgba.z));
-    precise float4 col = ca + (cb - ca) * w1 + (cc - ca) * w2;
-    float3 f = float3(i.fog);
-    precise float fog = f.x + (f.y - f.x) * w1 + (f.z - f.x) * w2;
+    precise float4 col = i.ca + i.cb * w1 + i.cc * w2;
+    precise float fog = i.fog.x + i.fog.y * w1 + i.fog.z * w2;
     o.stq = stq;
     o.col = int4(col);
     o.fog = int(fog);
@@ -204,6 +207,13 @@ uint depth_at(VSOut i, float3 w) {
     bool2 below = bool2(i.zz.y < z0, i.zz.z < z0);
     uint2 d = uint2(below.x ? z0 - i.zz.y : i.zz.y - z0, below.y ? z0 - i.zz.z : i.zz.z - z0);
     float2 sign = float2(below.x ? -1.0 : 1.0, below.y ? -1.0 : 1.0);
+    // Plain floats first: what they give is off by less than `off`, and where no whole number lies that near, the fraction is cut off right.
+    precise float2 part2 = float2(d) * sign * w.yz;
+    precise float guess = part2.x + part2.y;
+    float under = floor(guess), off = (abs(part2.x) + abs(part2.y)) * (1.0 / 2097152.0) + 1.0 / 1048576.0;
+    precise float over = guess - under;
+    float near = float(z0) + under;
+    [branch] if (over > off && over < 1.0 - off && near >= 0.0 && near < 4294900000.0) return z0 + uint(int(under));
     float4 v = float4(float2(d >> 16) * sign, float2(d & 0xFFFF) * sign), ww = w.yzyz;
     precise float4 pr = v * ww;
     precise float4 c = ww * 4097.0;
@@ -249,52 +259,74 @@ struct PSOut {
 #endif
 };
 
-int wrap_coord(int v, int size, uint mode, int lo, int hi) {
-    if (mode == 0) return v & (size - 1);
-    if (mode == 1) return clamp(v, 0, size - 1);
-    if (mode == 2) return clamp(v, lo, hi);
-    return (v & lo) | hi;
+// Texels are kept as two words of two channels each (red and blue, green and alpha): weighing two channels takes one multiplication.
+uint2 halves(uint v) { return uint2(v & 0xFF00FF, (v >> 8) & 0xFF00FF); }
+uint2 weigh(uint2 a, uint2 b, uint g) { return ((a * (16 - g) + b * g) >> 4) & 0xFF00FF; }
+
+// the two columns (or rows) of a sample as the wrap mode has them; ts: the card's pixels to a texel, whose place inside the texel stays
+int2 wrap_pair(int2 v, int bits, uint mode, int lo, int hi, int ts) {
+    int2 sub = int2(0, 0);
+    if (ts > 1) {
+        int2 g = int2(floor(float2(v) / float(ts)));
+        sub = v - g * ts;
+        v = g;
+    }
+    int top = (1 << bits) - 1;
+    [branch] if (mode == 0) v = v & top;
+    else if (mode == 1) v = clamp(v, 0, top);
+    else if (mode == 2) v = clamp(v, lo, hi);
+    else v = (v & lo) | hi;
+    return v * ts + sub;
 }
 
-// p: a texel; of a buffer at a larger scale, one of the card's pixels (the GS texel it belongs to is wrapped, its place inside stays).
-uint4 texel(int2 p, int level) {
-    int tw = max(f_tw - level, 0), th = max(f_th - level, 0);
-    int2 sub = int2(0, 0);
-    if (f_texscale > 1) {
-        int2 g = int2(floor(float2(p) / float(f_texscale)));
-        sub = p - g * f_texscale;
-        p = g;
-    }
-    p.x = wrap_coord(p.x, 1 << tw, f_wms, f_region.x >> level, f_region.y >> level);
-    p.y = wrap_coord(p.y, 1 << th, f_wmt, f_region.z >> level, f_region.w >> level);
-    p = p * f_texscale + sub;
+#ifndef ORDERED
+uint texel(int2 p, int level) {
     bool aem = (f_flags & 512) != 0;
+    if (f_texkind >= 4) {
+        // a depth buffer read as a texture: its number, byte by byte
+        uint z = uint(min(Tex.Load(int3(p, 0)).r * 4294967296.0, 4294967040.0));
+        if (f_texkind == 5) z = (z & 0xFFFFFF) | (((aem && (z & 0xFFFFFF) == 0) ? 0 : f_ta0) << 24);
+        return z;
+    }
+#else
+uint buffer_texel(int2 p) {  // of a buffer the game drew
+    const int level = 0;
+    bool aem = (f_flags & 512) != 0;
+#endif
+    uint4 c = uint4(Tex.Load(int3(p, level)) * 255.0 + 0.5);
+    uint rgb = c.r | (c.g << 8) | (c.b << 16);
+    if (f_texkind == 2) c.a = (aem && rgb == 0) ? 0 : f_ta0;
+    else if (f_texkind == 3) c.a = c.a >= 128 ? f_ta1 : ((aem && rgb == 0) ? 0 : f_ta0);
+    return rgb | (c.a << 24);
+}
+
+// The texels in columns x.x, x.y and rows y.x, y.y: (x.x, y.x), (x.y, y.x), (x.x, y.y), (x.y, y.y); only the first where !four.
+uint4 texels(int2 x, int2 y, int level, bool four) {
+    x = wrap_pair(x, max(f_tw - level, 0), f_wms, f_region.x >> level, f_region.y >> level, f_texscale);
+    y = wrap_pair(y, max(f_th - level, 0), f_wmt, f_region.z >> level, f_region.w >> level, f_texscale);
+    uint4 t = uint4(0, 0, 0, 0);
 #ifdef ORDERED
-    if (f_texkind == 0) {
+    [branch] if (f_texkind == 0) {
         int w = f_texw >> level, h = f_texh >> level;
-        if (p.x < 0 || p.y < 0 || p.x >= w || p.y >= h) return uint4(0, 0, 0, 0);
         uint at = f_heap;
         if (level > 0) {
             // the levels before it: size * (1 + 1/4 + ...) = (size - size / 4^level) * 4 / 3, a whole number (only 2^n by 2^m textures have levels)
             uint size = uint(f_texw) * uint(f_texh);
             at += (size - (size >> (2 * level))) * 0xAAAAAAABu * 4;
         }
-        uint v = Heap.Load((at + uint(p.y) * uint(w) + uint(p.x)) * 4);
-        return uint4(v & 255, (v >> 8) & 255, (v >> 16) & 255, v >> 24);
+        bool2 cx = uint2(x) < uint2(w, w), cy = uint2(y) < uint2(h, h);  // (nothing outside the texture: 0)
+        uint2 row = (at + uint2(y) * uint(w)) * 4, col = uint2(x) * 4;
+        t.x = Heap.Load(row.x + col.x);
+        [branch] if (four) t.yzw = uint3(Heap.Load(row.x + col.y), Heap.Load(row.y + col.x), Heap.Load(row.y + col.y));
+        return uint4(cx.x && cy.x ? t.x : 0, cx.y && cy.x ? t.y : 0, cx.x && cy.y ? t.z : 0, cx.y && cy.y ? t.w : 0);
     }
+    t.x = buffer_texel(int2(x.x, y.x));
+    [branch] if (four) t.yzw = uint3(buffer_texel(int2(x.y, y.x)), buffer_texel(int2(x.x, y.y)), buffer_texel(int2(x.y, y.y)));
 #else
-    if (f_texkind >= 4) {
-        // a depth buffer read as a texture: its number, byte by byte
-        uint z = uint(min(Tex.Load(int3(p, 0)).r * 4294967296.0, 4294967040.0));
-        uint4 zc = uint4(z & 255, (z >> 8) & 255, (z >> 16) & 255, z >> 24);
-        if (f_texkind == 5) zc.a = (aem && (z & 0xFFFFFF) == 0) ? 0 : f_ta0;
-        return zc;
-    }
+    t.x = texel(int2(x.x, y.x), level);
+    [branch] if (four) t.yzw = uint3(texel(int2(x.y, y.x), level), texel(int2(x.x, y.y), level), texel(int2(x.y, y.y), level));
 #endif
-    uint4 c = uint4(Tex.Load(int3(p, level)) * 255.0 + 0.5);
-    if (f_texkind == 2) c.a = (aem && c.r == 0 && c.g == 0 && c.b == 0) ? 0 : f_ta0;
-    else if (f_texkind == 3) c.a = c.a >= 128 ? f_ta1 : ((aem && c.r == 0 && c.g == 0 && c.b == 0) ? 0 : f_ta0);
-    return c;
+    return t;
 }
 
 // The GS weighs the four texels in whole sixteenths and cuts the fractions off (raster.cpp, sample_with).
@@ -302,12 +334,20 @@ uint4 texel(int2 p, int level) {
 // its GS pixel's block, where the GS takes its sample, and g_duv the change from one of the card's pixels to the next (across plus down).
 static float2 g_uv0 = float2(0, 0), g_duv = float2(0, 0);
 static bool g_fine = false;
-uint4 sample_level(float2 uv, int level, bool lin) {
+uint2 sample_level(float2 uv, int level, bool lin) {
     float ts = float(f_texscale);
     float lv = 1.0 / float(1 << level);
-    if (!lin) {
+    int2 p0, g = int2(0, 0);
+    if (lin) {
+        if (g_fine) uv = (uv - g_duv * (float(f_scale - 1) * 0.5)) * lv * ts;
+        else uv = uv * lv * ts;
+        uv -= 0.5;
+        p0 = int2(floor(uv));
+        g = int2((uv - float2(p0)) * 16.0);
+    } else if (!g_fine) {
         // a 1024th of a texel on top: a coordinate that lands on a whole number must not fall to the texel before it by the card's rounding
-        if (!g_fine) return texel(int2(floor(uv * lv + 1.0 / 1024.0)) * f_texscale + f_texscale / 2, level);  // of a larger buffer: the middle of the texel's block
+        p0 = int2(floor(uv * lv + 1.0 / 1024.0)) * f_texscale + f_texscale / 2;  // of a larger buffer: the middle of the texel's block
+    } else {
         // Nearest at a larger scale. Where the texture goes texel for pixel, every pixel of the block takes the texel the GS takes for
         // the block (of a buffer: its own pixel of that texel's block), whichever part of a texel the game aims at. Elsewhere the
         // coordinate is taken as if the GS's sample stood in the middle of the block (so the picture stays where it is at 1x).
@@ -321,17 +361,12 @@ uint4 sample_level(float2 uv, int level, bool lin) {
         float2 t;
         t.x = same.x ? base.x * ts + clamp(inside.x, 0.0, ts - 1.0) : floor(mid.x * ts + 1.0 / 1024.0);
         t.y = same.y ? base.y * ts + clamp(inside.y, 0.0, ts - 1.0) : floor(mid.y * ts + 1.0 / 1024.0);
-        return texel(int2(t), level);
+        p0 = int2(t);
     }
-    if (g_fine) uv = (uv - g_duv * (float(f_scale - 1) * 0.5)) * lv * ts;
-    else uv = uv * lv * ts;
-    uv -= 0.5;
-    int2 p0 = int2(floor(uv));
-    int2 g = int2((uv - float2(p0)) * 16.0);
-    int4 c00 = int4(texel(p0, level)), c10 = int4(texel(p0 + int2(1, 0), level));
-    int4 c01 = int4(texel(p0 + int2(0, 1), level)), c11 = int4(texel(p0 + int2(1, 1), level));
-    int4 top = (c00 * (16 - g.x) + c10 * g.x) >> 4, bottom = (c01 * (16 - g.x) + c11 * g.x) >> 4;
-    return uint4((top * (16 - g.y) + bottom * g.y) >> 4);
+    uint4 t = texels(int2(p0.x, p0.x + 1), int2(p0.y, p0.y + 1), level, lin);
+    if (!lin) return halves(t.x);
+    uint2 top = weigh(halves(t.x), halves(t.y), uint(g.x)), bottom = weigh(halves(t.z), halves(t.w), uint(g.x));
+    return weigh(top, bottom, uint(g.y));
 }
 
 static const uint kLodSteps[128] = {
@@ -375,24 +410,24 @@ uint4 sample_tex(float2 uv, float q) {
         }
     }
     // one loop and not two calls: the compiler writes the sampling out at every call, and the shader took 0.7 s to compile
-    uint4 c = uint4(0, 0, 0, 0);
+    uint2 c = uint2(0, 0);
     int last = frac != 0 ? 1 : 0;
     [loop] for (int k = 0; k <= last; ++k) {
-        uint4 d = sample_level(uv, level + k, lin);
-        c = k == 0 ? d : (c * uint(16 - frac) + d * uint(frac)) >> 4;
+        uint2 d = sample_level(uv, level + k, lin);
+        c = k == 0 ? d : weigh(c, d, uint(frac));
     }
-    return c;
+    return uint4(c.x & 255, c.y & 255, c.x >> 16, c.y >> 16);
 }
 
 // The pixel before the blend: texture, fog, the alpha test (a pixel that is not to be drawn in this pass is discarded). passed: the test's
 // answer, for the passes that draw either way.
-int4 shade(VSOut i, float2 at_px, float3 w, out int2 gp, out bool passed) {
+// place: what must be known before anything is discarded, for the differences between neighbours.
+void place(VSOut i, float2 at_px, float3 w, out Attr at, out float2 uv, out float q, out int2 gp) {
     int2 ip = int2(i.pos.xy);
     gp = ip;  // the GS pixel
-    passed = true;
-    Attr at = attributes(i, at_px, w);
-    float q = at.stq.z != 0.0 ? at.stq.z : 1.0;
-    float2 uv = div_exact(at.stq.xy, q);
+    at = attributes(i, at_px, w);
+    q = at.stq.z != 0.0 ? at.stq.z : 1.0;
+    uv = f_rect != 0 && q == 1.0 ? at.stq.xy : div_exact(at.stq.xy, q);
     if (f_scale > 1) {
         gp = ip / f_scale;
         int2 k = ip - gp * f_scale;
@@ -401,12 +436,15 @@ int4 shade(VSOut i, float2 at_px, float3 w, out int2 gp, out bool passed) {
         g_uv0 = uv - dx * float(k.x) - dy * float(k.y);
         g_fine = true;
     }
+}
+int4 shade(Attr at, float2 uv, float q, out bool passed) {
+    passed = true;
     int4 c = at.col;
     if (f_flags & 1) {
         int4 t = int4(sample_tex(uv, q));
         bool tcc = (f_flags & 2) != 0;
         int a = c.a;
-        if (f_tfx == 0) {
+        [branch] if (f_tfx == 0) {
             c.rgb = min((t.rgb * c.rgb) >> 7, 255);
             c.a = tcc ? min((t.a * a) >> 7, 255) : a;
         } else if (f_tfx == 1) {
@@ -450,6 +488,8 @@ uint blend_exact(int4 c, uint4 drawu, int2 gp, uint m) {
     int3 rgb = c.rgb;
     uint abcd = f_abcd;
     if (abcd != 0xFFFFFFFF && ((f_flags & 4096) == 0 || c.a >= 128)) {
+        [branch] if (abcd == 0x44) rgb = clamp((((c.rgb - d.rgb) * c.a) >> 7) + d.rgb, (f_flags & 64) ? 0 : -65536, (f_flags & 64) ? 255 : 65535) & 255;  // the usual one
+        else {
         int cc = f_csel == 0 ? c.a : f_csel == 1 ? d.a : int(f_fix);
         uint sa = abcd & 3, sb = (abcd >> 2) & 3, sd = (abcd >> 6) & 3;
         int3 av = sa == 0 ? c.rgb : sa == 1 ? d.rgb : int3(0, 0, 0);
@@ -457,6 +497,7 @@ uint blend_exact(int4 c, uint4 drawu, int2 gp, uint m) {
         int3 dv = sd == 0 ? c.rgb : sd == 1 ? d.rgb : int3(0, 0, 0);
         rgb = (((av - bv) * cc) >> 7) + dv;
         rgb = (f_flags & 64) ? clamp(rgb, 0, 255) : (rgb & 255);
+        }
     }
     int oa = c.a & 255;
     if (f_flags & 16) oa |= 128;
@@ -487,24 +528,19 @@ void ps_ordered(VSOut i) {
     uint z = 0, old = 0;
     bool z_used = f_ztst >= 2 || f_zwrite != 0;
     if (z_used) z = min(depth_at(i, w), f_zformat == 1 ? 0xFFFFFFu : f_zformat == 2 ? 0xFFFFu : 0xFFFFFFFFu);
-#ifdef TEST_FIRST
-    if (z_used) {
-        old = RovZ[ip];
-        uint was = f_zformat == 1 ? old & 0xFFFFFF : old;
-        if (f_ztst == 2 ? z < was : f_ztst == 3 ? z <= was : false) discard;
-    }
-#endif
     int2 gp;
     bool passed;
-    int4 c = shade(i, at_px, w, gp, passed);
-    if (!passed && f_afail == 0) discard;
-#ifndef TEST_FIRST
+    Attr at;
+    float2 uv;
+    float q;
+    place(i, at_px, w, at, uv, q, gp);
     if (z_used) {
         old = RovZ[ip];
         uint was = f_zformat == 1 ? old & 0xFFFFFF : old;
         if (f_ztst == 2 ? z < was : f_ztst == 3 ? z <= was : false) discard;
     }
-#endif
+    int4 c = shade(at, uv, q, passed);
+    if (!passed && f_afail == 0) discard;
     uint m = f_fbmask;
     if (!passed && f_afail == 3) m |= 0xFF000000u;
     if (m != 0xFFFFFFFFu || (f_flags & 128) != 0) {
@@ -527,7 +563,11 @@ PSOut ps_main(VSOut i) {
 #ifndef CARDS_DEPTH  // set for AMD's cards: their driver (32.0.13018) loses the depth of some draws, all of it, when the shader puts one out
     float depth = float(min(depth_at(i, w), uint(f_zmax))) / 4294967296.0;
 #endif
-    int4 c = shade(i, at_px, w, gp, passed);
+    Attr at;
+    float2 uv;
+    float q;
+    place(i, at_px, w, at, uv, q, gp);
+    int4 c = shade(at, uv, q, passed);
     int factor = f_csel == 0 ? c.a : int(f_fix);
     if ((f_flags & 8192) != 0 && factor > 128) discard;
     if ((f_flags & 16384) != 0 && factor <= 128) discard;
