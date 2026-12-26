@@ -78,6 +78,10 @@ void program_loaded();
 
 std::uint64_t hash(std::uint32_t address, std::uint32_t size);
 bool active(const char *group);
+// Switches a group on after the start, whatever PS2_NATIVE says: for a save state that was made with the group's native code and
+// cannot go on without it (the module it stands in for is not in the state). The group's checks must fit and its start() is asked
+// (with `mode`); false when it stays off. Nothing happens, and true, when it is on already.
+bool activate(const char *group, const std::string &mode = {});
 
 // ---- what the host offers a handler ----
 

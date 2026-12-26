@@ -972,6 +972,12 @@ bool card_image(std::vector<std::uint8_t> &out, bool wait) {
     return true;
 }
 
+void card_reinserted() {
+    Card &c = g_card;
+    std::lock_guard<std::mutex> hold(c.lock);
+    c.term = 0x55;
+}
+
 std::uint32_t read(std::uint32_t a) {
     if (a >= 0x1F808200u && a < 0x1F808240u) return g_send3[(a - 0x1F808200u) / 4];
     if (a >= 0x1F808240u && a < 0x1F808260u) {

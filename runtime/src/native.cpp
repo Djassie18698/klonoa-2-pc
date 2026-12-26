@@ -192,6 +192,52 @@ bool active(const char *group) {
     return false;
 }
 
+// Checks the group against the program in memory, asks its start() and puts its hooks into the table.
+bool switch_on(Known &k, const Switch &sw, const std::string &trace) {
+    const Group &g = *k.group;
+    // Is this the program the group was written for?
+    bool fits = true;
+    for (std::size_t i = 0; i < g.check_count; ++i) {
+        const Check &c = g.checks[i];
+        const std::uint64_t found = std::uint64_t{c.address} + c.size <= kRamSize ? hash(c.address, c.size) : 0;
+        if (found == c.hash) continue;
+        std::fprintf(stderr, "[native] %s: off, this is not the program it is for (%s): the %u bytes at 0x%08X hash to 0x%016llX, not 0x%016llX\n", g.name,
+                     g.game ? g.game : "?", c.size, c.address, static_cast<unsigned long long>(found), static_cast<unsigned long long>(c.hash));
+        fits = false;
+        break;
+    }
+    if (!fits) return false;
+    if (g.start && !g.start(k.mode)) {
+        std::fprintf(stderr, "[native] %s: off, it could not start\n", g.name);
+        return false;
+    }
+    k.active = true;
+    std::size_t placed = 0, missing = 0, off = 0;
+    for (std::size_t i = 0; i < g.hook_count; ++i) {
+        const Hook &h = g.hooks[i];
+        if (hook_off(sw, h)) { ++off; continue; }
+        if (g_compiled_known && !std::binary_search(g_compiled.begin(), g_compiled.end(), h.address)) {
+            std::fprintf(stderr, "[native] %s: the hook %s at 0x%08X is not in this build's translation (add the address to the game's natives.txt and build again)\n",
+                         g.name, h.name ? h.name : "", h.address);
+            ++missing;
+            continue;
+        }
+        std::uint32_t s = slot_of(h.address);
+        std::uint32_t tries = 0;
+        while (g_slots[s].handler && g_slots[s].address != h.address && ++tries < kSlots) s = (s + 1) & (kSlots - 1);
+        if (tries >= kSlots) break;
+        g_slots[s] = {h.address, h.handler, static_cast<std::uint32_t>(g_live.size())};
+        g_live.push_back({&g, &h, 0, 0, trace == "1" || trace == "all" || trace == g.name});
+        ++placed;
+    }
+    g_any = g_any || placed != 0;
+    std::fprintf(stderr, "[native] %s: on%s%s, %zu hooks", g.name, k.mode.empty() ? "" : " as ", k.mode.c_str(), placed);
+    if (off) std::fprintf(stderr, ", %zu switched off", off);
+    if (missing) std::fprintf(stderr, ", %zu not in the translation", missing);
+    std::fprintf(stderr, " (%s)\n", g.game ? g.game : "?");
+    return true;
+}
+
 void program_loaded() {
     for (Slot &s : g_slots) s = Slot{};
     g_live.clear();
@@ -215,51 +261,27 @@ void program_loaded() {
             std::fprintf(stderr, "[native] %s: off%s\n", g.name, how.c_str());
             continue;
         }
-        // Is this the program the group was written for?
-        bool fits = true;
-        for (std::size_t i = 0; i < g.check_count; ++i) {
-            const Check &c = g.checks[i];
-            const std::uint64_t found = std::uint64_t{c.address} + c.size <= kRamSize ? hash(c.address, c.size) : 0;
-            if (found == c.hash) continue;
-            std::fprintf(stderr, "[native] %s: off, this is not the program it is for (%s): the %u bytes at 0x%08X hash to 0x%016llX, not 0x%016llX\n", g.name,
-                         g.game ? g.game : "?", c.size, c.address, static_cast<unsigned long long>(found), static_cast<unsigned long long>(c.hash));
-            fits = false;
-            break;
-        }
-        if (!fits) continue;
-        if (g.start && !g.start(k.mode)) {
-            std::fprintf(stderr, "[native] %s: off, it could not start\n", g.name);
-            continue;
-        }
-        k.active = true;
-        std::size_t placed = 0, missing = 0, off = 0;
-        for (std::size_t i = 0; i < g.hook_count; ++i) {
-            const Hook &h = g.hooks[i];
-            if (hook_off(sw, h)) { ++off; continue; }
-            if (g_compiled_known && !std::binary_search(g_compiled.begin(), g_compiled.end(), h.address)) {
-                std::fprintf(stderr, "[native] %s: the hook %s at 0x%08X is not in this build's translation (add the address to the game's natives.txt and build again)\n",
-                             g.name, h.name ? h.name : "", h.address);
-                ++missing;
-                continue;
-            }
-            std::uint32_t s = slot_of(h.address);
-            std::uint32_t tries = 0;
-            while (g_slots[s].handler && g_slots[s].address != h.address && ++tries < kSlots) s = (s + 1) & (kSlots - 1);
-            if (tries >= kSlots) break;
-            g_slots[s] = {h.address, h.handler, static_cast<std::uint32_t>(g_live.size())};
-            g_live.push_back({&g, &h, 0, 0, trace == "1" || trace == "all" || trace == g.name});
-            ++placed;
-        }
-        g_any = g_any || placed != 0;
-        std::fprintf(stderr, "[native] %s: on%s%s, %zu hooks", g.name, k.mode.empty() ? "" : " as ", k.mode.c_str(), placed);
-        if (off) std::fprintf(stderr, ", %zu switched off", off);
-        if (missing) std::fprintf(stderr, ", %zu not in the translation", missing);
-        std::fprintf(stderr, " (%s)\n", g.game ? g.game : "?");
+        switch_on(k, sw, trace);
     }
     if (g_any && !g_report_set) {
         g_report_set = true;
         os::at_exit(report);
     }
+}
+
+bool activate(const char *group, const std::string &mode) {
+    for (Known &k : groups()) {
+        if (std::strcmp(k.group->name, group) != 0) continue;
+        if (k.active) return true;
+        k.mode = mode;
+        if (!switch_on(k, read_switch(), lower(os::env("PS2_NATIVE_TRACE")))) return false;
+        if (g_any && !g_report_set) {
+            g_report_set = true;
+            os::at_exit(report);
+        }
+        return true;
+    }
+    return false;
 }
 
 Pad pad(int index) {

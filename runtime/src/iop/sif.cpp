@@ -1487,7 +1487,14 @@ bool load_ee_elf(std::uint32_t args, std::uint32_t ret, std::uint32_t ret_size) 
 }
 
 std::function<bool(const std::string &)> g_module_filter;  // set_module_filter
-std::uint32_t g_modules_stood_in = 0;
+std::vector<std::function<bool(const std::string &)>> g_more_module_filters;  // add_module_filter
+std::uint32_t g_modules_stood_in = 0, g_modules_asked = 0;
+bool module_stood_in_for(const std::string &path) {
+    if (g_module_filter && g_module_filter(path)) return true;
+    for (const auto &filter : g_more_module_filters)
+        if (filter(path)) return true;
+    return false;
+}
 std::vector<std::function<void()>> g_on_iop_start;         // on_iop_start
 
 void install_servers() {
@@ -1498,7 +1505,8 @@ void install_servers() {
             const std::uint32_t arg_len = ee_read<std::uint32_t>(args);
             const std::string margs = ee_bytes(args + 8 + 252, std::min<std::uint32_t>(arg_len, 252));
             std::fprintf(stderr, "[loadfile] %s\n", path.c_str());
-            if (g_module_filter && g_module_filter(path)) {  // a port stands in for this module: nothing is loaded, nothing of it runs
+            ++g_modules_asked;
+            if (module_stood_in_for(path)) {  // a port stands in for this module: nothing is loaded, nothing of it runs
                 std::fprintf(stderr, "[loadfile] %s is not loaded: native code stands in for it\n", path.c_str());
                 store<std::int32_t>(g_ram + ret, 0x7F00 + static_cast<std::int32_t>(++g_modules_stood_in & 0xFF));
                 store<std::int32_t>(g_ram + ret + 4, 0);
@@ -1863,6 +1871,9 @@ void port_servers() {
 }
 
 void set_module_filter(std::function<bool(const std::string &)> filter) { g_module_filter = std::move(filter); }
+void add_module_filter(std::function<bool(const std::string &)> filter) { g_more_module_filters.push_back(std::move(filter)); }
+std::uint32_t modules_asked() { return g_modules_asked; }
+std::uint32_t modules_stood_in() { return g_modules_stood_in; }
 
 void dump() {
     for (const auto &[id, c] : g_held_calls) std::fprintf(stderr, "[sif] endpoint 0x%08X call fn %u is waiting for its reply\n", id, c.rpc_number);

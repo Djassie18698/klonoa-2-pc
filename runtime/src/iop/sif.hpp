@@ -48,6 +48,12 @@ void on_iop_start(std::function<void()> callback);
 // Asked for every module the EE loads from a file (LOADFILE's sceSifLoadModule): true = do not load it; the EE is told it loaded and
 // started fine. For a port that stands in for that module natively. An empty function asks nobody.
 void set_module_filter(std::function<bool(const std::string &path)> filter);
+// One more filter beside that one (several native parts of a port, each with its own modules): a module is not loaded when any says true.
+// Kept for the whole run.
+void add_module_filter(std::function<bool(const std::string &path)> filter);
+// How many modules the EE asked LOADFILE for this run, and how many of them a filter kept from loading.
+std::uint32_t modules_asked();
+std::uint32_t modules_stood_in();
 std::optional<std::uint32_t> held_method(std::uint32_t id);
 void complete_call(std::uint32_t id);
 

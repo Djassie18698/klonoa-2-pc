@@ -4,7 +4,8 @@
 // module on the second processor by RPC (open a port, set the mode, ...), and questions, answered from a 256-byte buffer
 // per port and slot that PADMAN fills by DMA every vertical blank (the buttons, the state, the mode table, ...).
 // Here both kinds are answered at once from the host's controller state (ps2::native::pad_at), so the game no longer
-// reads what PADMAN copied; PADMAN is still loaded but nobody opens a port on it.
+// reads what PADMAN copied. PADMAN.IRX and SIO2MAN.IRX are not loaded while the pad is native (the EE is told they loaded);
+// SIO2MAN stays when the card is not native too, because MCMAN needs it.
 //
 // What a controller is "in" (digital, analog, pressure mode, the lock, the motor table) has to live somewhere a saved
 // state keeps it. It lives where libpad itself keeps it: in the game's buffer for that port and in libpad's port table,
@@ -13,13 +14,19 @@
 // PS2_NATIVE=pad            on             PS2_NATIVE=-pad (or 0)   off: libpad and PADMAN as before
 // PS2_NATIVE=pad=watch      off, but what the game's own libpad answers is printed when it changes
 
+#include "iop/sif.hpp"
 #include "ps2/memory.hpp"
 #include "ps2/native.hpp"
+#include "ps2/os.hpp"
 #include "ps2/system.hpp"
 
 #include <cstdio>
 #include <cstring>
 #include <string>
+
+namespace sd2 {
+bool card_native();  // card.cpp: the memory card is answered natively (MCMAN is not loaded)
+}
 
 namespace {
 
@@ -323,6 +330,83 @@ bool pad_enter_press_mode(Cpu &c) {
     return true;
 }
 
+// ---- the rest of libpad that is in the translation. Nothing in the program calls these (no call instruction and no pointer to any of
+// them outside libpad itself, and 0 calls in every run), but each of them would send a request to PADMAN, which is not loaded when
+// the pad is native: they are answered here so that no call can ever wait for a module that is not there.
+
+bool pad_get_button_mask(Cpu &c) {  // 0x0038C5F8: answered from the buffer, as libpad does
+    if (g_watch) return false;
+    const std::uint32_t port = c.r[4].w[0], slot = c.r[5].w[0];
+    if (!valid(port, slot)) return false;
+    result(c, 0);
+    if (!is_open(port, slot) || !sync(port, slot).connected) return true;
+    const std::uint32_t buf = buffer(port, slot);
+    if (ld8(buf + kOk) != 1 || ld8(buf + kModeConfig) < 2 || ld8(buf + kModel) < 2) return true;
+    result(c, static_cast<std::int32_t>(ld8(buf + kButtonMask) | ld8(buf + kButtonMask + 1u) << 8 | ld8(buf + kButtonMask + 2u) << 16 | ld8(buf + kButtonMask + 3u) << 24));
+    return true;
+}
+
+bool pad_set_button_info(Cpu &c) {  // 0x0038C6B0: which buttons report their pressure; any at all is the pressure mode
+    if (g_watch) return false;
+    const std::uint32_t port = c.r[4].w[0], slot = c.r[5].w[0], info = c.r[6].w[0];
+    if (!valid(port, slot)) return false;
+    result(c, 0);
+    if (!is_open(port, slot) || !sync(port, slot).connected) return true;
+    const std::uint32_t buf = buffer(port, slot);
+    if (ld8(buf + kModeCurId) != kDigital) {
+        st8(buf + kModeCurId, info ? kPressure : kAnalog);
+        st8(buf + kPressMode, info ? 1 : 0);
+    }
+    st8(buf + kReqState, 0);
+    result(c, 1);
+    return true;
+}
+
+bool pad_answer_one(Cpu &c) {  // 0x0038C870 (request 0x0B) and 0x0038CA78 (request 0x14): settings a host controller does not have
+    if (g_watch) return false;
+    result(c, 1);
+    return true;
+}
+
+bool pad_get_port_max(Cpu &c) {
+    if (g_watch) return false;
+    result(c, 2);
+    return true;
+}
+
+bool pad_get_slot_max(Cpu &c) {
+    if (g_watch) return false;
+    result(c, native::pad_index(static_cast<int>(c.r[4].w[0]), 1) >= 0 ? 4 : 1);  // four slots where a multitap is
+    return true;
+}
+
+bool pad_get_mod_version(Cpu &c) {
+    if (g_watch) return false;
+    result(c, 0x0400);
+    return true;
+}
+
+// ------------------------------------------------------------------------------------------------- save states
+
+// A state that was saved while the pad was native has libpad set up (its flag is 1) without ever having reached PADMAN: libpad's
+// RPC client was never bound, and PADMAN, if it is in the state at all, has no port open. The game's own libpad cannot go on from
+// there (it would read buffers nobody fills: a dead controller). So the native pad goes on, whatever the switch says. This needs
+// no section in the state, so it also holds for states of builds before this one.
+constexpr std::uint32_t kRpcClient = 0x004A09C0u;  // libpad's client for server 0x80000100; +0x24 is the server it is bound to
+
+void state_load(const std::uint8_t *, std::size_t) {
+    if (native::active("pad") || ld32(kInitFlag) != 1 || ld32(kRpcClient + 0x24u) != 0) return;
+    if (native::activate("pad"))
+        std::fprintf(stderr, "[native] pad: the state was saved with the native pad (libpad never reached PADMAN in it): the native pad goes on (PS2_NATIVE has it off for a start from power-on)\n");
+    else
+        std::fprintf(stderr, "[native] pad: WARNING: this state was saved with the native pad and this run cannot switch it on: the controller will not answer. Start the run without PS2_NATIVE=-pad (or =0) to use this state.\n");
+}
+
+constexpr native::StateHooks kStateHooks = {"pad", nullptr, state_load, nullptr};
+struct RegisterState {
+    RegisterState() { native::add_state(kStateHooks); }
+} g_register_state;
+
 // ------------------------------------------------------------------------------------------------- watch mode
 
 // The arguments of the call that is running (libpad's calls do not nest), kept where the function begins and
@@ -397,11 +481,32 @@ WATCHED(9, pad_set_act_align, "scePadSetActAlign", 2)
 WATCHED(10, pad_info_press_mode, "scePadInfoPressMode", 2)
 WATCHED(11, pad_enter_press_mode, "scePadEnterPressMode", 2)
 
+std::string upper_name(const std::string &path) {
+    std::size_t start = path.find_last_of("\\/:");
+    start = start == std::string::npos ? 0 : start + 1;
+    std::string name = path.substr(start, path.find(';', start) - start);
+    for (char &ch : name) ch = static_cast<char>(std::toupper(static_cast<unsigned char>(ch)));
+    return name;
+}
+
+bool g_native = false, g_filter_set = false;
+
 bool start(const std::string &mode) {
     g_watch = mode == "watch";
     if (!mode.empty() && !g_watch) {
         std::fprintf(stderr, "[native] pad: PS2_NATIVE=pad=%s is not a mode (watch is)\n", mode.c_str());
         return false;
+    }
+    g_native = !g_watch;
+    if (!g_filter_set) {
+        g_filter_set = true;
+        sif::add_module_filter([](const std::string &path) {
+            if (!g_native) return false;
+            const std::string name = upper_name(path);
+            if (name == "PADMAN.IRX") return true;
+            // SIO2MAN drives the controller and memory card ports for PADMAN and MCMAN: it goes when neither of them is loaded
+            return name == "SIO2MAN.IRX" && sd2::card_native();
+        });
     }
     return true;
 }
@@ -425,6 +530,13 @@ constexpr native::Hook kHooks[] = {
     {0x0038C520u, watch_pad_set_act_align, "scePadSetActAlign"},
     {0x0038C760u, watch_pad_info_press_mode, "scePadInfoPressMode"},
     {0x0038C7C0u, watch_pad_enter_press_mode, "scePadEnterPressMode"},
+    {0x0038C5F8u, pad_get_button_mask, "scePadGetButtonMask"},
+    {0x0038C6B0u, pad_set_button_info, "scePadSetButtonInfo"},
+    {0x0038C870u, pad_answer_one, "libpad request 0x0B"},
+    {0x0038C940u, pad_get_port_max, "scePadGetPortMax"},
+    {0x0038C9A8u, pad_get_slot_max, "scePadGetSlotMax"},
+    {0x0038CA10u, pad_get_mod_version, "scePadGetModVersion"},
+    {0x0038CA78u, pad_answer_one, "libpad request 0x14"},
     {0x0038B998u, returns_pad_init, "scePadInit.returns"},
     {0x0038BC9Cu, returns_pad_port_open, "scePadPortOpen.returns"},
     {0x0038BE84u, returns_pad_read, "scePadRead.returns"},

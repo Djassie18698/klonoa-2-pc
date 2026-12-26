@@ -24,8 +24,16 @@
 0038C520 scePadSetActAlign(port, slot, data)
 0038C760 scePadInfoPressMode(port, slot)
 0038C7C0 scePadEnterPressMode(port, slot)
-# not in the translation (nothing in the program reaches them): scePadPortClose 0x0038BCA8, scePadExitPressMode 0x0038C818,
-# and scePadInfoComb 0x0038C150 is left to libpad's own code (the game never calls it)
+# the rest of libpad that is in the translation; nothing calls them, they are answered natively so none can wait for PADMAN
+0038C5F8 scePadGetButtonMask(port, slot)
+0038C6B0 scePadSetButtonInfo(port, slot, info)
+0038C870 libpad request 0x0B
+0038C940 scePadGetPortMax()
+0038C9A8 scePadGetSlotMax(port)
+0038CA10 scePadGetModVersion()
+0038CA78 libpad request 0x14
+# not in the translation (nothing in the program reaches them, eerecomp refuses the addresses): scePadPortClose 0x0038BCA8,
+# 0x0038BF08 and 0x0038BFF8 (the two text helpers), scePadInfoComb 0x0038C150, scePadExitPressMode 0x0038C818
 # where some of them return, to print what the game's own libpad answers (PS2_NATIVE=pad=watch)
 0038B998 scePadInit returns
 0038BC9C scePadPortOpen returns
@@ -39,3 +47,30 @@
 0038C5F0 scePadSetActAlign returns
 0038C7B4 scePadInfoPressMode returns
 0038C80C scePadEnterPressMode returns
+
+# ---- card (card.cpp): Sony's libmc 2540 ----
+003A9228 sceMcInit()
+003A9450 sceMcChangeThreadPriority(priority)
+003A9508 sceMcGetSlotMax(port)
+003A95D0 sceMcOpen(port, slot, name, mode)
+003A96F8 sceMcMkdir(port, slot, name)
+003A9730 sceMcClose(fd)
+003A97E8 sceMcSeek(fd, offset, origin)
+003A9950 sceMcRead(fd, buffer, bytes)
+003A9A68 sceMcWrite(fd, buffer, bytes)
+003A9C50 sceMcSync(mode, *cmd, *result)
+003A9D88 sceMcGetInfo(port, slot, *type, *free, *format)
+003A9F08 libmc call 0x35
+003A9F78 sceMcGetDir(port, slot, name, mode, max, table)
+003AA148 sceMcChdir(port, slot, new, current)
+003AA288 sceMcFormat(port, slot)
+003AA358 sceMcDelete(port, slot, name)
+003AA470 sceMcFlush(fd)
+003AA528 sceMcSetFileInfo(port, slot, name, info, flags)
+003AA6F0 sceMcRename(port, slot, name, new name)
+003AA848 sceMcUnformat(port, slot)
+003AA918 sceMcGetEntSpace(port, slot, name)
+# where three of them return, to print what the game's own libmc answers (PS2_NATIVE=card=watch)
+003A93B4 sceMcInit returns
+003A95B0 sceMcGetSlotMax returns
+003A9D0C sceMcSync returns
