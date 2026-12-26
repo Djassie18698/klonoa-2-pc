@@ -22,13 +22,13 @@ ones.
 | File loading | 100% | `██████████` | Game data loads from a plain folder through PC code (1506 reads in a boot-to-race run). |
 | Controller | 100% | `██████████` | PC code answers the game's pad calls. Rumble only tried with a virtual controller. |
 | Saving | 100% | `██████████` | Saves are plain files in a folder. Format, save, overwrite and reload tested. Old memory card files can be imported. |
-| Second processor (IOP) | 100% | `██████████` | None of the game's six PS2 modules are loaded. The emulated IOP runs 0 cycles of module code. |
+| Second processor (IOP) | 100% | `██████████` | None of the game's six PS2 modules are loaded. The emulated IOP runs 0 cycles of module code; it only passes sound output on. |
 | Sound | 95% | `██████████` | Own sound engine, matches the emulated chip in the compared scenes. The echo effect is not ported; menu music after quitting a race starts about 0.15 s late. |
 | Renderer | 85% | `████████░░` | Direct3D 11 renderer made for this game, 2x to 4x resolution, 60 fps. It still takes PS2-style draw commands. Some overlapping transparent shapes blend slightly wrong. |
 | Vertex programs (VU1) | 5% | `░░░░░░░░░░` | 2 of about 25 modules rewritten as PC code (off by default). The rest, the water among them, run as translated PS2 vector-unit code. |
-| Films | 0% | `░░░░░░░░░░` | Still played through the emulated PS2 film decoder, read from your disc image. |
+| Films | 90% | `█████████░` | Own film player: all 18 films decode to the same pictures as the game's player, sound in sync, skipping works. Not yet watched and listened to by a person; some clips were only checked outside their own menus. |
 | Played and checked | 5% | `░░░░░░░░░░` | Menus, films and arcade races on two tracks, mostly by scripted runs. Career, Versus and most tracks are not played yet. |
-| **Total** | **69%** | `███████░░░` | Plain average of the rows above. |
+| **Total** | **78%** | `████████░░` | Plain average of the rows above. |
 <!-- progress:end -->
 
 The numbers come from [`port/splashdown2/progress.json`](port/splashdown2/progress.json);
@@ -37,13 +37,12 @@ The numbers come from [`port/splashdown2/progress.json`](port/splashdown2/progre
 ## What works today
 
 - Boot, intro films, menus and arcade races, at 60 fps in a window at three times the PS2's resolution, 16:9.
-- Sound, file loading, controller input and saving all run as PC code; the PS2's second processor has nothing left to do.
+- Sound, films, file loading, controller input and saving all run as PC code; the PS2's second processor has nothing left to do.
 - Two renderers: the Direct3D 11 one written for this game (`PS2_GS=native`) and PCSX2's (`PS2_GS=pcsx2`) as a fallback.
 
 ## What does not
 
 - The vertex programs (the water above all) are still translated PS2 vector-unit code, not PC shaders.
-- Films go through the emulated PS2 film decoder.
 - Most of the game has not been played on the port yet: Career, Versus and most tracks.
 - Windows only so far. Only the US disc (SLUS-20686) is supported.
 
@@ -69,7 +68,7 @@ The game keeps reading films and music from your disc image, so keep the ISO whe
 `games/splashdown2`). Saves are plain files in `games/splashdown2/saves`.
 
 The game-specific code is in [`port/splashdown2/`](port/splashdown2). The switch `PS2_NATIVE` turns the native parts
-on and off by group (`files`, `pad`, `sound`, `card`); `PS2_GS=pcsx2` picks the other renderer and `PS2_SCALE=2..4`
+on and off by group (`files`, `pad`, `sound`, `card`, `film`); `PS2_GS=pcsx2` picks the other renderer and `PS2_SCALE=2..4`
 the resolution. More about the tool underneath: [README-ps2-native-recomp.md](README-ps2-native-recomp.md).
 
 ## Credits and licence

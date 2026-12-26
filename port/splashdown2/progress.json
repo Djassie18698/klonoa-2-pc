@@ -25,7 +25,7 @@
     {
       "name": "Second processor (IOP)",
       "percent": 100,
-      "state": "None of the game's six PS2 modules are loaded. The emulated IOP runs 0 cycles of module code."
+      "state": "None of the game's six PS2 modules are loaded. The emulated IOP runs 0 cycles of module code; it only passes sound output on."
     },
     {
       "name": "Sound",
@@ -44,8 +44,8 @@
     },
     {
       "name": "Films",
-      "percent": 0,
-      "state": "Still played through the emulated PS2 film decoder, read from your disc image."
+      "percent": 90,
+      "state": "Own film player: all 18 films decode to the same pictures as the game's player, sound in sync, skipping works. Not yet watched and listened to by a person; some clips were only checked outside their own menus."
     },
     {
       "name": "Played and checked",
