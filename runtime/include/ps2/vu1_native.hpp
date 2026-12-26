@@ -43,6 +43,7 @@ struct Module {
     bool (*run)(Call &);
     bool on_by_default;
     std::uint32_t vf_checked;  // verify: the VF registers that must come out equal (bit n = vf n); data memory and tpc always are
+    const char *live = nullptr;  // verify: single lanes and integer registers that must come out equal too, as "vf2.xyz vf6.z vi3"
 };
 
 struct Register {

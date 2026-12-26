@@ -6,7 +6,9 @@
 
 #include <algorithm>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
+#include <map>
 #include <vector>
 
 namespace ps2::vu1native {
@@ -16,6 +18,8 @@ struct Entry {
     Module module;
     bool on = false, verify = false, shadow = false, present = false;
     std::string mode;
+    std::uint32_t lanes[32] = {};  // verify: the lanes of each VF register to compare (bit n = lane n), from Module::vf_checked and ::live
+    std::uint32_t integers = 0;    // and the integer registers
     unsigned long long calls = 0, handled = 0, refused = 0, compared = 0, differed = 0;
 };
 
@@ -25,6 +29,11 @@ std::vector<Entry> &entries() {
 }
 
 bool g_ready = false, g_any = false, g_stats = false;
+// PS2_VU1_NATIVE_DUMP=<folder>: the state every program starts from, for writing a module: the first PS2_VU1_NATIVE_DUMP_N (4) starts
+// of each (module at 0x1580, start address) as <hash of the first 64 bytes at 0x1580>_<pc>_<n>.bin: data memory (16 KiB), the 32 vector
+// registers, the 16 integer registers, then pc, top, itop as 32-bit words.
+std::string g_dump;
+unsigned g_dump_n = 4;
 std::uint32_t g_generation = 0;
 bool g_dry = false;  // verify: nothing is sent
 bool g_program_dry = false;  // shadow: the handler's packets went out, the program's must not
@@ -94,6 +103,9 @@ void setup() {
         if (e.on) std::fprintf(stderr, "[vu1-native] %s (%s) on%s%s\n", e.module.name, e.module.game, e.verify ? ", verify" : "", e.mode.empty() ? "" : (", " + e.mode).c_str());
     }
     g_stats = !os::env("PS2_VU1_NATIVE_STATS").empty();
+    g_dump = os::env("PS2_VU1_NATIVE_DUMP");
+    if (const std::string n = os::env("PS2_VU1_NATIVE_DUMP_N"); !n.empty()) g_dump_n = static_cast<unsigned>(std::strtoul(n.c_str(), nullptr, 10));
+    g_any = g_any || !g_dump.empty();
     if (g_any && (g_stats || !text.empty())) os::at_exit(report);
 }
 
@@ -102,6 +114,22 @@ void setup() {
 Register::Register(const Module &module) {
     Entry e;
     e.module = module;
+    for (unsigned i = 0; i < 32; ++i) e.lanes[i] = module.vf_checked >> i & 1u ? 15u : 0u;
+    for (const char *p = module.live; p && *p;) {
+        while (*p == ' ') ++p;
+        if (p[0] != 'v') break;
+        const bool vector = p[1] == 'f';
+        char *end = nullptr;
+        const unsigned long n = std::strtoul(p + 2, &end, 10) & 31u;
+        p = end;
+        if (!vector) {
+            e.integers |= 1u << n;
+        } else if (*p == '.') {
+            for (++p; *p && *p != ' '; ++p) e.lanes[n] |= 1u << (*p == 'w' ? 3 : *p - 'x');
+        } else {
+            e.lanes[n] = 15u;
+        }
+    }
     entries().push_back(e);
 }
 
@@ -151,8 +179,28 @@ void send(Call &, const void *packet, std::uint32_t count) {
 bool verifying() { return g_pending != nullptr; }
 bool program_dry() { return g_program_dry; }
 
+namespace {
+void dump(const Vu0Regs &r, const std::uint8_t *mem, const std::uint8_t *code, std::uint32_t pc, std::uint32_t top, std::uint32_t itop) {
+    static std::map<std::pair<std::uint64_t, std::uint32_t>, unsigned> seen;
+    const std::uint64_t key = fnv(code + 0x1580, 64);
+    unsigned &n = seen[{key, pc}];
+    if (n >= g_dump_n) return;
+    char name[64];
+    std::snprintf(name, sizeof name, "/%016llX_%04X_%u.bin", static_cast<unsigned long long>(key), pc, n++);
+    if (std::FILE *f = std::fopen((g_dump + name).c_str(), "wb")) {
+        std::fwrite(mem, 1, kQwords * 16, f);
+        std::fwrite(r.vf, 1, sizeof r.vf, f);
+        std::fwrite(r.vi, 1, sizeof r.vi, f);
+        const std::uint32_t tail[3] = {pc, top, itop};
+        std::fwrite(tail, 1, sizeof tail, f);
+        std::fclose(f);
+    }
+}
+}
+
 bool dispatch(Vu0Regs &r, std::uint8_t *mem, const std::uint8_t *code, std::uint32_t generation, std::uint32_t pc, std::uint32_t top, std::uint32_t itop) {
     auto &list = entries();
+    if (!g_dump.empty()) [[unlikely]] dump(r, mem, code, pc, top, itop);
     if (generation != g_generation) {
         g_generation = generation;
         for (Entry &e : list) e.present = e.on && fnv(code + e.module.address, e.module.size) == e.module.hash;
@@ -199,10 +247,14 @@ void compare(Vu0Regs &r, std::uint8_t *mem) {
     const bool same_mem = std::memcmp(mem, g_native_mem.data(), kQwords * 16) == 0;
     std::uint32_t vf = 0;
     for (unsigned i = 0; i < 32; ++i)
-        if ((e.module.vf_checked >> i & 1u) && std::memcmp(&r.vf[i], &g_native.vf[i], 16) != 0) vf |= 1u << i;
-    if (same_mem && !vf && r.tpc == g_native.tpc) return;
+        for (unsigned k = 0; k < 4; ++k)
+            if ((e.lanes[i] >> k & 1u) && r.vf[i].w[k] != g_native.vf[i].w[k]) vf |= 1u << i;
+    std::uint32_t vi = 0;
+    for (unsigned i = 0; i < 16; ++i)
+        if ((e.integers >> i & 1u) && r.vi[i] != g_native.vi[i]) vi |= 1u << i;
+    if (same_mem && !vf && !vi && r.tpc == g_native.tpc) return;
     if (++e.differed > 8) return;
-    std::fprintf(stderr, "[vu1-native] %s differs from the program started at 0x%04X: tpc 0x%04X (program) 0x%04X (native), vf mask %08X", e.module.name, g_pending_pc, r.tpc, g_native.tpc, vf);
+    std::fprintf(stderr, "[vu1-native] %s differs from the program started at 0x%04X: tpc 0x%04X (program) 0x%04X (native), vf mask %08X, vi mask %04X", e.module.name, g_pending_pc, r.tpc, g_native.tpc, vf, vi);
     if (!same_mem) {
         unsigned shown = 0, total = 0;
         for (std::uint32_t q = 0; q < kQwords; ++q) {
