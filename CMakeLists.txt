@@ -14,6 +14,7 @@ set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
 set(PS2_GENERATED "" CACHE PATH "Folder with the C++ generated for a game")
+set(PS2_PORT_DIR "" CACHE PATH "Folder with native code for this game (port/<game>, see runtime/include/ps2/native.hpp): its .cpp files are compiled into ps2run")
 set(PS2_RUNTIME_LIB "" CACHE FILEPATH "libps2runtime.a built earlier from this source tree (scripts/runtime.sh); a game links it instead of compiling the runtime again")
 
 # ps2run.exe with no DLL next to it (SDL2 and winpthread linked in): the single-file pack (scripts/extract_disc.py bundle). The normal Windows build
@@ -150,6 +151,7 @@ else()
         runtime/src/dmac.cpp
         runtime/src/vif.cpp
         runtime/src/vu_micro.cpp
+        runtime/src/vu1_native.cpp
         runtime/src/vu_jit.cpp
         runtime/src/vu_jit_web.cpp
         runtime/src/live_build.cpp
@@ -1221,6 +1223,12 @@ if(PS2_GENERATED)
 
     add_executable(ps2run host/main.cpp host/crash.cpp host/switch_file.cpp)  # crash.cpp: the lines a crash writes to the log; switch_file.cpp: switches.txt
     target_link_libraries(ps2run PRIVATE ps2game ps2runtime)
+    if(PS2_PORT_DIR)
+        # Native code that takes over functions of this game (ps2/native.hpp). Part of the program itself, not of a library:
+        # its static objects register the hooks, and a library would leave out an object file nothing refers to.
+        file(GLOB PS2_PORT_SOURCES CONFIGURE_DEPENDS "${PS2_PORT_DIR}/*.cpp")
+        target_sources(ps2run PRIVATE ${PS2_PORT_SOURCES})
+    endif()
     if(PS2_GS_PCSX2)
         ps2_link_pcsx2_gs(ps2run)
         target_compile_definitions(ps2run PRIVATE PS2_GS_PCSX2)  # host/main.cpp offers it to the runtime; PS2_GS=pcsx2 takes it
