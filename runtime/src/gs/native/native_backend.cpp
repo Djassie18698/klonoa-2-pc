@@ -60,6 +60,13 @@ struct Options {
     // rounding grows). PS2_NATIVE_EXACT_SMALL=1: in every buffer, as Stage 1 did (135 batches a frame more in the race).
     bool exact_small = false;
     bool overlap = false;    // PS2_NATIVE_OVERLAP=1: count where primitives of one batch lie over each other in the two blends done batch by batch
+    // PS2_NATIVE_ROV=0: blends that read the buffer are not done in the shader in primitive order (rasterizer ordered views), but with the
+    // card's own blending, which rounds where the GS cuts off and takes some batches all at once. That is also what a card without them gets.
+    bool rov = true;
+    // PS2_NATIVE_MERGE: what the display's first read circuit adds to the second's picture. 0: nothing. 1: another picture is laid over it
+    // as PMODE says. 2: also the same picture moved by a pixel and a line, half and half: the game's filter against the flicker of a
+    // television's interlaced lines, which it turns on when its options set the screen to 480i. In a window that is only a blur.
+    int merge = 1;
     bool over3 = true;       // PS2_NATIVE_OVER3=0: a blend factor over 1 is done from a copy of the buffer, not in three steps on the card
     bool pages = true;       // PS2_NATIVE_PAGES=0: a row another buffer takes a part of is written back whole, not kept page by page
     bool stats = false;      // PS2_NATIVE_STATS=1: the counters every 600 frames and at the end
@@ -83,6 +90,8 @@ void read_options() {
     g_opt.moves = flag("PS2_NATIVE_MOVES", true);
     g_opt.shuffle = flag("PS2_NATIVE_SHUFFLE", true);
     g_opt.pages = flag("PS2_NATIVE_PAGES", true);
+    if (const std::string v = os::env("PS2_NATIVE_MERGE"); !v.empty()) g_opt.merge = std::atoi(v.c_str());
+    g_opt.rov = flag("PS2_NATIVE_ROV", true);
     g_opt.over3 = flag("PS2_NATIVE_OVER3", true);
     g_opt.overlap = flag("PS2_NATIVE_OVERLAP", false);
     g_opt.exact_small = flag("PS2_NATIVE_EXACT_SMALL", false);
@@ -138,6 +147,7 @@ bool g_wide = false;
 
 ID3D11VertexShader *g_vs = nullptr, *g_vs_quad = nullptr;
 ID3D11PixelShader *g_ps_down = nullptr, *g_ps_up = nullptr;
+ID3D11PixelShader *g_ps_rov = nullptr, *g_ps_rov_depth = nullptr;  // null: the card has no rasterizer ordered views, or PS2_NATIVE_ROV=0
 ID3D11PixelShader *g_ps = nullptr, *g_ps_shuffle = nullptr, *g_ps_depth_as_colour = nullptr, *g_ps_depth_out = nullptr, *g_ps_depth_in = nullptr, *g_ps_show = nullptr, *g_ps_overlay = nullptr;
 ID3D11InputLayout *g_layout = nullptr;
 ID3D11Buffer *g_vb = nullptr, *g_cb_vs = nullptr, *g_cb_ps = nullptr, *g_cb_quad = nullptr;
@@ -168,6 +178,9 @@ u32 g_stage_big_w = 0, g_stage_big_h = 0;
 u32 g_copy_h = 0;                                                                   // GS lines the two copies below have room for
 ID3D11Texture2D *g_dstcopy = nullptr, *g_selfcopy = nullptr;                       // the destination for the shader; a buffer drawn from itself
 ID3D11ShaderResourceView *g_dstcopy_srv = nullptr, *g_selfcopy_srv = nullptr;
+ID3D11Texture2D *g_zrov = nullptr;                                                 // a depth buffer's copy for ps_rov_depth, as large as the last one
+ID3D11UnorderedAccessView *g_zrov_uav = nullptr;
+u32 g_zrov_w = 0, g_zrov_h = 0;
 ID3D11Texture2D *g_lut_tex = nullptr;                                              // colour page pixel to depth page pixel at the same bytes
 ID3D11ShaderResourceView *g_lut_srv = nullptr;
 ID3D11Texture2D *g_pic_tex = nullptr;                                              // the picture, when no buffer on the card is the shown one
@@ -202,6 +215,7 @@ struct PsConst {
     s32 dimx[4][4];
     s32 mxl, mmag, mmin, lodl;
     s32 lodk16, levels, scale, texscale;
+    u32 ztst, zwrite, afail, pad;
 };
 static_assert(sizeof(PsConst) % 16 == 0);
 
@@ -213,17 +227,20 @@ struct QuadConst {
 struct Bound {
     bool valid = false;
     ID3D11RenderTargetView *rtv = nullptr;
+    ID3D11UnorderedAccessView *uav = nullptr;  // instead of rtv: the buffer as ps_rov takes it
+    ID3D11UnorderedAccessView *zuav = nullptr; // and the depth's copy, for ps_rov_depth
     ID3D11DepthStencilView *dsv = nullptr;
     ID3D11ShaderResourceView *srv0 = nullptr, *srv1 = nullptr;
     ID3D11BlendState *blend = nullptr;
     ID3D11DepthStencilState *ds = nullptr;
     u32 vw = 0, vh = 0, vs = 0;
+    float zmax = 0;
     s32 sc[4] = {-1, -1, -1, -1};
 } g_bound;
 
-bool compile(const char *entry, const char *profile, ID3DBlob **out) {
+bool compile(const char *entry, const char *profile, ID3DBlob **out, const D3D_SHADER_MACRO *macros = nullptr) {
     ID3DBlob *errors = nullptr;
-    const HRESULT hr = D3DCompile(kNativeHlsl, std::strlen(kNativeHlsl), "native_shaders.hlsl", nullptr, nullptr, entry, profile, D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, out, &errors);
+    const HRESULT hr = D3DCompile(kNativeHlsl, std::strlen(kNativeHlsl), "native_shaders.hlsl", macros, nullptr, entry, profile, D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, out, &errors);
     if (FAILED(hr)) {
         std::fprintf(stderr, "[native] shader %s: %s\n", entry, errors ? static_cast<const char *>(errors->GetBufferPointer()) : "no message");
         if (errors) errors->Release();
@@ -283,6 +300,35 @@ void make_back() {
     }
 }
 
+// Direct3D 11 makes the card finish each draw that writes an unordered view before the next one starts, although the ordered views already
+// put the pixels in order across draws. NVIDIA's driver has a call that takes this wait away between the draws of ps_rov (its own library,
+// asked for by number; without it everything works, only slower).
+int (*g_uav_overlap_begin)(IUnknown *) = nullptr;
+int (*g_uav_overlap_end)(IUnknown *) = nullptr;
+bool g_overlapping = false;
+void find_uav_overlap() {
+    HMODULE lib = LoadLibraryExA("nvapi64.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    if (!lib) return;
+    const auto query = reinterpret_cast<void *(*)(unsigned)>(reinterpret_cast<void *>(GetProcAddress(lib, "nvapi_QueryInterface")));
+    if (!query) return;
+    const auto init = reinterpret_cast<int (*)()>(query(0x0150E828u));
+    const auto begin = reinterpret_cast<int (*)(IUnknown *)>(query(0x65B93CA8u));
+    const auto end = reinterpret_cast<int (*)(IUnknown *)>(query(0x2216A357u));
+    if (!init || !begin || !end || init() != 0) return;
+    if (begin(g_ctx) != 0 || end(g_ctx) != 0) return;  // not a device of that driver
+    g_uav_overlap_begin = begin, g_uav_overlap_end = end;
+}
+void uav_overlap(bool on) {
+    if (on == g_overlapping || !g_uav_overlap_begin) return;
+    on ? g_uav_overlap_begin(g_ctx) : g_uav_overlap_end(g_ctx);
+    g_overlapping = on;
+}
+// for everything that is not a draw of ps_rov and may touch what one wrote
+ID3D11DeviceContext *for_copy() {
+    uav_overlap(false);
+    return g_ctx;
+}
+
 // The two copies a batch may need (the destination for the shader, a buffer drawn from itself), for buffers up to `lines` GS lines high.
 bool make_copies(u32 lines) {
     release(g_dstcopy_srv), release(g_selfcopy_srv), release(g_dstcopy), release(g_selfcopy);
@@ -296,11 +342,11 @@ bool make_copies(u32 lines) {
 }
 
 bool open_device() {
-    const D3D_FEATURE_LEVEL want[] = {D3D_FEATURE_LEVEL_11_0};
+    const D3D_FEATURE_LEVEL want[] = {D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0};
     D3D_FEATURE_LEVEL got{};
     UINT flags = 0;
     if (!os::env("PS2_NATIVE_DEBUG").empty()) flags |= D3D11_CREATE_DEVICE_DEBUG;
-    if (FAILED(D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, flags, want, 1, D3D11_SDK_VERSION, &g_dev, &got, &g_ctx))) {
+    if (FAILED(D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, flags, want, 2, D3D11_SDK_VERSION, &g_dev, &got, &g_ctx))) {
         std::fprintf(stderr, "[native] no Direct3D 11 device\n");
         return false;
     }
@@ -348,6 +394,28 @@ bool open_device() {
         g_dev->CreatePixelShader(b->GetBufferPointer(), b->GetBufferSize(), nullptr, p.to);
         b->Release();
     }
+    if (g_opt.rov) {
+        // D3D11_FEATURE_DATA_D3D11_OPTIONS2 (feature 14), which not every SDK's header has
+        struct {
+            BOOL stencil_ref, typed_uav_load, rovs;
+            UINT conservative, tiled;
+            BOOL map_default, standard_swizzle, unified;
+        } o2{};
+        if (SUCCEEDED(g_dev->CheckFeatureSupport(static_cast<D3D11_FEATURE>(14), &o2, sizeof o2)) && o2.rovs) {
+            const D3D_SHADER_MACRO with[] = {{"WITH_ROV", "1"}, {nullptr, nullptr}};
+            if (compile("ps_rov", "ps_5_0", &b, with)) {
+                if (const HRESULT hr = g_dev->CreatePixelShader(b->GetBufferPointer(), b->GetBufferSize(), nullptr, &g_ps_rov); FAILED(hr)) std::fprintf(stderr, "[native] ps_rov: %08lX\n", static_cast<unsigned long>(hr));
+                b->Release();
+            }
+            if (g_ps_rov && compile("ps_rov_depth", "ps_5_0", &b, with)) {
+                g_dev->CreatePixelShader(b->GetBufferPointer(), b->GetBufferSize(), nullptr, &g_ps_rov_depth);
+                b->Release();
+            }
+        }
+        if (g_ps_rov && os::env("PS2_NATIVE_XWAIT").empty()) find_uav_overlap();
+        if (g_opt.log || g_opt.stats) std::fprintf(stderr, "[native] ordered draws without a wait between them: %s\n", g_uav_overlap_begin ? "yes" : "no");
+        if (!g_ps_rov) std::fprintf(stderr, "[native] the card has no rasterizer ordered views: blends are rounded as the card does it\n");
+    }
     D3D11_BUFFER_DESC bd{};
     bd.ByteWidth = kVbBytes, bd.Usage = D3D11_USAGE_DYNAMIC, bd.BindFlags = D3D11_BIND_VERTEX_BUFFER, bd.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
     g_dev->CreateBuffer(&bd, nullptr, &g_vb);
@@ -389,15 +457,17 @@ bool open_device() {
 
 // a helper pass: a rectangle with one of the small pixel shaders. Leaves nothing bound that a batch relies on.
 void quad_pass(ID3D11RenderTargetView *rtv, ID3D11DepthStencilView *dsv, u32 tw, u32 th, ID3D11PixelShader *ps, ID3D11ShaderResourceView *srv, const QuadConst &qc, ID3D11BlendState *blend,
-               ID3D11DepthStencilState *ds, ID3D11ShaderResourceView *srv1 = nullptr, const PsConst *pc = nullptr) {
+               ID3D11DepthStencilState *ds, ID3D11ShaderResourceView *srv1 = nullptr, const PsConst *pc = nullptr, float factor = 1.0f) {
     g_bound.valid = false;
+    uav_overlap(false);
     ID3D11ShaderResourceView *none[2] = {nullptr, nullptr};
     g_ctx->PSSetShaderResources(0, 2, none);
     g_ctx->OMSetRenderTargets(1, &rtv, dsv);
     const D3D11_VIEWPORT vp{0, 0, static_cast<float>(tw), static_cast<float>(th), 0, 1};
     g_ctx->RSSetViewports(1, &vp);
     g_ctx->RSSetState(g_rs_plain);
-    g_ctx->OMSetBlendState(blend, nullptr, 0xFFFFFFFF);
+    const float factors[4] = {factor, factor, factor, factor};
+    g_ctx->OMSetBlendState(blend, factors, 0xFFFFFFFF);
     g_ctx->OMSetDepthStencilState(ds, 0);
     D3D11_MAPPED_SUBRESOURCE m{};
     if (SUCCEEDED(g_ctx->Map(g_cb_quad, 0, D3D11_MAP_WRITE_DISCARD, 0, &m))) {
@@ -559,6 +629,7 @@ struct Target {
     u32 s = 1;         // the card's pixels to a GS pixel, each way
     ID3D11Texture2D *tex = nullptr;
     ID3D11RenderTargetView *rtv = nullptr;
+    ID3D11UnorderedAccessView *uav = nullptr;
     ID3D11DepthStencilView *dsv = nullptr;
     ID3D11ShaderResourceView *srv = nullptr;
     u64 have = 0, dirty = 0;
@@ -611,7 +682,7 @@ void rows_bytes(const Target &t, u64 rows, u32 &a, u32 &b) {
 u64 g_stamp = 0;
 void free_target(Target &t) {
     t.stamp = ++g_stamp;
-    release(t.rtv), release(t.dsv), release(t.srv), release(t.tex);
+    release(t.rtv), release(t.uav), release(t.dsv), release(t.srv), release(t.tex);
 }
 
 bool alloc_target(Target &t, u32 h) {
@@ -627,10 +698,19 @@ bool alloc_target(Target &t, u32 h) {
         sv.Format = DXGI_FORMAT_R32_FLOAT, sv.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D, sv.Texture2D.MipLevels = 1;
         g_dev->CreateShaderResourceView(t.tex, &sv, &t.srv);
     } else {
-        t.tex = make_texture(t.w * t.s, t.h * t.s, DXGI_FORMAT_R8G8B8A8_UNORM, D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE);
+        t.tex = make_texture(t.w * t.s, t.h * t.s, g_ps_rov ? DXGI_FORMAT_R8G8B8A8_TYPELESS : DXGI_FORMAT_R8G8B8A8_UNORM, D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE | (g_ps_rov ? D3D11_BIND_UNORDERED_ACCESS : 0));
         if (!t.tex) return false;
-        g_dev->CreateRenderTargetView(t.tex, nullptr, &t.rtv);
-        g_dev->CreateShaderResourceView(t.tex, nullptr, &t.srv);
+        D3D11_RENDER_TARGET_VIEW_DESC rv{};
+        rv.Format = DXGI_FORMAT_R8G8B8A8_UNORM, rv.ViewDimension = D3D11_RTV_DIMENSION_TEXTURE2D;
+        g_dev->CreateRenderTargetView(t.tex, &rv, &t.rtv);
+        D3D11_SHADER_RESOURCE_VIEW_DESC sv{};
+        sv.Format = DXGI_FORMAT_R8G8B8A8_UNORM, sv.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D, sv.Texture2D.MipLevels = 1;
+        g_dev->CreateShaderResourceView(t.tex, &sv, &t.srv);
+        if (g_ps_rov) {
+            D3D11_UNORDERED_ACCESS_VIEW_DESC uv{};
+            uv.Format = DXGI_FORMAT_R32_UINT, uv.ViewDimension = D3D11_UAV_DIMENSION_TEXTURE2D;
+            g_dev->CreateUnorderedAccessView(t.tex, &uv, &t.uav);
+        }
     }
     t.have = t.dirty = 0;
     std::memset(t.gone, 0, sizeof t.gone);
@@ -654,10 +734,10 @@ ID3D11Texture2D *one_to_one(const Target &t, u32 y0, u32 y1) {
 void put_pixels(Target &t, u32 x0, u32 y0, u32 x1, u32 y1, const u32 *pixels, u32 pitch) {
     const D3D11_BOX box{x0, y0, 0, x1, y1, 1};
     if (t.s == 1) {
-        g_ctx->UpdateSubresource(t.tex, 0, &box, pixels, pitch * 4, 0);
+        for_copy()->UpdateSubresource(t.tex, 0, &box, pixels, pitch * 4, 0);
         return;
     }
-    g_ctx->UpdateSubresource(g_one, 0, &box, pixels, pitch * 4, 0);
+    for_copy()->UpdateSubresource(g_one, 0, &box, pixels, pitch * 4, 0);
     const float fw = static_cast<float>(t.w), fh = static_cast<float>(t.h), l = static_cast<float>(x0), tp = static_cast<float>(y0), r = static_cast<float>(x1), b = static_cast<float>(y1);
     const QuadConst qc{{-1.0f + 2.0f * l / fw, 1.0f - 2.0f * tp / fh, -1.0f + 2.0f * r / fw, 1.0f - 2.0f * b / fh}, {l, tp, r, b}};
     quad_pass(t.rtv, nullptr, t.w * t.s, t.h * t.s, g_ps_up, g_one_srv, qc, g_blend_off, g_ds_off);
@@ -690,9 +770,9 @@ void flush_rows(Target &t, u64 rows) {
         // through a whole-number copy: a depth texture cannot be copied in part
         QuadConst qc{{-1.0f, 1.0f - 2.0f * static_cast<float>(y0) / kMaxSide, -1.0f + 2.0f * static_cast<float>(t.w) / kMaxSide, 1.0f - 2.0f * static_cast<float>(y1) / kMaxSide}, {static_cast<float>(t.s), 0, 0, 0}};
         quad_pass(g_zscratch_rtv, nullptr, kMaxSide, kMaxSide, g_ps_depth_out, t.srv, qc, g_blend_off, g_ds_off);
-        g_ctx->CopySubresourceRegion(stage, 0, 0, 0, 0, g_zscratch, 0, &box);
+        for_copy()->CopySubresourceRegion(stage, 0, 0, 0, 0, g_zscratch, 0, &box);
     } else {
-        g_ctx->CopySubresourceRegion(stage, 0, 0, 0, 0, one_to_one(t, y0, y1), 0, &box);
+        for_copy()->CopySubresourceRegion(stage, 0, 0, 0, 0, one_to_one(t, y0, y1), 0, &box);
     }
     D3D11_MAPPED_SUBRESOURCE m{};
     if (FAILED(g_ctx->Map(stage, 0, D3D11_MAP_READ, 0, &m))) {
@@ -779,7 +859,7 @@ void move_page(Target &t, s32 r, u32 k, Target &from, u32 sx, u32 sy) {
         return;
     }
     const D3D11_BOX box{sx * t.s, sy * t.s, 0, (sx + 64) * t.s, (sy + rh) * t.s, 1};
-    g_ctx->CopySubresourceRegion(t.tex, 0, dx * t.s, dy * t.s, 0, from.tex, 0, &box);
+    for_copy()->CopySubresourceRegion(t.tex, 0, dx * t.s, dy * t.s, 0, from.tex, 0, &box);
 }
 
 u64 move_rows(Target &t, u64 rows) {
@@ -830,7 +910,7 @@ void load_page(Target &t, s32 r, u32 k) {
     }
     const D3D11_BOX box{x0, y0, 0, x0 + 64, y1, 1};
     if (t.depth) {
-        g_ctx->UpdateSubresource(g_zscratch, 0, &box, g_scratch.data(), 64 * 4, 0);
+        for_copy()->UpdateSubresource(g_zscratch, 0, &box, g_scratch.data(), 64 * 4, 0);
         const float fw = static_cast<float>(t.w), fh = static_cast<float>(t.h), l = static_cast<float>(x0), tp = static_cast<float>(y0), rt = l + 64.0f, bt = static_cast<float>(y1);
         QuadConst qc{{-1.0f + 2.0f * l / fw, 1.0f - 2.0f * tp / fh, -1.0f + 2.0f * rt / fw, 1.0f - 2.0f * bt / fh}, {l, tp, rt, bt}};
         quad_pass(nullptr, t.dsv, t.w * t.s, t.h * t.s, g_ps_depth_in, g_zscratch_srv, qc, g_blend_none, g_ds_always);
@@ -892,7 +972,7 @@ void load_rows(Target &t, u64 rows) {
     }
     const D3D11_BOX box{0, y0, 0, t.w, y1, 1};
     if (t.depth) {
-        g_ctx->UpdateSubresource(g_zscratch, 0, &box, g_scratch.data(), t.w * 4, 0);
+        for_copy()->UpdateSubresource(g_zscratch, 0, &box, g_scratch.data(), t.w * 4, 0);
         // rows that are not asked for inside the span keep what they have: one rectangle per run of rows
         for (s32 r = r0; r <= r1;) {
             if (!((rows >> r) & 1)) {
@@ -1458,7 +1538,7 @@ bool download_direct(u32 psm, u32 bp, u32 bw, u32 sx, u32 sy, u32 w, u32 h) {
     // all the rows it holds that way around the ones asked for: the next rectangle is likely beside this one
     Timed timed(kTimeBack);
     const D3D11_BOX box{0, y0, 0, t->w, y1, 1};
-    g_ctx->CopySubresourceRegion(g_stage_rgba, 0, 0, 0, 0, one_to_one(*t, y0, y1), 0, &box);
+    for_copy()->CopySubresourceRegion(g_stage_rgba, 0, 0, 0, 0, one_to_one(*t, y0, y1), 0, &box);
     D3D11_MAPPED_SUBRESOURCE m{};
     {
         Timed wait(kTimeWait);
@@ -1596,7 +1676,7 @@ void reset_batch() {
 }
 
 void bind_draw(ID3D11RenderTargetView *rtv, ID3D11DepthStencilView *dsv, u32 w, u32 h, const s32 sc[4], ID3D11ShaderResourceView *srv0, ID3D11ShaderResourceView *srv1, ID3D11BlendState *blend,
-               ID3D11DepthStencilState *ds) {
+               ID3D11DepthStencilState *ds, ID3D11UnorderedAccessView *uav = nullptr, float zmax = 4294967296.0f, ID3D11UnorderedAccessView *zuav = nullptr) {
     Bound &b = g_bound;
     if (!b.valid) {
         const UINT stride = sizeof(GpuVertex), offset = 0;
@@ -1614,25 +1694,30 @@ void bind_draw(ID3D11RenderTargetView *rtv, ID3D11DepthStencilView *dsv, u32 w, 
         b.valid = true;
         b.rtv = reinterpret_cast<ID3D11RenderTargetView *>(~std::uintptr_t{0});
     }
-    if (b.rtv != rtv || b.dsv != dsv) {
+    if (!b.uav != !uav || !b.zuav != !zuav) g_ctx->PSSetShader(zuav ? g_ps_rov_depth : uav ? g_ps_rov : g_ps, nullptr, 0);
+    if (b.rtv != rtv || b.dsv != dsv || b.uav != uav || b.zuav != zuav) {
         // a texture that becomes the target is taken out of its texture slot by Direct3D: set the slots again below
         ID3D11ShaderResourceView *none[2] = {nullptr, nullptr};
         g_ctx->PSSetShaderResources(0, 2, none);
         b.srv0 = b.srv1 = nullptr;
-        g_ctx->OMSetRenderTargets(1, &rtv, dsv);
-        b.rtv = rtv, b.dsv = dsv;
+        uav_overlap(false);
+        ID3D11UnorderedAccessView *const uavs[2] = {uav, zuav};
+        if (uav) g_ctx->OMSetRenderTargetsAndUnorderedAccessViews(0, nullptr, dsv, 0, 2, uavs, nullptr);
+        else g_ctx->OMSetRenderTargets(1, &rtv, dsv);
+        b.rtv = rtv, b.dsv = dsv, b.uav = uav, b.zuav = zuav;
     }
-    if (b.vw != w || b.vh != h || b.vs != g_draw_s) {
+    if (uav) uav_overlap(true);
+    if (b.vw != w || b.vh != h || b.vs != g_draw_s || b.zmax != zmax) {
         b.vs = g_draw_s, b.sc[0] = -1;
         const D3D11_VIEWPORT vp{0, 0, static_cast<float>(w * g_draw_s), static_cast<float>(h * g_draw_s), 0, 1};
         g_ctx->RSSetViewports(1, &vp);
         D3D11_MAPPED_SUBRESOURCE m{};
         if (SUCCEEDED(g_ctx->Map(g_cb_vs, 0, D3D11_MAP_WRITE_DISCARD, 0, &m))) {
-            const float scale[4] = {2.0f / static_cast<float>(w), 2.0f / static_cast<float>(h), 0.5f / static_cast<float>(g_draw_s), 0};
+            const float scale[4] = {2.0f / static_cast<float>(w), 2.0f / static_cast<float>(h), 0.5f / static_cast<float>(g_draw_s), zmax / 4294967296.0f};
             std::memcpy(m.pData, scale, sizeof scale);
             g_ctx->Unmap(g_cb_vs, 0);
         }
-        b.vw = w, b.vh = h;
+        b.vw = w, b.vh = h, b.zmax = zmax;
     }
     if (std::memcmp(b.sc, sc, sizeof b.sc)) {
         const LONG k = static_cast<LONG>(g_draw_s);
@@ -1793,7 +1878,7 @@ bool resolve_texture(const Context &c, const Target *drawn, const Target *drawn_
                         s32 r0, r1;
                         rows_span(rows, r0, r1);
                         const D3D11_BOX box{0, static_cast<UINT>(r0 * rh) * t->s, 0, t->w * t->s, std::min<UINT>(static_cast<UINT>((r1 + 1) * rh), t->h) * t->s, 1};
-                        g_ctx->CopySubresourceRegion(g_selfcopy, 0, 0, box.top, 0, t->tex, 0, &box);
+                        for_copy()->CopySubresourceRegion(g_selfcopy, 0, 0, box.top, 0, t->tex, 0, &box);
                     }
                     out.srv = g_selfcopy_srv;
                 } else {
@@ -1872,7 +1957,7 @@ bool try_shuffle(const Context &c) {
     src->used = g_frame;
     const u32 mask16 = ((fbmsk >> 3) & 0x1Fu) | ((fbmsk >> 6) & 0x3E0u) | ((fbmsk >> 9) & 0x7C00u) | ((fbmsk >> 16) & 0x8000u);
     const D3D11_BOX box{0, 0, 0, width * dst->s, rows * 32 * dst->s, 1};
-    g_ctx->CopySubresourceRegion(g_dstcopy, 0, 0, 0, 0, dst->tex, 0, &box);
+    for_copy()->CopySubresourceRegion(g_dstcopy, 0, 0, 0, 0, dst->tex, 0, &box);
     PsConst pc{};
     pc.scale = static_cast<s32>(dst->s);
     pc.fbmask = mask16;
@@ -1999,10 +2084,20 @@ void draw_batch() {
         return;
     }
 
+    // Where the card can order the shaders of one pixel, whatever reads the buffer is done there, exactly (ps_rov). Not where a pixel that
+    // is thrown out by a test must also leave the depth alone: the depth is written before that shader. Those (three or four batches a
+    // frame) do the depth in the shader too (ps_rov_depth), on a copy of the depth buffer.
+    const bool reads_buffer = need_dst || two || (blending && (ba == 1 || bb == 1 || bd == 1 || bc == 1));
+    const bool drops_depth = wz && (date || (!at_always && !at_never && afail != 2));
+    const bool rov_depth = g_ps_rov_depth && tc && tz && reads_buffer && drops_depth;
+    const bool rov = g_ps_rov && tc && reads_buffer && (!drops_depth || rov_depth);
+    if (rov) g_n.rov_batches++, g_n.rov_depth += rov_depth;
+    else if (g_ps_rov && tc && reads_buffer) g_n.rov_not++;
+
     // The card's blend factor ends at 1 where the GS's goes to 255/128. Where this batch's factor can be larger: its pixels with a
     // larger factor are drawn apart, from a copy of the buffer (or the whole batch is, one primitive at a time, when it is small).
     bool over = false;
-    if (blending && !need_dst && !two) {
+    if (blending && !need_dst && !two && !rov) {
         const bool limited = hb.mode == 4 || hb.src == D3D11_BLEND_SRC1_COLOR || hb.src == D3D11_BLEND_INV_SRC1_COLOR || hb.dst == D3D11_BLEND_SRC1_COLOR || hb.dst == D3D11_BLEND_INV_SRC1_COLOR;
         u32 bound = fix;
         if (bc == 0) {
@@ -2015,7 +2110,7 @@ void draw_batch() {
             else over = true, g_n.over_batches++;
         }
     }
-    if (g_opt.overlap && (two || over)) [[unlikely]] {
+    if (g_opt.overlap && !rov && (two || over)) [[unlikely]] {
         const s32 box[4] = {scx0, scy0, scx1, scy1};
         count_overlap(two ? 0 : 1, g_bvpp, box);
     }
@@ -2059,7 +2154,13 @@ void draw_batch() {
     } passes[2];
     int np = 0;
     const u32 test = at_always || at_never ? 0u : atst + 1u;
-    if (!test) passes[np++] = {0, 0, wz, cmask, 0};
+    if (rov) {
+        // one pass, whatever the test: the shader settles it pixel by pixel
+        if (rov_depth) passes[np++] = {test, 3, wz, cmask, 0};
+        else if (!test || afail == 1) passes[np++] = {0, 0, wz, cmask, 0};
+        else if (afail == 0 || afail == 2) passes[np++] = {test, 1, wz, cmask, 0};  // ZB_ONLY: the depth is written before, for all
+        else passes[np++] = {test, 3, wz, cmask, 0};
+    } else if (!test) passes[np++] = {0, 0, wz, cmask, 0};
     else if (afail == 0) passes[np++] = {test, 0, wz, cmask, 0};
     else if (afail == 1) {
         if (!wz) passes[np++] = {0, 0, false, cmask, 0};
@@ -2111,13 +2212,13 @@ void draw_batch() {
     }
 
     if (g_opt.stats) [[unlikely]] {
-        // which blends the game uses and how each is done: 0 none, 1 the card's, 2 twice with the destination's alpha, 3 in the shader
-        const u32 how = !wfb ? 9u : need_dst ? 3u : two ? 2u : blending ? 1u : 0u;
+        // which blends the game uses and how each is done: 0 none, 1 the card's, 2 twice with the destination's alpha, 3 in the shader, 4 in the shader in order (5: with the depth written)
+        const u32 how = !wfb ? 9u : rov ? (wz ? 5u : 4u) : need_dst ? 3u : two ? 2u : blending ? 1u : 0u;
         const u32 key = (abe ? ba | (bb << 2) | (bc << 4) | (bd << 6) : 0x100u) | (how << 12) | (framekind << 16) | ((mask & 0xFFFFFFu ? 1u : 0u) << 20) | ((mask >> 24 ? 1u : 0u) << 21) |
                         ((bc == 2 && abe ? fix : 0u) << 24);
         auto &e = g_blend_use[key];
         e.first++, e.second += g_bprims;
-        if (need_dst) {
+        if (need_dst && !rov) {
             auto &w = g_sw_where[(fbp << 8) | fbw | (g_bprims <= g_opt.sw_prims ? 0x80000000u : 0u)];
             w.first++, w.second += static_cast<u64>(x1 - x0) * static_cast<u64>(y1 - y0);
         }
@@ -2134,6 +2235,36 @@ void draw_batch() {
         ID3D11DepthStencilState *ds = tz ? depth_state(static_cast<int>(ztst), ps.zwrite) : g_ds_off;
         ID3D11RenderTargetView *rtv = tc ? tc->rtv : nullptr;
         ID3D11DepthStencilView *dsv = tz ? tz->dsv : nullptr;
+        if (rov) {
+            pc.blend = 5;
+            pc.fbmask = mask | ~bits_used;
+            if (rov_depth) {
+                const u32 zw = tz->w * tz->s, zh = tz->h * tz->s;
+                if (!g_zrov || g_zrov_w != zw || g_zrov_h != zh) {
+                    release(g_zrov_uav), release(g_zrov);
+                    g_zrov = make_texture(zw, zh, DXGI_FORMAT_R32_TYPELESS, D3D11_BIND_UNORDERED_ACCESS);
+                    if (!g_zrov) return;
+                    D3D11_UNORDERED_ACCESS_VIEW_DESC uv{};
+                    uv.Format = DXGI_FORMAT_R32_FLOAT, uv.ViewDimension = D3D11_UAV_DIMENSION_TEXTURE2D;
+                    g_dev->CreateUnorderedAccessView(g_zrov, &uv, &g_zrov_uav);
+                    g_zrov_w = zw, g_zrov_h = zh;
+                }
+                pc.ztst = ztst, pc.zwrite = ps.zwrite, pc.afail = afail;
+                set_ps_const(pc);
+                for_copy()->CopyResource(g_zrov, tz->tex);
+                bind_draw(nullptr, nullptr, size_of->w, size_of->h, sc, tex.srv, nullptr, g_blend_off, g_ds_off, tc->uav, 4294967296.0f, g_zrov_uav);
+                g_ctx->Draw(count, first);
+                bind_draw(tc->rtv, nullptr, size_of->w, size_of->h, sc, nullptr, nullptr, g_blend_off, g_ds_off);  // (lets go of the copy)
+                for_copy()->CopyResource(tz->tex, g_zrov);
+                g_n.draws++;
+                continue;
+            }
+            set_ps_const(pc);
+            bind_draw(nullptr, dsv, size_of->w, size_of->h, sc, tex.srv, nullptr, g_blend_off, ds, tc->uav, pc.zmax);
+            g_ctx->Draw(count, first);
+            g_n.draws++;
+            continue;
+        }
         if (need_dst && ps.cmask) {
             // the shader reads the destination from a copy and puts out the finished pixel
             pc.blend = 5;
@@ -2152,7 +2283,7 @@ void draw_batch() {
                     const s32 by0 = std::max(static_cast<s32>(std::ceil(std::max(py0, -4096.0f))), sc[1]), by1 = std::min(static_cast<s32>(std::ceil(std::min(py1, 8192.0f))), sc[3]);
                     if (bx0 >= bx1 || by0 >= by1) continue;
                     const D3D11_BOX box{static_cast<UINT>(bx0) * g_draw_s, static_cast<UINT>(by0) * g_draw_s, 0, static_cast<UINT>(bx1) * g_draw_s, static_cast<UINT>(by1) * g_draw_s, 1};
-                    g_ctx->CopySubresourceRegion(g_dstcopy, 0, box.left, box.top, 0, tc->tex, 0, &box);
+                    for_copy()->CopySubresourceRegion(g_dstcopy, 0, box.left, box.top, 0, tc->tex, 0, &box);
                     g_ctx->Draw(g_bvpp, first + k * g_bvpp);
                     g_n.draws++;
                 }
@@ -2160,7 +2291,7 @@ void draw_batch() {
                 g_n.sw_inexact++;
                 const D3D11_BOX box{static_cast<UINT>(std::max(x0, sc[0])) * g_draw_s, static_cast<UINT>(std::max(y0, sc[1])) * g_draw_s, 0, static_cast<UINT>(std::min(x1, sc[2])) * g_draw_s, static_cast<UINT>(std::min(y1, sc[3])) * g_draw_s, 1};
                 if (box.left < box.right && box.top < box.bottom) {
-                    g_ctx->CopySubresourceRegion(g_dstcopy, 0, box.left, box.top, 0, tc->tex, 0, &box);
+                    for_copy()->CopySubresourceRegion(g_dstcopy, 0, box.left, box.top, 0, tc->tex, 0, &box);
                     g_ctx->Draw(count, first);
                     g_n.draws++;
                 }
@@ -2205,7 +2336,7 @@ void draw_batch() {
             const D3D11_BOX box{static_cast<UINT>(std::max(x0, sc[0])) * g_draw_s, static_cast<UINT>(std::max(y0, sc[1])) * g_draw_s, 0, static_cast<UINT>(std::min(x1, sc[2])) * g_draw_s, static_cast<UINT>(std::min(y1, sc[3])) * g_draw_s, 1};
             if (box.left < box.right && box.top < box.bottom) {
                 bind_draw(rtv, dsv, size_of->w, size_of->h, sc, tex.srv, nullptr, g_blend_off, ds);
-                g_ctx->CopySubresourceRegion(g_dstcopy, 0, box.left, box.top, 0, tc->tex, 0, &box);
+                for_copy()->CopySubresourceRegion(g_dstcopy, 0, box.left, box.top, 0, tc->tex, 0, &box);
                 bind_draw(rtv, dsv, size_of->w, size_of->h, sc, tex.srv, g_dstcopy_srv, g_blend_off, ds);
                 g_ctx->Draw(count, first);
             }
@@ -2779,7 +2910,29 @@ struct Shown {
     bool ok = false;
     u32 fbp = 0, fbw = 0, psm = 0, dbx = 0, dby = 0, w = 0, h = 0;
     bool halved = false;
+    s32 x = 0, y = 0;  // circuit 1: where its rectangle starts in the picture
+    u32 alpha = 0;     // and how much of it is seen, of 255 (0: not at all)
 };
+// The first read circuit as PMODE (both on, MMOD: the fixed ALP, SLBG clear: over circuit 2) lays it over the second.
+Shown shown_over() {
+    Shown o;
+    const PrivRegs &r = g_regs;
+    if (!g_opt.merge || !g_have_regs || (r.pmode & 3u) != 3u || !(r.pmode & 0x20u) || (r.pmode & 0x80u) || (r.dispfb1 == r.dispfb2 && r.display1 == r.display2)) return o;
+    const u32 magh1 = (static_cast<u32>(r.display1 >> 23) & 0xFu) + 1, magh2 = (static_cast<u32>(r.display2 >> 23) & 0xFu) + 1;
+    const u32 magv1 = (static_cast<u32>(r.display1 >> 27) & 3u) + 1, magv2 = (static_cast<u32>(r.display2 >> 27) & 3u) + 1;
+    if (magh1 != magh2 || magv1 != magv2) return o;  // (not seen in this game)
+    o.x = (static_cast<s32>(r.display1 & 0xFFFu) - static_cast<s32>(r.display2 & 0xFFFu)) / static_cast<s32>(magh2);
+    o.y = (static_cast<s32>((r.display1 >> 12) & 0x7FFu) - static_cast<s32>((r.display2 >> 12) & 0x7FFu)) / static_cast<s32>(magv2);
+    if (g_opt.merge < 2 && r.dispfb1 == r.dispfb2 && std::abs(o.x) <= 1 && std::abs(o.y) <= 1) return o;
+    const u64 fb = r.dispfb1;
+    o.fbp = (static_cast<u32>(fb) & 0x1FFu) * 32, o.fbw = static_cast<u32>(fb >> 9) & 0x3Fu, o.psm = static_cast<u32>(fb >> 15) & 0x1Fu;
+    o.dbx = static_cast<u32>(fb >> 32) & 0x7FFu, o.dby = static_cast<u32>(fb >> 43) & 0x7FFu;
+    o.w = ((static_cast<u32>(r.display1 >> 32) & 0xFFFu) + 1) / magh1, o.h = picture_lines(r.display1 & ~(0x7FFull << 12), r.smode2);
+    o.halved = (r.smode2 & 3u) == 3u;
+    o.alpha = static_cast<u32>(r.pmode >> 8) & 0xFFu;
+    o.ok = o.alpha && o.w && o.h && o.w <= 2048 && o.h <= 2048;
+    return o;
+}
 Shown shown() {
     Shown s;
     const PrivRegs &r = g_regs;
@@ -2797,11 +2950,8 @@ Shown shown() {
     return s;
 }
 
-// As gs.cpp's display(), from graphics memory. The second read circuit's rectangle over the first (DisplayOverlay) is not merged.
-bool picture(std::vector<u32> &rgba, u32 &width, u32 &height) {
-    flush_batch();
-    const Shown s = shown();
-    if (!s.ok) return false;
+// One read circuit's rectangle: from the card at its scale, or from graphics memory as gs.cpp's display() reads it.
+bool circuit_picture(const Shown &s, std::vector<u32> &rgba, u32 &width, u32 &height) {
     const u32 rows = s.halved ? (s.h + 1) / 2 : s.h;
     if (g_s > 1 && g_opt.direct && scale_for(s.fbp, s.fbw) > 1) {
         // at a larger scale: the buffer's own pixels, straight from the card
@@ -2818,7 +2968,7 @@ bool picture(std::vector<u32> &rgba, u32 &width, u32 &height) {
             D3D11_MAPPED_SUBRESOURCE m{};
             if (g_stage_big) {
                 const D3D11_BOX box{s.dbx * t->s, s.dby * t->s, 0, s.dbx * t->s + w, s.dby * t->s + h, 1};
-                g_ctx->CopySubresourceRegion(g_stage_big, 0, 0, 0, 0, t->tex, 0, &box);
+                for_copy()->CopySubresourceRegion(g_stage_big, 0, 0, 0, 0, t->tex, 0, &box);
                 if (SUCCEEDED(g_ctx->Map(g_stage_big, 0, D3D11_MAP_READ, 0, &m))) {
                     width = w, height = s.h * t->s;
                     rgba.resize(static_cast<std::size_t>(width) * height);
@@ -2847,6 +2997,42 @@ bool picture(std::vector<u32> &rgba, u32 &width, u32 &height) {
     return true;
 }
 
+bool picture(std::vector<u32> &rgba, u32 &width, u32 &height) {
+    flush_batch();
+    const Shown s = shown();
+    if (!s.ok || !circuit_picture(s, rgba, width, height)) return false;
+    const Shown o = shown_over();
+    static std::vector<u32> over;
+    u32 ow = 0, oh = 0;
+    if (!o.ok || !circuit_picture(o, over, ow, oh)) return true;
+    const s32 k = static_cast<s32>(height / s.h), ok = static_cast<s32>(oh / o.h);
+    const s32 x0 = std::max(o.x * k, 0), x1 = std::min((o.x + static_cast<s32>(o.w)) * k, static_cast<s32>(width));
+    const s32 y0 = std::max(o.y * k, 0), y1 = std::min((o.y + static_cast<s32>(o.h)) * k, static_cast<s32>(height));
+    for (s32 y = y0; y < y1; ++y) {
+        u32 *d = rgba.data() + static_cast<std::size_t>(y) * width;
+        const u32 *from = over.data() + static_cast<std::size_t>((y - o.y * k) * ok / k) * ow;
+        for (s32 x = x0; x < x1; ++x) {
+            const u32 a = from[(x - o.x * k) * ok / k], b = d[x];
+            u32 c = 0xFF000000u;
+            for (int sh = 0; sh < 24; sh += 8) c |= ((((a >> sh) & 0xFFu) * o.alpha + ((b >> sh) & 0xFFu) * (255u - o.alpha) + 127u) / 255u) << sh;
+            d[x] = c;
+        }
+    }
+    return true;
+}
+
+// Is a read circuit's rectangle on the card? Its rows are brought there; uv: the rectangle in the buffer's own pixels.
+ID3D11ShaderResourceView *circuit_on_card(const Shown &s, float (&uv)[4]) {
+    Target *t = g_opt.direct ? find_target(false, s.fbp, s.fbw, color_layout(s.psm)) : nullptr;
+    if (!t) return nullptr;
+    const u32 src_rows = s.halved ? (s.h + 1) / 2 : s.h;
+    const s32 rh = static_cast<s32>(t->row_height());
+    load_rows(*t, row_mask(static_cast<s32>(s.dby) / rh, static_cast<s32>(s.dby + src_rows - 1) / rh) & row_mask(0, static_cast<s32>(t->rows()) - 1));
+    const float k = static_cast<float>(t->s);
+    uv[0] = static_cast<float>(s.dbx) * k, uv[1] = static_cast<float>(s.dby) * k, uv[2] = uv[0] + static_cast<float>(s.w) * k, uv[3] = uv[1] + static_cast<float>(src_rows) * k;
+    return t->srv;
+}
+
 void present() {
     if (!g_swap || !g_back) return;
     Timed timed(kTimePresent);
@@ -2858,19 +3044,14 @@ void present() {
         std::fprintf(stderr, "[native] present: ok %d fb %X bw %u psm %02X at %u,%u %ux%u halved %d window %ux%u target %p\n", s.ok, s.fbp, s.fbw, s.psm, s.dbx, s.dby, s.w, s.h, s.halved, g_win_w,
                      g_win_h, static_cast<void *>(find_target(false, s.fbp, s.fbw, color_layout(s.psm))));
     if (s.ok) {
-        ID3D11ShaderResourceView *srv = nullptr;
-        float u0 = 0, v0 = 0, u1 = 0, v1 = 0;
-        const int layout = color_layout(s.psm);
-        Target *t = g_opt.direct ? find_target(false, s.fbp, s.fbw, layout) : nullptr;
-        const u32 src_rows = s.halved ? (s.h + 1) / 2 : s.h;
-        if (t) {
-            const s32 rh = static_cast<s32>(t->row_height());
-            const u64 rows = row_mask(static_cast<s32>(s.dby) / rh, static_cast<s32>(s.dby + src_rows - 1) / rh) & row_mask(0, static_cast<s32>(t->rows()) - 1);
-            load_rows(*t, rows);
-            srv = t->srv;
-            const float k = static_cast<float>(t->s);
-            u0 = static_cast<float>(s.dbx) * k, v0 = static_cast<float>(s.dby) * k, u1 = u0 + static_cast<float>(s.w) * k, v1 = v0 + static_cast<float>(src_rows) * k;
-        } else {
+        float uv[4] = {};
+        const Shown o = shown_over();
+        float ouv[4] = {};
+        ID3D11ShaderResourceView *over = o.ok ? circuit_on_card(o, ouv) : nullptr;
+        ID3D11ShaderResourceView *srv = !o.ok || over ? circuit_on_card(s, uv) : nullptr;
+        if (!srv) {
+            // (the two circuits are merged in it)
+            over = nullptr;
             static std::vector<u32> pixels;
             u32 w = 0, h = 0;
             if (picture(pixels, w, h)) {
@@ -2880,9 +3061,9 @@ void present() {
                     if (g_pic_tex) g_dev->CreateShaderResourceView(g_pic_tex, nullptr, &g_pic_srv);
                     g_pic_w = w, g_pic_h = h;
                 }
-                if (g_pic_tex) g_ctx->UpdateSubresource(g_pic_tex, 0, nullptr, pixels.data(), w * 4, 0);
+                if (g_pic_tex) for_copy()->UpdateSubresource(g_pic_tex, 0, nullptr, pixels.data(), w * 4, 0);
                 srv = g_pic_srv;
-                u1 = static_cast<float>(w), v1 = static_cast<float>(h);
+                uv[0] = uv[1] = 0, uv[2] = static_cast<float>(w), uv[3] = static_cast<float>(h);
             }
         }
         if (srv) {
@@ -2892,8 +3073,20 @@ void present() {
             const float win = static_cast<float>(g_win_w) / static_cast<float>(std::max(g_win_h, 1u));
             if (win > aspect) sx = aspect / win;
             else sy = win / aspect;
-            const QuadConst qc{{-sx, sy, sx, -sy}, {u0, v0, u1, v1}};
+            const QuadConst qc{{-sx, sy, sx, -sy}, {uv[0], uv[1], uv[2], uv[3]}};
             quad_pass(g_back, nullptr, g_win_w, g_win_h, g_ps_show, srv, qc, g_blend_off, g_ds_off);
+            if (over) {
+                // circuit 1's rectangle over it, cut to the picture
+                const float x0 = static_cast<float>(std::max(o.x, 0)), y0 = static_cast<float>(std::max(o.y, 0));
+                const float x1 = static_cast<float>(std::min<s32>(o.x + static_cast<s32>(o.w), static_cast<s32>(s.w))), y1 = static_cast<float>(std::min<s32>(o.y + static_cast<s32>(o.h), static_cast<s32>(s.h)));
+                const float fx = 2.0f * sx / static_cast<float>(s.w), fy = 2.0f * sy / static_cast<float>(s.h);
+                const float ku = (ouv[2] - ouv[0]) / static_cast<float>(o.w), kv = (ouv[3] - ouv[1]) / static_cast<float>(o.h);
+                const QuadConst oc{{-sx + x0 * fx, sy - y0 * fy, -sx + x1 * fx, sy - y1 * fy},
+                                   {ouv[0] + (x0 - static_cast<float>(o.x)) * ku, ouv[1] + (y0 - static_cast<float>(o.y)) * kv, ouv[0] + (x1 - static_cast<float>(o.x)) * ku, ouv[1] + (y1 - static_cast<float>(o.y)) * kv}};
+                static ID3D11BlendState *mix = nullptr;
+                if (!mix) mix = make_blend(true, D3D11_BLEND_BLEND_FACTOR, D3D11_BLEND_INV_BLEND_FACTOR, D3D11_BLEND_OP_ADD, 7);
+                if (x0 < x1 && y0 < y1) quad_pass(g_back, nullptr, g_win_w, g_win_h, g_ps_show, over, oc, mix, g_ds_off, nullptr, nullptr, static_cast<float>(o.alpha) / 255.0f);
+            }
         }
     }
     if (g_overlay_srv) {
@@ -2912,6 +3105,33 @@ void present() {
     ++g_presented;
 }
 
+// PS2_NATIVE_STATS: how long the card works on a frame, by its own clock (from the first call after a vertical blank to the next blank).
+double g_card_ms = 0.0;
+u64 g_card_frames = 0;
+void card_clock() {
+    struct Set {
+        ID3D11Query *whole = nullptr, *from = nullptr, *to = nullptr;
+        bool used = false;
+    };
+    static Set sets[8];
+    static u32 at = 0;
+    Set &now = sets[at % 8];
+    if (now.used) g_ctx->End(now.to), g_ctx->End(now.whole);
+    Set &next = sets[++at % 8];
+    if (next.used) {
+        D3D11_QUERY_DATA_TIMESTAMP_DISJOINT d{};
+        u64 a = 0, b = 0;
+        if (g_ctx->GetData(next.whole, &d, sizeof d, 0) == S_OK && !d.Disjoint && g_ctx->GetData(next.from, &a, 8, 0) == S_OK && g_ctx->GetData(next.to, &b, 8, 0) == S_OK)
+            g_card_ms += static_cast<double>(b - a) * 1000.0 / static_cast<double>(d.Frequency), g_card_frames++;
+    } else {
+        const D3D11_QUERY_DESC w{D3D11_QUERY_TIMESTAMP_DISJOINT, 0}, t{D3D11_QUERY_TIMESTAMP, 0};
+        g_dev->CreateQuery(&w, &next.whole), g_dev->CreateQuery(&t, &next.from), g_dev->CreateQuery(&t, &next.to);
+        if (!next.whole || !next.from || !next.to) return;
+        next.used = true;
+    }
+    g_ctx->Begin(next.whole), g_ctx->End(next.from);
+}
+
 void print_stats(const char *when) {
     const Counters &n = g_n;
     const auto u = [](u64 v) { return static_cast<unsigned long long>(v); };
@@ -2926,6 +3146,8 @@ void print_stats(const char *when) {
     for (int i = 0; i < kTimes; ++i) std::fprintf(stderr, ", %s %.2f", kTimeNames[i], g_time[i] / static_cast<double>(std::max<u64>(g_frame, 1)));
     const double fr = static_cast<double>(std::max<u64>(g_frame, 1));
     std::fprintf(stderr, " (batches hold the read backs, loads and textures they start) | GIF data %.2f, downloads %.2f, vertical blank %.2f, picture %.2f, card after the frame %.2f | a frame: %.0f primitives in %.0f batches\n", g_busy_part[0] / fr, g_busy_part[1] / fr, g_busy_part[2] / fr, g_busy_part[3] / fr, g_xsync_ms / fr, static_cast<double>(g_seen_prims) / fr, static_cast<double>(g_seen_batches) / fr);
+    std::fprintf(stderr, "[native]   the card, by its own clock: %.2f ms a frame (%llu frames)\n", g_card_ms / static_cast<double>(std::max<u64>(g_card_frames, 1)), u(g_card_frames));
+    if (g_ps_rov) std::fprintf(stderr, "[native]   blended in order in the shader: %llu batches (%llu with the depth too), %llu not\n", u(n.rov_batches), u(n.rov_depth), u(n.rov_not));
     if (std::strcmp(when, "at")) {
         {
             int said = 0;
@@ -2933,7 +3155,7 @@ void print_stats(const char *when) {
                 if (said++ < 8)
                     std::fprintf(stderr, "[native]   read circuits: PMODE %04llX DISPFB1 %llX DISPFB2 %llX DISPLAY1 %llX DISPLAY2 %llX: %llu times%s\n", static_cast<unsigned long long>(k[0]), static_cast<unsigned long long>(k[1]),
                                  static_cast<unsigned long long>(k[2]), static_cast<unsigned long long>(k[3]), static_cast<unsigned long long>(k[4]), static_cast<unsigned long long>(n),
-                                 (k[0] & 3u) == 3u && (k[1] != k[2] || k[3] != k[4]) ? " (both on and not the same: only the second is shown)" : "");
+                                 (k[0] & 3u) == 3u && (k[1] != k[2] || k[3] != k[4]) ? " (both on and not the same: see PS2_NATIVE_MERGE)" : "");
         }
         {
             int said = 0;
@@ -3033,6 +3255,8 @@ void b_vsync(const PrivRegs &regs) {
     flush_batch();
     g_regs = regs, g_have_regs = true;
     present();
+    uav_overlap(false);
+    if (g_opt.stats) card_clock();
     g_ctx->Flush();  // the card starts on the frame now, not at the next read back
     static const bool xsync = !os::env("PS2_NATIVE_XSYNC").empty();  // measurement: how long the card still needs for the frame
     if (xsync) {
@@ -3114,7 +3338,7 @@ void b_overlay(const u32 *rgba, u32 width, u32 height, u32 x, u32 y) {
         if (g_overlay_tex) g_dev->CreateShaderResourceView(g_overlay_tex, nullptr, &g_overlay_srv);
         g_overlay_w = width, g_overlay_h = height;
     }
-    if (g_overlay_tex) g_ctx->UpdateSubresource(g_overlay_tex, 0, nullptr, rgba, width * 4, 0);
+    if (g_overlay_tex) for_copy()->UpdateSubresource(g_overlay_tex, 0, nullptr, rgba, width * 4, 0);
     g_overlay_x = x, g_overlay_y = y;
 }
 

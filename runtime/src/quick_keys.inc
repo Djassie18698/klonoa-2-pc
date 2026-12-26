@@ -1020,7 +1020,7 @@ void change_renderer() {
     sync_vu_thread();
     const bool other = !gs::backend_on();
     std::string why;
-    if (gs::use_backend(other, why)) notice(5, std::string("Renderer: ") + (other ? "PCSX2" : "classic"));
+    if (gs::use_backend(other, why)) notice(5, std::string("Renderer: ") + (!other ? "classic" : std::string(gs::offered_backend() ? gs::offered_backend() : "") == "native" ? "this game's own (native)" : "PCSX2"));
     else notice(4, "Renderer not changed: " + why);
 }
 

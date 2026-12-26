@@ -35,7 +35,7 @@ struct CaptureState {
 // What the entries show; the window fills it in before each drawing.
 struct Values {
     std::string look;       // "Sharp + smooth edges"
-    std::string renderer;   // "classic", "new (PCSX2)": who draws
+    std::string renderer;   // "classic", "new (PCSX2)", "this game's own (native)": who draws
     int scale_now = 1;      // the inner resolution the game runs at
     int scale_next = 1;     // the one written in keys.ini for the next start
     bool scale_locked = false;  // PS2_SCALE is set: keys.ini does not count
