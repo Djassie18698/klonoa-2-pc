@@ -17,12 +17,15 @@
 //                            read gives (bytes, return value, new position); differences are printed and counted
 // The folder: PS2_NATIVE_DISC=<folder>, else the --disc folder when the disc is one, else <game folder>/files.
 
+#include "disc_files.hpp"
+
 #include "ps2/memory.hpp"
 #include "ps2/native.hpp"
 #include "ps2/os.hpp"
 #include "ps2/system.hpp"
 
 #include <algorithm>
+#include <cctype>
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
@@ -424,4 +427,19 @@ constexpr native::Hook kHooks[] = {
 constexpr native::Group kGroup = {"files", "Splashdown: Rides Gone Wild, SLUS-20686", true, kChecks, std::size(kChecks), kHooks, std::size(kHooks), start};
 const native::Register g_register(kGroup);
 
+}
+
+bool sd2files::find(const std::string &name, Found &out) {
+    const std::string want = "\\" + name + ";1";  // as the game's Open builds it
+    for (std::uint32_t i = 0; i < kFileCount; ++i) {
+        const std::uint32_t at = kFileTable + i * kRecord, text = ld32(at);
+        bool same = true;
+        for (std::uint32_t k = 0; k <= want.size() && same; ++k)
+            same = std::toupper(ld8(text + k)) == std::toupper(k < want.size() ? static_cast<unsigned char>(want[k]) : 0);
+        if (!same) continue;
+        out = {ld32(at + 8u), ld32(at + 32u), {}};
+        if (const DiscFile *f = file_at(out.lba)) out.path = f->path;
+        return true;
+    }
+    return false;
 }
