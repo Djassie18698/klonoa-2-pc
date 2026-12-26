@@ -61,6 +61,10 @@ cbuffer PSC : register(b0) {
     int f_levels;      // mip levels the bound texture has
     int f_scale;       // the card's pixels to a GS pixel, each way
     int f_texscale;    // the same for the bound texture when it is a buffer, else 1
+    uint f_ztst;       // ps_rov_depth: the depth test (1 always, 2 not below, 3 above), whether the depth is written, AFAIL
+    uint f_zwrite;
+    uint f_afail;
+    uint f_pad;
 };
 
 Texture2D<float4> Tex : register(t0);
@@ -133,7 +137,7 @@ uint4 sample_level(float2 uv, int level, bool lin) {
     }
     if (g_fine) uv = (uv - g_duv * (float(f_scale - 1) * 0.5)) * lv * ts;
     else uv = uv * lv * ts;
-    uv -= 0.5 - 1.0 / 1024.0;
+    uv -= 0.5 - 1.0 / 8192.0;  // (the card finds a coordinate that is a whole sixteenth a hair below it)
     int2 p0 = int2(floor(uv));
     int2 g = int2((uv - float2(p0)) * 16.0);
     int4 c00 = int4(texel(p0, level)), c10 = int4(texel(p0 + int2(1, 0), level));
@@ -291,6 +295,25 @@ void ps_rov(VSOut i) {
     int2 ip = int2(i.pos.xy);
     uint v = Rov[ip];
     Rov[ip] = blend_exact(c, uint4(v & 255, (v >> 8) & 255, (v >> 16) & 255, v >> 24), gp, m);
+}
+
+// The same where a pixel that fails the alpha or the destination test must leave the depth alone: the depth test and the depth's write are
+// done here too, on a copy of the depth buffer that goes back when the batch is drawn.
+RasterizerOrderedTexture2D<float> RovZ : register(u1);
+void ps_rov_depth(VSOut i) {
+    int2 gp;
+    bool passed;
+    int4 c = shade(i, gp, passed);
+    int2 ip = int2(i.pos.xy);
+    float z = min(floor(i.pos.z * 4294967296.0), f_zmax) / 4294967296.0;
+    float old = RovZ[ip];
+    if (f_ztst == 2 ? z < old : f_ztst == 3 ? z <= old : false) discard;
+    uint v = Rov[ip];
+    uint m = f_fbmask;
+    if (!passed && f_afail == 3) m |= 0xFF000000u;
+    uint o = blend_exact(c, uint4(v & 255, (v >> 8) & 255, (v >> 16) & 255, v >> 24), gp, m);
+    if (passed || (f_afail & 1) != 0) Rov[ip] = o;               // FB_ONLY, RGB_ONLY
+    if (f_zwrite != 0 && (passed || f_afail == 2)) RovZ[ip] = z;  // ZB_ONLY
 }
 #endif
 

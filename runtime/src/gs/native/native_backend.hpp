@@ -17,7 +17,7 @@ const Backend &backend();
 extern std::uint64_t g_record;
 struct Counters {
     std::uint64_t batches, draws, prims, readbacks, readback_pixels, loads, load_pixels, decodes, decode_pixels, tex_hits, direct, feedback, downloads, uploads, upload_pixels,
-        sw_batches, sw_inexact, two_pass, dead_rows, clears, unsupported, over_batches, shuffles, moved_rows, converted_pages, gone_pages, partial_rows, over3, rov_batches, rov_not;
+        sw_batches, sw_inexact, two_pass, dead_rows, clears, unsupported, over_batches, shuffles, moved_rows, converted_pages, gone_pages, partial_rows, over3, rov_batches, rov_depth, rov_not;
 };
 Counters counters();
 
