@@ -1,0 +1,1378 @@
+// See driver.hpp. Function by function from evidence/PS2SOUND_decompiled.c; the comments name the IRX function and, where the
+// behaviour is odd, say that it is the console's.
+#include "sd2snd/driver.hpp"
+
+#include "sd2snd/adpcm.hpp"
+
+#include <algorithm>
+#include <cstdarg>
+#include <cstdio>
+#include <cstring>
+
+namespace sd2snd {
+
+namespace {
+
+constexpr unsigned kSounds = 200, kGroups = 25;
+constexpr std::uint32_t kSoundMemoryEnd = 0x1D268F;  // LoadCDFile refuses a sound that would end past this SPU2 address
+constexpr std::uint32_t kSectorBytes = 2048;
+
+std::uint32_t be32(const std::uint8_t *p) { return static_cast<std::uint32_t>(p[0]) << 24 | p[1] << 16 | p[2] << 8 | p[3]; }
+
+// A loaded sound: the bytes the driver uploaded into sound memory (the file from offset 0x40 on, flags patched).
+struct SoundImage : BlockSource {
+    std::vector<std::uint8_t> data;
+    const std::uint8_t *block(std::uint32_t index) override {
+        return static_cast<std::uint64_t>(index + 1) * 16 <= data.size() ? data.data() + static_cast<std::size_t>(index) * 16 : nullptr;
+    }
+};
+
+// The file a stream slot (or a left/right pair of slots) plays, read 12 sectors at a time as the driver did.
+struct StreamFile {
+    DiscReader &disc;
+    std::uint32_t lsn;
+    std::vector<std::uint8_t> chunk[2];
+    std::uint32_t chunk_at[2] = {0xFFFFFFFFu, 0xFFFFFFFFu};
+    unsigned oldest = 0;
+    bool failed = false;
+    StreamFile(DiscReader &d, std::uint32_t first) : disc(d), lsn(first) {}
+    const std::uint8_t *at(std::uint32_t offset) {  // 16 bytes at a multiple of 16
+        constexpr std::uint32_t kChunk = 12 * kSectorBytes;
+        const std::uint32_t index = offset / kChunk;
+        for (unsigned i = 0; i < 2; ++i)
+            if (chunk_at[i] == index) return chunk[i].data() + offset % kChunk;
+        const unsigned i = oldest;
+        oldest ^= 1u;
+        chunk[i].assign(kChunk, 0);
+        chunk_at[i] = index;
+        if (!disc.read(lsn + index * 12, 12, chunk[i].data())) failed = true;
+        return chunk[i].data() + offset % kChunk;
+    }
+};
+
+}
+
+struct Driver::Sound {     // gSounds[i], 0x18 bytes
+    std::int32_t group = 0;                // +0x00 (zero until first loaded: the IRX's bss)
+    std::shared_ptr<SoundImage> image;     // +0x04 the SPU2 address of its data
+    std::uint32_t duration = 0;            // +0x08 ms
+    std::uint8_t dry = 0;                  // +0x0C 1 = not sent to the reverb
+    std::int16_t vol_l = 0, vol_r = 0;     // +0x0E, +0x10 (set to 100, never used for loaded sounds)
+    std::uint16_t pitch = 0;               // +0x12
+    std::uint8_t stereo = 0;               // +0x14 'L' / 'R' half of a pair; only the host-file loader sets it
+    std::uint8_t loop = 0;                 // +0x15
+};
+
+// One channel of a stream as the voice sees it. On the console the voice loops round a 0x6000 byte window of sound memory that the
+// stream thread keeps refilling, so what is heard is the file's blocks one after the other; where the driver patched block flags
+// or data on the way, block() does the same:
+//  - not looping, 0x6000 bytes or more a channel: the block before the last gets flags 1 (the voice stops after it), the last 7;
+//  - looping: the last block is replaced by zeros and the flags of the one before it are cleared, then the file starts over
+//    (ReadNextIStreamBufferCD);
+//  - a short file is uploaded as it is, with its own flags.
+struct StreamSource : BlockSource {
+    std::shared_ptr<StreamFile> file;
+    std::uint32_t base = 0, stride = 16, count = 0;
+    bool loop = false, small = false;
+    std::uint8_t scratch[16] = {};
+    const std::uint8_t *block(std::uint32_t index) override;
+};
+
+struct Driver::Stream {    // gStreams[i], 0x964 bytes
+    std::int32_t group = -1;               // +0x000
+    std::int16_t vol_l = 100, vol_r = 100; // +0x00E, +0x010 percent
+    std::uint16_t play_pitch = 0x1000;     // +0x012
+    std::uint8_t free = 1;                 // +0x020
+    std::uint8_t preload_requested = 0;    // +0x021
+    std::uint8_t play_requested = 0;       // +0x022
+    std::int32_t handle = 0;               // +0x024 voice handle
+    std::uint8_t stop_requested = 0;       // +0x028
+    std::uint8_t playing = 0;              // +0x029
+    std::uint16_t pitch = 0x1000;          // +0x02C the file's own
+    std::uint32_t lsn = 0xFFFFFFFFu;       // +0x130
+    std::uint32_t bytes = 0;               // +0x944
+    std::uint32_t duration = 0;            // +0x94C ms
+    std::uint8_t loop = 0;                 // +0x952
+    std::uint8_t side = 0;                 // +0x953 'L', 'R' or 0 (mono)
+    std::uint8_t slot = 0;                 // +0x956
+    std::int16_t partner = -1;             // +0x958 the other slot of a stereo pair
+    std::uint32_t notify = 0;              // +0x960 EE address told when the stream starts
+    std::shared_ptr<StreamSource> source;  // stands for the slot's window of sound memory (+0x004)
+};
+
+struct Driver::Voice {     // gVoices[core][voice], 0x38 bytes
+    std::int16_t pct_l = 0, pct_r = 0;             // +0x00, +0x02
+    std::int16_t cur_l = 0, cur_r = 0;             // +0x04, +0x06 what the chip has now
+    std::int16_t vol_rem = 0, vol_acc = 0;         // +0x08, +0x0A
+    std::int16_t last_us = 0;                      // +0x0C the stream thread's clock for this voice
+    std::int32_t vol_rate = 0;                     // +0x10 volume units per second, 0 = the default slew
+    std::int16_t tgt_l = 0, tgt_r = 0;             // +0x14, +0x16
+    std::uint16_t pitch = 0x1000;                  // +0x18
+    std::uint8_t paused = 0;                       // +0x1A
+    std::uint32_t saved_pitch = 0x1000;            // +0x1C
+    std::int16_t pitch_rem = 0, pitch_acc = 0, pitch_rate = 0;  // +0x20, +0x22, +0x24
+    std::uint16_t pitch_tgt = 0;                   // +0x26
+    std::int32_t partner = -1;                     // +0x28 handle of the other voice of a stereo pair
+    std::uint8_t phase = 0;                        // +0x2C 'L' / 'R': that side is played inverted
+    std::uint8_t playing = 0;                      // +0x2D
+    std::uint8_t is_stream = 0;                    // +0x2E
+    std::uint8_t stop_when_silent = 0;             // +0x2F
+    Sound *sound = nullptr;                        // +0x30
+    Stream *stream = nullptr;                      // +0x34
+};
+
+const std::uint8_t *StreamSource::block(std::uint32_t index) {
+    if (!count) return nullptr;
+    if (loop) index %= count;
+    else if (index >= count) return nullptr;
+    if (loop && index == count - 1) {
+        std::memset(scratch, 0, sizeof scratch);
+        return scratch;
+    }
+    std::memcpy(scratch, file->at(base + index * stride), 16);
+    if (loop) {
+        if (index + 2 == count) scratch[1] = 0;
+    } else if (small) {
+        if (index + 1 == count) scratch[1] |= kFlagEnd;
+    } else if (index + 2 == count) scratch[1] = kFlagEnd;
+    else if (index + 1 == count) scratch[1] = 7;
+    return scratch;
+}
+
+namespace {
+
+struct Handle {
+    unsigned core, number;
+};
+// DecodeVoiceInst: handle = instance << 6 | voice << 1 | core
+Handle decode(std::int32_t handle) { return {static_cast<unsigned>(handle) & 1u, static_cast<unsigned>(handle >> 1) & 0x1Fu}; }
+
+void say(Host &host, const char *format, ...) __attribute__((format(printf, 2, 3)));
+void say(Host &host, const char *format, ...) {
+    char text[256];
+    va_list args;
+    va_start(args, format);
+    std::vsnprintf(text, sizeof text, format, args);
+    va_end(args);
+    host.print(text);
+}
+
+}
+
+Driver::Driver(DiscReader &disc, Host &host)
+    : disc_(disc), host_(host), sounds_(new Sound[kSounds]), voices_(new Voice[Mixer::kCores * Mixer::kVoices]) {
+    std::fill(std::begin(group_volume_), std::end(group_volume_), 0);
+}
+
+Driver::~Driver() = default;
+
+Driver::Voice *Driver::voice(unsigned core, unsigned number) {
+    return core < 2 && number < static_cast<unsigned>(Mixer::kVoices) ? &voices_[core * Mixer::kVoices + number] : nullptr;
+}
+Driver::Voice *Driver::voice(std::int32_t handle) {
+    const Handle h = decode(handle);
+    return voice(h.core, h.number);  // a voice number of 24..31 would run into the next core's voices on the console; nothing sends one
+}
+
+// The group whose volume applies to a voice: its sound's, else its stream's. (A voice with neither made the IRX read through a
+// null pointer; nothing audible depends on it, here that is "no group".)
+int Driver::group_of(const Voice &v) const { return v.sound ? v.sound->group : v.stream ? v.stream->group : -1; }
+
+// percent to a chip volume, with the group's volume: the IRX's "(pct * 0x3FFF) / 100, then * gGroupVolume / 100" in unsigned 32 bits
+std::uint32_t Driver::scaled(std::int32_t percent, int group) const {
+    std::uint32_t v = static_cast<std::uint32_t>((percent * 0x3FFF) / 100);
+    if (group >= 0 && group < static_cast<int>(kGroups)) v = (v * static_cast<std::uint32_t>(group_volume_[group])) / 100;
+    return v;
+}
+
+// RampVolume: mode 0 = left only, 1 = right only, 2 = both
+void Driver::ramp_volume(Voice &v, std::int16_t step, int left, int right, int mode) {
+    if (mode == 0 || mode == 2) {
+        if (left < v.cur_l) {
+            v.cur_l = static_cast<std::int16_t>(v.cur_l - step);
+            if (v.cur_l < left) v.cur_l = static_cast<std::int16_t>(left);
+        } else if (v.cur_l < left) {
+            v.cur_l = static_cast<std::int16_t>(v.cur_l + step);
+            if (left < v.cur_l) v.cur_l = static_cast<std::int16_t>(left);
+        }
+    }
+    if (mode == 1 || mode == 2) {
+        if (right < v.cur_r) {
+            v.cur_r = static_cast<std::int16_t>(v.cur_r - step);
+            if (v.cur_r < right) v.cur_r = static_cast<std::int16_t>(right);
+        } else if (v.cur_r < right) {
+            v.cur_r = static_cast<std::int16_t>(v.cur_r + step);
+            if (right < v.cur_r) v.cur_r = static_cast<std::int16_t>(right);
+        }
+    }
+    v.cur_l = std::clamp<std::int16_t>(v.cur_l, 0, 0x3FFF);
+    v.cur_r = std::clamp<std::int16_t>(v.cur_r, 0, 0x3FFF);
+}
+
+// the two volume registers of a voice, a side whose phase flag matches as 0x7FFF - v (same loudness, inverted)
+void Driver::write_volumes(unsigned core, unsigned number, const Voice &v) {
+    mixer_.set_volume(core, number, 0, static_cast<std::uint16_t>(v.phase == 'L' ? 0x7FFF - v.cur_l : v.cur_l));
+    mixer_.set_volume(core, number, 1, static_cast<std::uint16_t>(v.phase == 'R' ? 0x7FFF - v.cur_r : v.cur_r));
+}
+void Driver::write_pitch(unsigned core, unsigned number, std::uint16_t pitch) { mixer_.set_pitch(core, number, pitch); }
+
+// VMIXEL / VMIXER of a core with one voice's bit set or cleared, as the IRX writes them from gReverbedVoicesCoreN
+void Driver::set_reverb_bit(unsigned core, unsigned number, bool on) {
+    const std::uint32_t bit = 1u << (number & 0x1Fu);
+    mixer_.set_wet(core, on ? reverbed_[core] | bit : reverbed_[core] & ~bit);
+    reverbed_[0] = mixer_.wet(0);
+    reverbed_[1] = mixer_.wet(1);
+}
+
+void Driver::init_voice(unsigned core, unsigned number) {
+    if (Voice *v = voice(core, number)) *v = Voice{};
+}
+
+// InitStream (with InitSound)
+void Driver::init_stream(Stream &s, unsigned slot, bool stop_requested) {
+    s = Stream{};
+    s.slot = static_cast<std::uint8_t>(slot);
+    s.stop_requested = stop_requested;
+}
+
+void Driver::notify(std::uint32_t address, std::uint32_t value) {
+    if (address) host_.write_ee32(address, value);
+}
+
+// ---------------------------------------------------------------------------------------------------------------- the RPC side
+
+std::uint32_t Driver::rpc(std::uint32_t server, std::uint32_t function, const void *send, std::size_t send_size, std::uint32_t reply[8]) {
+    std::uint32_t result;
+    if (server == kServerNormal) {
+        std::uint32_t words[76] = {};  // the driver's buffer for normal calls is 300 bytes, cleared by the EE before each call
+        std::memcpy(words, send, std::min<std::size_t>(send_size, 300));
+        result = normal(function, words);
+    } else if (server == kServerBatch1 || server == kServerBatch2) {
+        // RpcRouteBatch: only marks the batch as waiting; ServiceVoices executes it on the next pass
+        if (function == (server == kServerBatch1 ? kBatch1 : kBatch2)) {
+            std::vector<std::uint8_t> copy(kBatchBytes, 0);
+            std::memcpy(copy.data(), send, std::min(send_size, kBatchBytes));
+            batches_[server == kServerBatch1 ? 0 : 1].push_back(std::move(copy));
+            result = 0;
+        } else {
+            host_.print("Unknown Batch Rpc command");
+            result = kUnknownCommand;
+        }
+        return_ = result;
+    } else {
+        result = kUnknownCommand;
+    }
+    if (reply) {
+        std::memset(reply, 0, 32);
+        reply[0] = result;
+    }
+    return result;
+}
+
+// RpcRouteNormal
+std::uint32_t Driver::normal(std::uint32_t fn, const std::uint32_t *w) {
+    if (fn < 40) ++stats.commands[fn];
+    switch (fn) {
+    case kSetMasterVolume: SetMasterVolume(w); return_ = 0; break;
+    case kSetMasterReverb: SetMasterReverb(w); return_ = 0; break;
+    case kPauseGroup: PauseGroup(w); return_ = 0; break;
+    case kStopVoice: StopVoice(w); return_ = 0; break;
+    case kPlaySound: PlaySound(w); return_ = 0; break;
+    case kAreBatchesWaiting: return_ = !batches_[0].empty() || !batches_[1].empty(); break;
+    case kIsPlaying: return_ = IsPlaying(w); break;
+    case kShowMemoryUsed:
+        say(host_, "sound memory: streams 0x15020..0x%X, sounds up to 0x%X", static_cast<unsigned>(streams_.size()) * 0x6000u + 0x15020u, next_vag_address_);
+        return_ = 0;
+        break;
+    case kGetMovieStatus: return_ = (movie_buffer_ + movie_position_) & 0xFFFFFFu; break;  // sceSdBlockTransStatus
+    case kGetMovieSoundBuffer: return_ = host_.movie_buffer(static_cast<std::uint32_t>(static_cast<std::int32_t>(w[0]) >> 16)); break;
+    case kStopMovieSound:
+        mixer_.set_input_volume(0, 0);
+        mixer_.stop_input();
+        movie_started_ = false;
+        movie_stop_address_ = (movie_buffer_ + movie_position_) & 0xFFFFFFu;
+        return_ = 0;
+        break;
+    case kPauseMovieSound:
+        // toggles: stop the block transfer and remember where it was, or start it again
+        if (movie_paused_) {
+            if (movie_started_) mixer_.start_input([this](std::uint8_t *out) {
+                    if (!host_.read_iop(movie_buffer_ + movie_position_, out, 1024)) std::memset(out, 0, 1024);
+                    movie_position_ = (movie_position_ + 1024) % 0x6000u;
+                    return true;
+                });
+        } else {
+            mixer_.stop_input();
+            movie_stop_address_ = (movie_buffer_ + movie_position_) & 0xFFFFFFu;
+        }
+        movie_paused_ = !movie_paused_;
+        return_ = 0;
+        break;
+    case kStartMovieSound:
+        // sceSdBlockTrans(0, write | loop, buffer, 0x6000): core 0 plays the buffer round and round, 1024 bytes at a time
+        movie_buffer_ = host_.movie_buffer(static_cast<std::uint32_t>(static_cast<std::int32_t>(w[0]) >> 16));
+        movie_position_ = 0;
+        mixer_.set_input_volume(0x7FFF, 0x7FFF);
+        mixer_.stop_input();
+        mixer_.start_input([this](std::uint8_t *out) {
+            if (!host_.read_iop(movie_buffer_ + movie_position_, out, 1024)) std::memset(out, 0, 1024);
+            movie_position_ = (movie_position_ + 1024) % 0x6000u;
+            return true;
+        });
+        movie_started_ = true;
+        movie_paused_ = false;
+        return_ = 0;
+        break;
+    case kInitMovieSound: {
+        // sets the pitch field of slot (w0 >> 16); the game passes the slot in the low half, so this is always slot 0
+        const std::uint32_t slot = static_cast<std::uint32_t>(static_cast<std::int32_t>(w[0]) >> 16);
+        if (slot < streams_.size()) streams_[slot].pitch = 0x1000;
+        return_ = 0;
+        break;
+    }
+    case kGetSoundPitch: {
+        const std::uint32_t id = w[0] >> 16;
+        return_ = w[1] == 0 ? (id < kSounds ? sounds_[id].pitch : 0) : (id < streams_.size() ? streams_[id].pitch : 0);
+        break;
+    }
+    case kGetSoundDuration: {
+        const std::uint32_t id = w[0] >> 16;
+        return_ = w[1] == 0 ? (id < kSounds ? sounds_[id].duration : 0) : (id < streams_.size() ? streams_[id].duration : 0);
+        break;
+    }
+    case kLoadSoundCD: return_ = LoadSoundCD(w); break;
+    case kLoadSound:
+        // loads from the development host's file system ("host0:"); the retail game never sends it
+        host_.print("LoadSound (host file) is not supported");
+        return_ = 0xFFFFFFFFu;
+        break;
+    case kClearMemory: return_ = ClearMemory(w); break;
+    case kInit: return_ = Init(w); break;
+    default:
+        // this includes 11 (StopAllVoices), which the game sends as a normal call although the driver only knows it in a batch:
+        // the console answers -104 and stops nothing. Kept.
+        say(host_, "Unknown Normal Rpc command %u", fn);
+        ++stats.unknown;
+        return_ = kUnknownCommand;
+        break;
+    }
+    return return_;
+}
+
+// one command of a batch (the switch of ProcessBatch)
+void Driver::batched(std::uint32_t cmd, const std::uint32_t *w) {
+    if (cmd < 40) ++stats.commands[cmd];
+    std::uint32_t copy[66];
+    switch (cmd) {
+    case kSetMasterReverb: SetMasterReverb(w); break;
+    case kSetMasterVolume: SetMasterVolume(w); break;
+    case kLoadStream: host_.print("LoadStream (host file) is not supported"); break;
+    case kLoadStreamCD: LoadStreamCD(w); break;
+    case kPlaySound: PlaySound(w); break;
+    case kStopVoice: StopVoice(w); break;
+    case kPauseVoice: PauseVoice(w); break;
+    case kStopAllVoices: StopAllVoices(); break;
+    case kFadeOutAllVoices: FadeOutAllVoices(); break;
+    case kReverbSound: ReverbSound(w); break;
+    case kPanVoice: PanVoice(w); break;
+    case kPitchVoice: std::memcpy(copy, w, sizeof copy); PitchVoice(copy); break;
+    case kVolumeVoice: VolumeVoice(w); break;
+    case kReverbVoice: ReverbVoice(w); break;
+    case kSettingsVoice: std::memcpy(copy, w, sizeof copy); SettingsVoice(copy); break;
+    case kVolumeGroup: VolumeGroup(w); break;
+    case kPauseGroup: PauseGroup(w); break;
+    case kStopGroup: StopGroup(w); break;
+    case kReverbGroup: ReverbGroup(w); break;
+    default: break;  // ProcessBatch ignores anything else
+    }
+}
+
+// ProcessBatch: u32 count, u32 sequence, then 268 bytes a command
+void Driver::process_batch(const std::vector<std::uint8_t> &batch) {
+    std::uint32_t count;
+    std::memcpy(&count, batch.data(), 4);
+    return_ = 0;
+    for (std::uint32_t i = 0; i < count && i < 64; ++i) {
+        std::uint32_t words[67];
+        std::memcpy(words, batch.data() + 8 + i * 268, 268);
+        batched(words[0], words + 1);
+    }
+}
+
+// for tools: a command as the recorded driver executed it (its handler was entered), whichever way it came in
+void Driver::exec(std::uint32_t command, const std::uint32_t *args) {
+    std::uint32_t words[76] = {};
+    std::memcpy(words, args, 16 * 4);
+    switch (command) {
+    case kPauseVoice: case kStopAllVoices: case kFadeOutAllVoices: case kReverbSound: case kPanVoice: case kPitchVoice: case kVolumeVoice:
+    case kReverbVoice: case kSettingsVoice: case kVolumeGroup: case kStopGroup: case kReverbGroup: case kLoadStreamCD: case kLoadStream:
+        batched(command, words);
+        break;
+    default: normal(command, words); break;
+    }
+}
+
+// ------------------------------------------------------------------------------------------------------------------- commands
+
+// Init: w0 = number of stream slots
+std::uint32_t Driver::Init(const std::uint32_t *w) {
+    const std::uint32_t slots = std::min<std::uint32_t>(w[0], 64);
+    next_vag_address_ = slots * 0x6000u + 0x15020u;
+    streams_.assign(slots, Stream{});
+    for (std::uint32_t i = 0; i < slots; ++i) init_stream(streams_[i], i, false);
+    mixer_.reset();  // sceSdInit(0)
+    // both cores: effect (reverb) enabled in mode 7 "echo" with delay 0x30 and feedback 0x18, effect volume 0, every voice to the
+    // dry and the wet mix, master volume 0x3FFF
+    for (int core = 0; core < 2; ++core) {
+        mixer_.set_effect_volume(core, 0);
+        mixer_.set_wet(core, 0xFFFFFF);
+        mixer_.set_dry(core, 0xFFFFFF);
+        mixer_.set_master_volume(core, 0, 0x3FFF);
+        mixer_.set_master_volume(core, 1, 0x3FFF);
+    }
+    reverbed_[0] = mixer_.wet(0);
+    reverbed_[1] = mixer_.wet(1);
+    for (unsigned i = 0; i < kGroups; ++i) {
+        group_volume_[i] = 100;
+        group_pause_[i] = 0;
+    }
+    init_done_ = true;
+    return 0x302;
+}
+
+// SetMasterReverb: w0 relative, w1 depth %, w2 delay, w3 feedback (-1 -1 = leave the echo as it is)
+void Driver::SetMasterReverb(const std::uint32_t *w) {
+    if (w[0] == 0) reverb_ = static_cast<std::int16_t>((static_cast<std::int32_t>(w[1]) * 0x3FFF) / 100);
+    else reverb_ = static_cast<std::int16_t>(reverb_ * static_cast<std::int16_t>(w[1]));
+    if (reverb_ > 0x3FFF) reverb_ = 0x3FFF;
+    if (reverb_ < 0) reverb_ = 0;
+    // (with w2 or w3 given the IRX sets the echo's delay and feedback again and clears its memory: the Effect's business)
+    mixer_.set_effect_volume(0, reverb_);
+    mixer_.set_effect_volume(1, reverb_);
+}
+
+// SetMasterVolume: w0 relative, w1 volume %
+void Driver::SetMasterVolume(const std::uint32_t *w) {
+    if (w[0] == 0) volume_ = (static_cast<std::int32_t>(w[1]) * 0x3FFF) / 100;
+    else volume_ = (volume_ * static_cast<std::int32_t>(w[1])) / 100;
+    for (int core = 0; core < 2; ++core)
+        for (int side = 0; side < 2; ++side) mixer_.set_master_volume(core, side, static_cast<std::uint16_t>(volume_));
+    // console: the voices of streams also get their volume registers written straight from the master volume
+    for (unsigned core = 0; core < 2; ++core)
+        for (unsigned n = 0; n < 24; ++n) {
+            Voice &v = *voice(core, n);
+            if (v.playing != 1 || !v.is_stream || !v.stream) continue;
+            const Stream &s = *v.stream;
+            std::uint32_t l = 0, r = 0;
+            if (s.side != 'R') l = static_cast<std::uint32_t>((volume_ * s.vol_l) / 100);
+            if (s.side != 'L') r = static_cast<std::uint32_t>((volume_ * s.vol_r) / 100);
+            mixer_.set_volume(core, n, 0, static_cast<std::uint16_t>(l));
+            mixer_.set_volume(core, n, 1, static_cast<std::uint16_t>(r));
+        }
+}
+
+// LoadCDFile: reads the file (sceCdRead, 39 sectors at a time), fills the sound's entry, uploads everything behind the first
+// 0x40 bytes. With `loop` it ORs loop flags into the data: 6 into the first uploaded block, 3 into the last block of the LAST
+// 39-sector piece. In a file of one piece (up to 39 sectors) that address is worked out without the 0x40 bytes that were skipped,
+// so the flag lands four blocks before the last one and the loop is 112 samples shorter than the file. Console behaviour, kept.
+std::int32_t Driver::LoadCDFile(unsigned id, std::uint32_t lsn, std::uint32_t sectors, std::uint32_t bytes, std::uint8_t group, std::uint8_t loop) {
+    if (bytes - 0x40u + next_vag_address_ >= kSoundMemoryEnd) {
+        say(host_, "out of sound memory at 0x%X for %u bytes", next_vag_address_, bytes - 0x40u);
+        ++stats.load_failures;
+        return static_cast<std::int32_t>(0xFFFFFF8Bu);
+    }
+    if (id >= kSounds || sectors == 0) return 0;
+    std::vector<std::uint8_t> file(static_cast<std::size_t>(sectors) * kSectorBytes);
+    if (!disc_.read(lsn, sectors, file.data())) {
+        say(host_, "sceCdRead failed at sector %u", lsn);
+        ++stats.load_failures;
+        return static_cast<std::int32_t>(0xFFFFFF8Eu);
+    }
+    bytes = std::min<std::uint32_t>(bytes, static_cast<std::uint32_t>(file.size()));
+    if (bytes < 0x50) return 0;
+    Sound &s = sounds_[id];
+    s = Sound{};  // InitSound
+    s.group = group;
+    s.dry = 1;
+    s.vol_l = s.vol_r = 100;
+    next_vag_address_ += bytes - 0x40u;
+    const std::uint32_t rate = be32(file.data() + 0x10), size = be32(file.data() + 0x0C);
+    s.duration = rate / 28 ? static_cast<std::uint32_t>(size * 1000u) / (rate / 28 << 4) : 0;
+    s.pitch = static_cast<std::uint16_t>((rate << 12) / 48000);
+    if (loop) {
+        s.loop = 'L';
+        file[0x41] |= 6;
+        const std::uint32_t pieces = (sectors + 38) / 39;
+        const std::uint32_t last_piece_bytes = bytes - (pieces - 1) * 39 * kSectorBytes;
+        // first piece: (bytes - 0x40) + 0xC731 with the buffer at 0xC740; a later piece: its bytes + 0xC731
+        const std::uint32_t flag = pieces == 1 ? bytes - 0x4F : (pieces - 1) * 39 * kSectorBytes + last_piece_bytes - 0xF;
+        if (flag < file.size()) file[flag] |= 3;
+    }
+    auto image = std::make_shared<SoundImage>();
+    image->data.assign(file.begin() + 0x40, file.begin() + bytes);
+    s.image = std::move(image);
+    ++stats.sounds_loaded;
+    stats.bytes_loaded += bytes;
+    return 0;
+}
+
+// LoadSoundCD: w0 = id << 16 | id_right; b4 already loaded; b5 group; b6 stereo marker; b7 loop; w2/w3 first sector; w6/w7
+// sectors; w8/w9 bytes. The right file is loaded only when b6 is the letter 'S'; the game sends 1, so it never is, and the "_r"
+// files of its stereo sounds stay unloaded. Console behaviour, kept: such a sound plays as one mono voice.
+std::uint32_t Driver::LoadSoundCD(const std::uint32_t *w) {
+    const std::uint8_t loaded = w[1] & 0xFF, group = (w[1] >> 8) & 0xFF, stereo = (w[1] >> 16) & 0xFF, loop = (w[1] >> 24) & 0xFF;
+    if (loaded != 1) {
+        LoadCDFile(w[0] >> 16, w[2], w[6], w[8], group, loop);
+        if (stereo == 'S') LoadCDFile(w[0] & 0xFFFF, w[3], w[7], w[9], group, loop);
+    }
+    return 0;
+}
+
+// LoadStreamCD: w0 = slot << 16 | slot_right; b4 must be set; b5 group; b6 1 = stereo interleaved (.VIG); b7 loop;
+// w2 first sector, w4 last sector, w8 bytes
+void Driver::LoadStreamCD(const std::uint32_t *w) {
+    const std::uint32_t left = w[0] >> 16, right = w[0] & 0xFFFF;
+    const std::uint8_t group = (w[1] >> 8) & 0xFF, stereo = (w[1] >> 16) & 0xFF, loop = (w[1] >> 24) & 0xFF;
+    return_ = 0;
+    if ((w[1] & 0xFF) == 0 || left >= streams_.size()) return;
+    Stream &s = streams_[left];
+    if (s.preload_requested == 1 || s.play_requested == 1 || s.stop_requested == 1 || s.playing == 1) return;
+    if (!stereo) {
+        init_stream(s, left, false);
+        s.lsn = w[2];
+        s.bytes = w[8];
+        s.free = 0;
+        s.side = 0;
+        s.loop = loop;
+        s.group = group;
+        s.preload_requested = 1;
+    } else {
+        if (right >= streams_.size()) return;
+        Stream &r = streams_[right];
+        init_stream(s, left, false);
+        init_stream(r, right, false);
+        s.lsn = w[2];
+        s.bytes = w[8] - 0x800u;
+        s.free = 0;
+        r.free = 0;
+        s.side = 'L';
+        r.side = 'R';
+        s.loop = r.loop = loop;
+        s.group = r.group = group;
+        s.partner = static_cast<std::int16_t>(right);
+        r.partner = static_cast<std::int16_t>(left);
+        s.preload_requested = 1;
+        r.preload_requested = 1;
+    }
+}
+
+// InitSoundForPlaying
+void Driver::init_sound_for_playing(Voice &v, Sound &s, unsigned core, unsigned number, std::int32_t left, std::int32_t right, std::uint32_t pitch) {
+    if (left != -1) v.pct_l = static_cast<std::int16_t>(left);
+    if (right != -1) v.pct_r = static_cast<std::int16_t>(right);
+    std::int32_t l = static_cast<std::int32_t>(scaled(v.pct_l, s.group)), r = static_cast<std::int32_t>(scaled(v.pct_r, s.group));
+    if (s.stereo) {
+        if (s.stereo == 'L') r = 0;
+        else l = 0;
+    }
+    l = std::clamp(l, 0, 0x3FFF);
+    r = std::clamp(r, 0, 0x3FFF);
+    v.cur_l = v.tgt_l = static_cast<std::int16_t>(l);
+    v.cur_r = v.tgt_r = static_cast<std::int16_t>(r);
+    const bool group_paused = s.group >= 0 && s.group < static_cast<int>(kGroups) && group_pause_[s.group] == 1;
+    if (group_paused) {  // starts frozen: the pitch is parked until the group resumes
+        v.saved_pitch = pitch == 0xFFFFFFFFu ? s.pitch : pitch;
+        pitch = 0;
+        v.paused = 1;
+    } else if (pitch == 0xFFFFFFFFu) pitch = s.pitch;
+    v.pitch = static_cast<std::uint16_t>(pitch);
+    write_volumes(core, number, v);
+    write_pitch(core, number, v.pitch);
+    mixer_.set_start(core, number, s.image);
+    const bool group_reverb = s.group >= 0 && s.group < static_cast<int>(kGroups) && group_reverb_[s.group] == 1;
+    set_reverb_bit(core, number, !(s.dry == 1 && !group_reverb));
+}
+
+// InitStreamForPlaying
+void Driver::init_stream_for_playing(Stream &s, unsigned core, unsigned number) {
+    Voice &v = *voice(core, number);
+    const std::int32_t l = std::min<std::int32_t>(static_cast<std::int32_t>(scaled(s.vol_l, s.group)), 0x3FFF);
+    const std::int32_t r = std::min<std::int32_t>(static_cast<std::int32_t>(scaled(s.vol_r, s.group)), 0x3FFF);
+    v.cur_l = v.tgt_l = static_cast<std::int16_t>(l);
+    v.cur_r = v.tgt_r = static_cast<std::int16_t>(r);
+    const bool in_range = s.group >= 0 && s.group < static_cast<int>(kGroups);
+    if (in_range && group_pause_[s.group] == 1) {
+        v.saved_pitch = s.play_pitch;
+        v.pitch = 0;
+        v.paused = 1;
+    } else v.pitch = s.play_pitch;
+    set_reverb_bit(core, number, in_range && group_reverb_[s.group] != 0);
+    mixer_.set_volume(core, number, 0, static_cast<std::uint16_t>(l));
+    mixer_.set_volume(core, number, 1, static_cast<std::uint16_t>(r));
+    write_pitch(core, number, v.pitch);
+    mixer_.set_start(core, number, s.source);
+}
+
+// PrivateStopVoice: pitch 0, key off, and the voice (and its stereo partner) is free again
+void Driver::release_stream(Voice &v) {
+    if (v.is_stream && v.stream) {
+        Stream &s = *v.stream;
+        s.stop_requested = 0;
+        s.preload_requested = 0;
+        s.play_requested = 0;
+        s.playing = 0;
+        s.free = 1;
+    }
+    v.is_stream = 0;
+    v.sound = nullptr;
+    v.stream = nullptr;
+}
+void Driver::private_stop_voice(std::int32_t handle) {
+    const Handle h = decode(handle);
+    Voice *v = voice(h.core, h.number);
+    if (!v) return;
+    ++stats.voices_ended;
+    if (on_voice_stop) on_voice_stop(handle);
+    if (v->partner < 0) {
+        v->playing = 0;
+        write_pitch(h.core, h.number, 0);
+        mixer_.key_off(h.core, 1u << h.number);
+    } else {
+        const Handle ph = decode(v->partner);
+        Voice *p = voice(ph.core, ph.number);
+        v->playing = 0;
+        write_pitch(h.core, h.number, 0);
+        mixer_.key_off(h.core, 1u << h.number);
+        if (p) {
+            p->playing = 0;
+            write_pitch(ph.core, ph.number, 0);
+            mixer_.key_off(ph.core, 1u << ph.number);
+            release_stream(*p);
+        }
+    }
+    release_stream(*v);
+}
+
+// PlayStream (stream thread): the slot's voice, and its partner's for a stereo pair, are set up and keyed on, and the EE is told
+void Driver::play_stream(Stream &s) {
+    const Handle h = decode(s.handle);
+    Voice *v = voice(h.core, h.number);
+    if (!v) return;
+    if (v->playing == 1) host_.print("PlayStream: voice already playing");
+    init_voice(h.core, h.number);
+    v->is_stream = 1;
+    v->stream = &s;
+    init_stream_for_playing(s, h.core, h.number);
+    Stream *r = nullptr;
+    Voice *rv = nullptr;
+    Handle rh{};
+    if (s.side != 0 && s.partner >= 0 && static_cast<std::size_t>(s.partner) < streams_.size()) {
+        r = &streams_[s.partner];
+        rh = decode(r->handle);
+        rv = voice(rh.core, rh.number);
+    }
+    if (r && rv) {
+        init_voice(rh.core, rh.number);
+        rv->is_stream = 1;
+        rv->stream = r;
+        init_stream_for_playing(*r, rh.core, rh.number);
+        v->partner = r->handle;
+        rv->partner = s.handle;
+    }
+    mixer_.key_on(h.core, 1u << h.number);
+    if (r && rv) mixer_.key_on(rh.core, 1u << rh.number);
+    s.play_requested = 0;
+    s.playing = 1;
+    v->playing = 1;
+    if (r && rv) {
+        r->play_requested = 0;
+        r->playing = 1;
+        rv->playing = 1;
+    }
+    ++stats.streams_started;
+    notify(s.notify, 1);
+    if (r) notify(r->notify, 1);
+}
+
+// StopStream (stream thread): stops the voice that plays this slot
+void Driver::stop_stream(Stream &s) {
+    for (unsigned core = 0; core < 2; ++core)
+        for (unsigned n = 0; n < 24; ++n) {
+            const Voice &v = *voice(core, n);
+            if (v.playing && v.is_stream && v.stream == &s) {
+                private_stop_voice(static_cast<std::int32_t>(n << 1 | core));
+                return;
+            }
+        }
+    s.stop_requested = 0;
+    s.playing = 0;
+}
+
+// PlaySound: w0 ids, w1 0 = loaded sound / 1 = stream slot, w2/w3 voice handles, w4/w5 volume % (-1 = keep), w6 phase flag,
+// w7 pitch (-1 = the file's own), w8/w9 EE addresses to notify (streams)
+void Driver::PlaySound(const std::uint32_t *w) {
+    const std::uint32_t id = static_cast<std::uint32_t>(static_cast<std::int32_t>(w[0]) >> 16), id2 = w[0] & 0xFFFF;
+    return_ = 0;
+    if (w[1] == 0) {
+        if (id >= kSounds) return;
+        Sound &s = sounds_[id];
+        Sound *s2 = s.stereo && id2 < kSounds ? &sounds_[id2] : nullptr;
+        const Handle h = decode(static_cast<std::int32_t>(w[2])), h2 = decode(static_cast<std::int32_t>(w[3]));
+        Voice *v = voice(h.core, h.number), *v2 = s2 ? voice(h2.core, h2.number) : nullptr;
+        if (!v) return;
+        // a voice that still plays a stream is taken away from it first
+        if (v->playing == 1 && v->is_stream == 1 && v->stream && v->stream->free == 0) {
+            host_.print("PlaySound: stopping the stream on this voice");
+            const std::int32_t partner = v->partner;
+            stop_stream(*v->stream);
+            if (partner >= 0)
+                if (Voice *p = voice(partner); p && p->stream) stop_stream(*p->stream);
+        }
+        if (v2 && v2->playing == 1 && v2->stream) {
+            const std::int32_t partner = v2->partner;
+            stop_stream(*v2->stream);
+            if (partner >= 0)
+                if (Voice *p = voice(partner); p && p->stream) stop_stream(*p->stream);
+        }
+        init_voice(h.core, h.number);
+        v->phase = static_cast<std::uint8_t>(w[6]);
+        v->sound = &s;
+        if (v2) {
+            init_voice(h2.core, h2.number);
+            v2->sound = s2;
+        }
+        init_sound_for_playing(*v, s, h.core, h.number, static_cast<std::int32_t>(w[4]), static_cast<std::int32_t>(w[5]), w[7]);
+        if (v2) init_sound_for_playing(*v2, *s2, h2.core, h2.number, static_cast<std::int32_t>(w[4]), static_cast<std::int32_t>(w[5]), w[7]);
+        if (v2) {
+            v->partner = static_cast<std::int32_t>(w[3]);
+            v2->partner = static_cast<std::int32_t>(w[2]);
+        }
+        mixer_.key_on(h.core, 1u << h.number);
+        if (v2) mixer_.key_on(h2.core, 1u << h2.number);
+        v->playing = 1;
+        if (v2) v2->playing = 1;
+        ++stats.voices_started;
+    } else if (w[1] == 1) {
+        // a stream is only asked for here; the stream thread starts it when its first data is in (service_streams)
+        if (id >= streams_.size()) return;
+        Stream &s = streams_[id];
+        if (s.play_requested == 1 || s.playing == 1 || s.stop_requested == 1) return;
+        s.handle = static_cast<std::int32_t>(w[2]);
+        s.vol_l = static_cast<std::int32_t>(w[4]) < 0 ? 100 : static_cast<std::int16_t>(w[4]);
+        s.vol_r = static_cast<std::int32_t>(w[5]) < 0 ? 100 : static_cast<std::int16_t>(w[5]);
+        s.play_requested = 1;
+        Stream *r = s.side != 0 && id2 < streams_.size() ? &streams_[id2] : nullptr;
+        if (r) {  // a stereo pair: the left slot plays left only, the right slot right only
+            r->handle = static_cast<std::int32_t>(w[3]);
+            r->vol_l = 0;
+            r->vol_r = static_cast<std::int32_t>(w[5]) < 0 ? 100 : static_cast<std::int16_t>(w[5]);
+            s.vol_r = 0;
+            r->play_requested = 1;
+        }
+        s.notify = w[8];
+        if (r) r->notify = w[9];
+    }
+}
+
+// StopVoice: w0 = handle << 16
+void Driver::StopVoice(const std::uint32_t *w) {
+    const std::int32_t handle = static_cast<std::int32_t>(w[0]) >> 16;
+    Voice *v = voice(handle);
+    if (!v) return;
+    if (!v->is_stream) {
+        private_stop_voice(handle);
+    } else if (v->stream) {
+        Stream &s = *v->stream;
+        if (s.playing == 1) s.stop_requested = 1;  // the stream thread stops it
+        if (s.preload_requested == 1 || s.play_requested == 1) s.preload_requested = s.play_requested = 0;
+    }
+}
+
+// PauseVoice: w0 = handle << 16 | handle2, w8 = 1 pause / 0 resume. A paused voice has pitch 0: it freezes in place.
+void Driver::PauseVoice(const std::uint32_t *w) {
+    const std::int32_t h1 = static_cast<std::int32_t>(w[0]) >> 16, h2 = static_cast<std::int32_t>(w[0] & 0xFFFF);
+    Voice *v = voice(h1), *p = nullptr;
+    if (!v) return;
+    if (v->partner >= 0) p = voice(h2);
+    bool changed = false;
+    for (Voice *x : {v, p}) {
+        if (!x) continue;
+        if (x->paused == 0 && w[8] == 1) {
+            changed = true;
+            x->saved_pitch = x->pitch;
+            x->pitch = 0;
+            x->paused = 1;
+        } else if (x->paused == 1 && w[8] == 0) {
+            changed = true;
+            x->pitch = static_cast<std::uint16_t>(x->saved_pitch);
+            x->paused = 0;
+        }
+    }
+    if (changed) {
+        const Handle a = decode(h1), b = decode(h2);
+        write_pitch(a.core, a.number, v->pitch);
+        if (p) write_pitch(b.core, b.number, p->pitch);
+    }
+}
+
+// StopAllVoices: only reachable inside a batch (see normal()); keys everything off
+void Driver::StopAllVoices() {
+    mixer_.key_off(0, 0xFFFFFF);
+    mixer_.key_off(1, 0xFFFFFF);
+    for (unsigned core = 0; core < 2; ++core)
+        for (unsigned n = 0; n < 24; ++n) {
+            Voice &v = *voice(core, n);
+            if (v.playing && v.is_stream && v.stream) {
+                v.stream->stop_requested = 0;
+                v.stream->playing = 0;
+                v.stream->free = 1;
+            }
+            v.playing = 0;
+            v.sound = nullptr;
+            v.is_stream = 0;
+            v.stream = nullptr;
+        }
+}
+
+// FadeOutAllVoices: every playing voice's volumes go into the chip's own sweep (0xA048: exponential, down) and it stops when silent
+void Driver::FadeOutAllVoices() {
+    for (unsigned core = 0; core < 2; ++core)
+        for (unsigned n = 0; n < 24; ++n) {
+            Voice &v = *voice(core, n);
+            if (!v.playing) continue;
+            v.stop_when_silent = 1;
+            mixer_.set_volume(core, n, 0, 0xA048);
+            mixer_.set_volume(core, n, 1, 0xA048);
+        }
+}
+
+// ReverbSound: w0 ids, w2 stereo, w3 on/off
+void Driver::ReverbSound(const std::uint32_t *w) {
+    const std::uint32_t id = w[0] >> 16, id2 = w[0] & 0xFFFF;
+    if (id < kSounds) sounds_[id].dry = w[3] == 0;
+    if (w[2] != 0 && id2 < kSounds) sounds_[id2].dry = w[3] == 0;
+}
+
+// PanVoice: w0 handles, w3/w4 left/right %, w5 phase flag
+void Driver::PanVoice(const std::uint32_t *w) {
+    Voice *v = voice(static_cast<std::int32_t>(w[0]) >> 16), *p = nullptr;
+    if (!v) return;
+    if (v->partner >= 0) p = voice(v->partner);
+    v->phase = static_cast<std::uint8_t>(w[5]);
+    for (Voice *x : {v, p}) {
+        if (!x) continue;
+        const int group = group_of(*x);
+        x->tgt_l = static_cast<std::int16_t>(std::min<std::uint32_t>(scaled(static_cast<std::int32_t>(w[3]), group), 0x3FFF));
+        x->tgt_r = static_cast<std::int16_t>(std::min<std::uint32_t>(scaled(static_cast<std::int32_t>(w[4]), group), 0x3FFF));
+    }
+}
+
+// PitchVoice: w0 handles, w6 relative, w7 ramp time in ms, w8 pitch
+void Driver::PitchVoice(std::uint32_t *w) {
+    const std::int32_t h1 = static_cast<std::int32_t>(w[0]) >> 16, h2 = static_cast<std::int32_t>(w[0] & 0xFFFF);
+    Voice *v = voice(h1), *p = nullptr;
+    if (!v) return;
+    if (v->partner >= 0) p = voice(h2);
+    if (v->paused == 1) return;
+    const std::int32_t time = static_cast<std::int32_t>(w[7]);
+    if (time == 0) {
+        if (w[6] == 0) {
+            v->pitch = static_cast<std::uint16_t>(w[8]);
+            if (p) p->pitch = static_cast<std::uint16_t>(w[8]);
+        } else {
+            v->pitch = static_cast<std::uint16_t>(static_cast<std::int32_t>(v->pitch * static_cast<std::int32_t>(w[8])) / 100);
+            if (p) p->pitch = static_cast<std::uint16_t>(static_cast<std::int32_t>(p->pitch * static_cast<std::int32_t>(w[8])) / 100);
+        }
+        const Handle a = decode(h1), b = decode(h2);
+        write_pitch(a.core, a.number, v->pitch);
+        if (p) write_pitch(b.core, b.number, p->pitch);
+    } else {
+        v->pitch_rem = v->pitch_acc = 0;
+        if (w[6] != 0) w[8] = static_cast<std::uint32_t>(static_cast<std::int32_t>(w[8] * v->pitch) / 100);
+        const std::int32_t now = v->pitch, target = static_cast<std::int32_t>(w[8]);
+        v->pitch_rate = static_cast<std::int16_t>((target < now ? (now - target) * 1000 : (target - now) * 1000) / time);
+        v->pitch_tgt = static_cast<std::uint16_t>(w[8]);
+    }
+}
+
+// VolumeVoice: w0 handles, w1 relative, w2 ramp time in ms, w3/w4 left/right %
+void Driver::VolumeVoice(const std::uint32_t *w) {
+    const std::int32_t h1 = static_cast<std::int32_t>(w[0]) >> 16, h2 = static_cast<std::int32_t>(w[0] & 0xFFFF);
+    Voice *v = voice(h1), *p = nullptr;
+    if (!v) return;
+    if (v->partner >= 0) p = voice(h2);
+    const std::int32_t time = static_cast<std::int32_t>(w[2]), left = static_cast<std::int32_t>(w[3]), right = static_cast<std::int32_t>(w[4]);
+    if (time == 0) {
+        for (Voice *x : {v, p}) {
+            if (!x) continue;
+            if (w[1] == 0) {
+                x->pct_l = static_cast<std::int16_t>(w[3]);
+                x->pct_r = static_cast<std::int16_t>(w[4]);
+                const int group = group_of(*x);
+                x->tgt_l = static_cast<std::int16_t>(std::min<std::int32_t>(static_cast<std::int32_t>(scaled(left, group)), 0x3FFF));
+                x->tgt_r = static_cast<std::int16_t>(std::min<std::int32_t>(static_cast<std::int32_t>(scaled(right, group)), 0x3FFF));
+            } else {
+                x->tgt_l = static_cast<std::int16_t>((x->cur_l * left) / 100);
+                x->tgt_r = static_cast<std::int16_t>((x->cur_r * right) / 100);
+            }
+        }
+    } else {
+        // a ramp: both sides go to the left value, in `time` ms (the partner voice is not touched)
+        v->pct_l = v->pct_r = static_cast<std::int16_t>(w[3]);
+        std::int32_t target = static_cast<std::int32_t>(scaled(left, group_of(*v)));
+        if (w[1] != 0) target = (v->cur_l * left) / 100;
+        const std::int32_t now = v->cur_l;
+        v->vol_rate = (target < now ? (now - target) * 1000 : (target - now) * 1000) / time;
+        v->vol_acc = 0;
+        v->vol_rem = 0;
+        v->tgt_l = v->tgt_r = static_cast<std::int16_t>(target);
+        if (target == 0) v->stop_when_silent = 1;
+    }
+}
+
+// ReverbVoice: w0 = handle << 16, w3 on/off
+void Driver::ReverbVoice(const std::uint32_t *w) {
+    const Handle h = decode(static_cast<std::int32_t>(w[0]) >> 16);
+    if (h.number < 24) set_reverb_bit(h.core, h.number, w[3] != 0);
+}
+
+// SettingsVoice: the command the game sends all the time (about 8 a frame in a race). w0 handles, w1 volume relative, w2 volume
+// ramp ms, w3/w4 left/right % (-1 -1 = leave), w5 phase flag, w6 pitch relative, w7 pitch ramp ms, w8 pitch (-1 = leave)
+void Driver::SettingsVoice(std::uint32_t *w) {
+    const std::int32_t h1 = static_cast<std::int32_t>(w[0]) >> 16, h2 = static_cast<std::int32_t>(w[0] & 0xFFFF);
+    Voice *v = voice(h1), *p = nullptr;
+    if (!v) return;
+    if (v->partner >= 0) p = voice(h2);
+    v->phase = static_cast<std::uint8_t>(w[5]);
+    const std::int32_t left = static_cast<std::int32_t>(w[3]), right = static_cast<std::int32_t>(w[4]);
+    if (left != -1 || right != -1) {
+        const std::int32_t time = static_cast<std::int32_t>(w[2]);
+        if (time == 0) {
+            for (Voice *x : {v, p}) {
+                if (!x) continue;
+                if (w[1] == 0) {
+                    const int group = group_of(*x);
+                    x->tgt_l = static_cast<std::int16_t>(std::min<std::uint32_t>(scaled(left, group), 0x3FFF));
+                    x->tgt_r = static_cast<std::int16_t>(std::min<std::uint32_t>(scaled(right, group), 0x3FFF));
+                } else {
+                    x->tgt_l = static_cast<std::int16_t>((x->cur_l * left) / 100);
+                    x->tgt_r = static_cast<std::int16_t>((x->cur_r * right) / 100);
+                }
+            }
+        } else {
+            std::int32_t target = static_cast<std::int32_t>(scaled(left, group_of(*v)));
+            if (w[1] != 0) target = (v->cur_l * left) / 100;
+            const std::int32_t now = v->cur_l;
+            v->vol_rate = (target < now ? (now - target) / time : (target - now) / time) * 1000;  // (here the division comes first)
+            v->vol_acc = 0;
+            v->vol_rem = 0;
+            v->tgt_l = v->tgt_r = static_cast<std::int16_t>(target);
+            if (target == 0) v->stop_when_silent = 1;
+        }
+    }
+    std::int32_t pitch = static_cast<std::int32_t>(w[8]);
+    if (pitch != -1 && v->paused != 1) {
+        const std::int32_t time = static_cast<std::int32_t>(w[7]);
+        if (time == 0) {
+            if (w[6] == 0) {
+                v->pitch = static_cast<std::uint16_t>(pitch);
+                if (p) p->pitch = static_cast<std::uint16_t>(w[8]);
+            } else {
+                v->pitch = static_cast<std::uint16_t>(static_cast<std::int32_t>(v->pitch * pitch) / 100);
+                if (p) p->pitch = static_cast<std::uint16_t>(static_cast<std::int32_t>(p->pitch * pitch) / 100);
+            }
+            if (v->pitch == 0) v->pitch = 1;
+            if (v->pitch > 0x3FFF) v->pitch = 0x3FFF;
+            const Handle a = decode(h1), b = decode(h2);
+            write_pitch(a.core, a.number, v->pitch);
+            if (p) {
+                if (p->pitch == 0) p->pitch = 1;
+                if (p->pitch > 0x3FFF) p->pitch = 0x3FFF;
+                write_pitch(b.core, b.number, p->pitch);
+            }
+        } else {
+            // a pitch ramp: only the rate is set here. Unlike PitchVoice this does not store the target, so the ramp runs towards
+            // whatever target the voice had (0 after a start). Console behaviour; the game never sent a ramp time in the recorded runs.
+            if (w[6] != 0) pitch = static_cast<std::int32_t>(pitch * v->pitch) / 100;
+            pitch = std::clamp(pitch, 1, 0x3FFF);
+            const std::int32_t now = v->pitch;
+            v->pitch_rate = static_cast<std::int16_t>((pitch < now ? (now - pitch) * 1000 : (pitch - now) * 1000) / time);
+        }
+    }
+}
+
+// IsPlaying: w0 handles, w4 stereo
+std::uint32_t Driver::IsPlaying(const std::uint32_t *w) {
+    const Voice *v = voice(static_cast<std::int32_t>(w[0]) >> 16), *p = voice(static_cast<std::int32_t>(w[0] & 0xFFFF));
+    if (!v) return 0;
+    if (w[4] == 1) return v->playing && p && p->playing;
+    return v->playing != 0;
+}
+
+// VolumeGroup: byte 0 group, w2 volume %. Every playing voice of the group gets a new target from its own percent values.
+void Driver::VolumeGroup(const std::uint32_t *w) {
+    const unsigned group = w[0] & 0xFF;
+    if (group >= kGroups) return;
+    group_volume_[group] = static_cast<std::int32_t>(w[2]);
+    for (unsigned core = 0; core < 2; ++core)
+        for (unsigned n = 0; n < 24; ++n) {
+            Voice &v = *voice(core, n);
+            if (v.playing != 1) continue;
+            if (v.is_stream && v.stream && static_cast<unsigned>(v.stream->group) == group) {
+                const Stream &s = *v.stream;
+                if (s.side == 'L') {
+                    v.tgt_l = v.tgt_r = static_cast<std::int16_t>(std::min<std::uint32_t>(scaled(s.vol_l, s.group), 0x3FFF));
+                } else if (s.side != 'R') {
+                    v.tgt_l = static_cast<std::int16_t>(std::min<std::uint32_t>(scaled(s.vol_l, s.group), 0x3FFF));
+                    v.tgt_r = static_cast<std::int16_t>(std::min<std::uint32_t>(scaled(s.vol_r, s.group), 0x3FFF));
+                }
+            }
+            if (!v.is_stream && v.sound && static_cast<unsigned>(v.sound->group) == group) {
+                const Sound &s = *v.sound;
+                std::uint32_t l = scaled(v.pct_l, s.group), r = scaled(v.pct_r, s.group);
+                if (s.stereo == 'L') r = 0;
+                else if (s.stereo == 'R') l = 0;
+                v.tgt_l = static_cast<std::int16_t>(std::min<std::uint32_t>(l, 0x3FFF));
+                v.tgt_r = static_cast<std::int16_t>(std::min<std::uint32_t>(r, 0x3FFF));
+            }
+        }
+}
+
+// PauseGroup: byte 0 group, w2 = 1 pause / 0 resume
+void Driver::PauseGroup(const std::uint32_t *w) {
+    const unsigned group = w[0] & 0xFF;
+    if (group >= kGroups) return;
+    if (group_pause_[group] == 0 && w[2] == 1) group_pause_[group] = 1;
+    else if (group_pause_[group] == 1 && w[2] == 0) group_pause_[group] = 0;
+    else return;
+    const bool pause = group_pause_[group] == 1;
+    for (unsigned core = 0; core < 2; ++core)
+        for (unsigned n = 0; n < 24; ++n) {
+            Voice &v = *voice(core, n);
+            if (v.playing != 1 || static_cast<unsigned>(group_of(v)) != group) continue;
+            if (v.paused == 0 && pause) {
+                v.saved_pitch = v.pitch;
+                v.pitch = 0;
+                v.paused = 1;
+                write_pitch(core, n, v.pitch);
+            } else if (v.paused == 1 && !pause) {
+                v.pitch = static_cast<std::uint16_t>(v.saved_pitch);
+                v.paused = 0;
+                write_pitch(core, n, v.pitch);
+            }
+        }
+}
+
+// StopGroup: byte 0 group
+void Driver::StopGroup(const std::uint32_t *w) {
+    const unsigned group = w[0] & 0xFF;
+    for (unsigned core = 0; core < 2; ++core)
+        for (unsigned n = 0; n < 24; ++n) {
+            const Voice &v = *voice(core, n);
+            if (v.playing == 1 && static_cast<unsigned>(group_of(v)) == group) private_stop_voice(static_cast<std::int32_t>(n << 1 | core));
+        }
+}
+
+// ReverbGroup: byte 0 group, w2 on/off: the group's playing voices go to (or leave) the reverb, and later starts follow the flag
+void Driver::ReverbGroup(const std::uint32_t *w) {
+    const unsigned group = w[0] & 0xFF;
+    if (group >= kGroups) return;
+    group_reverb_[group] = static_cast<std::uint8_t>(w[2]);
+    for (unsigned core = 0; core < 2; ++core)
+        for (unsigned n = 0; n < 24; ++n) {
+            const Voice &v = *voice(core, n);
+            if (v.playing == 1 && static_cast<unsigned>(group_of(v)) == group) set_reverb_bit(core, n, w[2] != 0);
+        }
+}
+
+// ClearMemory: w0 = streams to keep room for, or 99. Sound memory starts over (the sounds' entries stay as they are) and every
+// stream slot is marked free; voices are not touched.
+std::uint32_t Driver::ClearMemory(const std::uint32_t *w) {
+    std::uint32_t keep = static_cast<std::uint32_t>(streams_.size());
+    if (w[0] != 99 && w[0] <= streams_.size()) keep = w[0];
+    next_vag_address_ = keep * 0x6000u + 0x15020u;
+    for (Stream &s : streams_) {
+        s.free = 1;
+        s.preload_requested = 0;
+        s.play_requested = 0;
+        s.handle = -1;
+        s.stop_requested = 0;
+        s.playing = 0;
+    }
+    return 0;
+}
+
+// ---------------------------------------------------------------------------------------------- the driver's two threads over time
+
+// PreLoadStreamCD / PreLoadIStreamCD: the header gives the duration and the pitch; the first data goes into sound memory
+bool Driver::preload(Stream &s) {
+    Stream *r = s.side == 'L' && s.partner >= 0 && static_cast<std::size_t>(s.partner) < streams_.size() ? &streams_[s.partner] : nullptr;
+    auto file = std::make_shared<StreamFile>(disc_, s.lsn);
+    const std::uint8_t *header = file->at(0);
+    if (file->failed) {
+        say(host_, "sceCdRead failed at sector %u", s.lsn);
+        s.preload_requested = 0;
+        notify(s.notify, 99);
+        if (r) {
+            r->preload_requested = 0;
+            notify(r->notify, 99);
+        }
+        return false;
+    }
+    const std::uint32_t rate = be32(header + 0x10), size = be32(header + 0x0C);
+    s.duration = rate / 28 ? ((size >> 4) * 1000u) / (rate / 28) : 0;
+    s.pitch = s.play_pitch = static_cast<std::uint16_t>((rate << 12) / 48000);
+    auto source = std::make_shared<StreamSource>();
+    source->file = file;
+    source->loop = s.loop != 0;
+    if (r) {
+        const std::uint32_t per_channel = s.bytes / 2;
+        source->base = 0x800;
+        source->stride = 32;
+        source->count = per_channel / 16;
+        source->small = static_cast<std::int32_t>(s.bytes) < 0xC800;
+        auto right = std::make_shared<StreamSource>(*source);
+        right->file = std::make_shared<StreamFile>(disc_, s.lsn);  // its own read-ahead, so the two voices do not fight over one
+        right->base = 0x810;
+        r->duration = s.duration;
+        r->pitch = r->play_pitch = s.pitch;
+        r->source = std::move(right);
+    } else {
+        source->base = 0x40;
+        source->stride = 16;
+        source->count = s.bytes > 0x40 ? (s.bytes - 0x40) / 16 : 0;
+        source->small = static_cast<std::int32_t>(s.bytes) < 0x6000;
+    }
+    s.source = std::move(source);
+    return true;
+}
+
+void Driver::end_stream_voice(Voice &v, unsigned core, unsigned number) {
+    Stream &s = *v.stream;
+    mixer_.key_off(core, 1u << number);
+    s.stop_requested = 0;
+    s.playing = 0;
+    v.playing = 0;
+    s.free = 1;
+    v.is_stream = 0;
+    v.stream = nullptr;
+    ++stats.streams_ended;
+}
+
+void Driver::force_stream_start(unsigned slot) {
+    if (slot >= streams_.size()) return;
+    Stream &s = streams_[slot];
+    if (s.preload_requested == 1 && s.stop_requested == 0 && s.side != 'R') {
+        if (preload(s)) {
+            s.preload_requested = 0;
+            if (s.side == 'L' && s.partner >= 0) streams_[s.partner].preload_requested = 0;
+        }
+        if (preloading_ == static_cast<int>(slot)) {
+            preloading_ = -1;
+            stream_thread_free_at_us_ = 0;
+        }
+    }
+    if (s.play_requested && !s.preload_requested && !s.playing && s.side != 'R') play_stream(s);
+}
+
+// StreamEntry, one pass of its loop: stream voices' volumes and ends, stop requests, preloads, starts
+void Driver::service_streams() {
+    if (!init_done_ || now_us_ < stream_thread_free_at_us_) return;  // the thread is inside a preload (disc read and upload)
+    bool resume = false;
+    if (preloading_ >= 0) {  // that preload is done now
+        Stream &s = streams_[preloading_];
+        s.preload_requested = 0;
+        if (s.side == 'L' && s.partner >= 0) streams_[s.partner].preload_requested = 0;
+        preloading_ = -1;
+        resume = true;
+    }
+    if (!resume) {
+        const std::int16_t clock = static_cast<std::int16_t>(now_us_);
+        for (unsigned core = 0; core < 2; ++core)
+            for (unsigned n = 0; n < 24; ++n) {
+                Voice &v = *voice(core, n);
+                if (v.playing != 1 || !v.is_stream || !v.stream) continue;
+                Stream &s = *v.stream;
+                if (v.stop_when_silent && v.cur_l <= 0 && v.cur_r <= 0) {
+                    private_stop_voice(static_cast<std::int32_t>(n << 1 | core));
+                    continue;
+                }
+                if (v.tgt_l != v.cur_l || v.tgt_r != v.cur_r) {
+                    std::int16_t elapsed = 0;
+                    if (v.last_us != 0) elapsed = static_cast<std::int16_t>(clock - v.last_us);
+                    v.last_us = clock;
+                    std::int32_t step;
+                    if (v.vol_rate == 0) step = 0x100;
+                    else {
+                        v.vol_acc = static_cast<std::int16_t>(v.vol_acc + elapsed);
+                        step = v.vol_acc < 1000 ? 0 : ((v.vol_rate + v.vol_rem) / 1000) * (v.vol_acc / 1000);
+                    }
+                    if (step > 0 && (s.side == 0 || s.side == 'L')) {
+                        if (s.side == 0) {
+                            ramp_volume(v, static_cast<std::int16_t>(step), v.tgt_l, v.tgt_r, 2);
+                            write_volumes(core, n, v);
+                        } else {
+                            // a stereo pair: the left voice's left side, and the right voice's right side towards the same target
+                            ramp_volume(v, static_cast<std::int16_t>(step), v.tgt_l, 0, 0);
+                            const Handle ph = decode(v.partner);
+                            if (Voice *p = voice(ph.core, ph.number)) {
+                                ramp_volume(*p, static_cast<std::int16_t>(step), 0, v.tgt_l, 1);
+                                mixer_.set_volume(ph.core, ph.number, 1, static_cast<std::uint16_t>(p->cur_r));
+                            }
+                            mixer_.set_volume(core, n, 0, static_cast<std::uint16_t>(v.cur_l));
+                        }
+                        if (v.vol_rate != 0) {
+                            while (v.vol_acc > 1000) v.vol_acc = static_cast<std::int16_t>(v.vol_acc - 1000);
+                            v.vol_rem = static_cast<std::int16_t>((v.vol_rate + v.vol_rem) % 1000);
+                        }
+                    }
+                }
+                // (here the IRX moves the next half of the slot's window into sound memory; the StreamSource reads the disc itself)
+                // the end of a stream that does not loop: its last block has stopped the voice
+                if (s.loop == 0 && mixer_.envelope(core, n) == 0 && (mixer_.ended(core) >> n & 1u)) {
+                    end_stream_voice(v, core, n);
+                    continue;
+                }
+                // half of a stereo pair whose other half is gone stops too
+                if (s.side != 0 && s.partner >= 0) {
+                    const Handle ph = decode(v.partner);
+                    const Voice *p = voice(ph.core, ph.number);
+                    if (!p || !p->playing || !p->is_stream || !p->stream || p->stream->slot != static_cast<std::uint8_t>(s.partner))
+                        end_stream_voice(v, core, n);
+                }
+            }
+        for (Stream &s : streams_)
+            if (s.stop_requested && s.side != 'R' && s.lsn != 0xFFFFFFFFu) stop_stream(s);
+    }
+    for (Stream &s : streams_) {
+        if (s.preload_requested != 1 || s.stop_requested != 0 || s.side == 'R') continue;
+        if (!preload(s)) continue;
+        const std::uint32_t wait = recorded_starts_ ? 0 : s.side == 'L' ? timing.preload_stereo_us : s.source->small ? timing.preload_short_us : timing.preload_mono_us;
+        if (wait == 0) {
+            s.preload_requested = 0;
+            if (s.side == 'L' && s.partner >= 0) streams_[s.partner].preload_requested = 0;
+            continue;
+        }
+        preloading_ = s.slot;
+        stream_thread_free_at_us_ = now_us_ + wait;
+        return;
+    }
+    if (recorded_starts_) return;
+    for (Stream &s : streams_)
+        if (s.play_requested && !s.preload_requested && !s.playing && s.side != 'R') play_stream(s);
+}
+
+// ServiceVoices (main thread), once a pass: waiting batches, then every playing voice of a loaded sound: its end, its pitch
+// ramp, its volume slew
+void Driver::service_voices(std::int16_t elapsed) {
+    // at most one batch per server a pass, as RainbowSifRpcLoop takes them
+    for (auto &queue : batches_)
+        if (!queue.empty()) {
+            process_batch(queue.front());
+            queue.pop_front();
+        }
+    for (unsigned core = 0; core < 2; ++core)
+        for (unsigned n = 0; n < 24; ++n) {
+            Voice &v = *voice(core, n);
+            if (v.is_stream || v.playing != 1 || !v.sound) continue;
+            const Sound &s = *v.sound;
+            const std::int32_t handle = static_cast<std::int32_t>(n << 1 | core);
+            if ((mixer_.ended(core) >> n & 1u) && !s.loop) {
+                // a sound that does not loop has reached its last block: the voice is stopped once it is silent
+                if (mixer_.envelope(core, n) == 0) private_stop_voice(handle);
+                continue;
+            }
+            // "stop when silent" (a ramp to 0) only works on looping sounds, and reads the volume registers back
+            if (s.loop && v.stop_when_silent && static_cast<std::int16_t>(mixer_.volume(core, n, 0)) == 0 &&
+                static_cast<std::int16_t>(mixer_.volume(core, n, 1)) == 0) {
+                private_stop_voice(handle);
+                continue;
+            }
+            if (v.pitch_rate != 0) {
+                v.pitch_acc = static_cast<std::int16_t>(v.pitch_acc + elapsed);
+                if (v.pitch_acc > 999) {
+                    const std::int16_t step = static_cast<std::int16_t>((v.pitch_rate + v.pitch_rem) / 1000);
+                    Voice *p = v.partner >= 0 ? voice(v.partner) : nullptr;
+                    const Handle ph = decode(v.partner);
+                    if (v.pitch_tgt < v.pitch) {
+                        v.pitch = static_cast<std::uint16_t>(v.pitch - step);
+                        if (v.pitch < v.pitch_tgt) v.pitch = v.pitch_tgt;
+                        if (v.pitch == 0) v.pitch = 1;
+                        if (p) {
+                            p->pitch = static_cast<std::uint16_t>(p->pitch - step);
+                            write_pitch(ph.core, ph.number, v.pitch);
+                        }
+                        write_pitch(core, n, v.pitch);
+                        v.pitch_rem = static_cast<std::int16_t>((v.pitch_rate + v.pitch_rem) % 1000);
+                        v.pitch_acc = static_cast<std::int16_t>(v.pitch_acc - 1000);
+                    } else if (v.pitch < v.pitch_tgt) {
+                        v.pitch = static_cast<std::uint16_t>(v.pitch + step);
+                        if (v.pitch_tgt < v.pitch) v.pitch = v.pitch_tgt;
+                        if (v.pitch > 0x3FFF) v.pitch = 0x3FFF;
+                        if (p) {
+                            p->pitch = static_cast<std::uint16_t>(p->pitch + step);
+                            write_pitch(ph.core, ph.number, v.pitch);
+                        }
+                        write_pitch(core, n, v.pitch);
+                        v.pitch_rem = static_cast<std::int16_t>((v.pitch_rate + v.pitch_rem) % 1000);
+                        v.pitch_acc = static_cast<std::int16_t>(v.pitch_acc - 1000);
+                    }
+                }
+            }
+            if (v.tgt_l != v.cur_l || v.tgt_r != v.cur_r) {
+                std::int32_t step;
+                if (v.vol_rate == 0) step = 0x100;  // the default slew: 0x100 a pass, 0 to full in about 70 ms
+                else {
+                    v.vol_acc = static_cast<std::int16_t>(v.vol_acc + elapsed);
+                    if (v.vol_acc < 1000) continue;
+                    step = (v.vol_rate + v.vol_rem) / 1000;
+                }
+                if (s.stereo == 0) {
+                    ramp_volume(v, static_cast<std::int16_t>(step), v.tgt_l, v.tgt_r, 2);
+                    write_volumes(core, n, v);
+                } else if (s.stereo == 'L') {
+                    ramp_volume(v, static_cast<std::int16_t>(step), v.tgt_l, 0, 0);
+                    const Handle ph = decode(v.partner);
+                    if (Voice *p = voice(ph.core, ph.number)) {
+                        ramp_volume(*p, static_cast<std::int16_t>(step), 0, v.tgt_l, 1);
+                        mixer_.set_volume(ph.core, ph.number, 1, static_cast<std::uint16_t>(p->cur_r));
+                    }
+                    mixer_.set_volume(core, n, 0, static_cast<std::uint16_t>(v.cur_l));
+                } else continue;
+                if (v.vol_rate != 0) {
+                    v.vol_rem = static_cast<std::int16_t>((v.vol_rate + v.vol_rem) % 1000);
+                    v.vol_acc = static_cast<std::int16_t>(v.vol_acc - 1000);
+                }
+            }
+        }
+}
+
+void Driver::service() {
+    now_us_ = frames_ * 1000000ull / 48000ull;
+    const std::int16_t elapsed = static_cast<std::int16_t>(static_cast<std::int16_t>(now_us_) - static_cast<std::int16_t>(previous_us_));
+    service_voices(elapsed);
+    previous_us_ = now_us_;
+    service_streams();
+    ++stats.passes;
+}
+
+void Driver::run(std::size_t frames, AudioSink &sink) {
+    std::int16_t buffer[512 * 2];
+    while (frames) {
+        if (!manual_service_ && frames_ >= next_service_frame_) {
+            service();
+            service_us_due_ += timing.service_us;
+            next_service_frame_ = service_us_due_ * 48000ull / 1000000ull;
+            if (next_service_frame_ <= frames_) next_service_frame_ = frames_ + 1;
+        }
+        std::size_t n = std::min<std::size_t>(frames, 512);
+        if (!manual_service_) n = std::min<std::size_t>(n, next_service_frame_ - frames_);
+        mixer_.render(buffer, n);
+        sink.push(buffer, n);
+        frames_ += n;
+        frames -= n;
+    }
+    now_us_ = frames_ * 1000000ull / 48000ull;
+}
+
+}

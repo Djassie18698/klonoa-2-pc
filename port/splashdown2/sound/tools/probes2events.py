@@ -1,0 +1,52 @@
+#!/usr/bin/env python3
+"""Turns the log of a headless run made with PS2_IOP_PROBE (see ../README.md, "Recording a run") into the command log
+that replay reads.
+
+  probes2events.py run.log events.txt
+
+One line per driver command: time in IOP cycles (1/36864000 s), name(number), 16 argument words. Lines whose name starts with
+'*' are not commands but things the emulated driver did by itself; replay uses them to follow the recorded driver's own timing:
+  *ServiceVoices                 a pass of the driver's main loop (volume slew and batch execution happen there)
+  *PlayStream slot               the stream thread started the stream in this slot (key on)
+  *PrivateStopVoice handle       the driver stopped a voice (command, end of a sound, or a stream stop)
+  *StopStream slot
+Also prints t0: the IOP time of the first sample of the PS2_DUMP_AUDIO file (from the chip's key-on trace, PS2_TRACE_SPU2)."""
+import re, sys
+B = 0x5B200
+names = {0xb464:'SetMasterReverb(2)',0xb60c:'SetMasterVolume(3)',0x968c:'LoadStream(6)',0x9900:'LoadStreamCD(7)',0xa148:'PlaySound(8)',
+ 0x772c:'StopVoice(9)',0x750c:'PauseVoice(10)',0x72c4:'StopAllVoices(11)',0x7440:'FadeOutAllVoices(12)',0xa93c:'ReverbSound(14)',
+ 0x780c:'PanVoice(17)',0x7bc8:'PitchVoice(18)',0x7e9c:'VolumeVoice(19)',0x85d8:'ReverbVoice(20)',0x87c0:'SettingsVoice(21)',
+ 0xaa90:'VolumeGroup(22)',0xaebc:'PauseGroup(23)',0xb0d8:'StopGroup(24)',0xb1f8:'ReverbGroup(25)',0x949c:'LoadSound(4)',
+ 0x95d4:'LoadSoundCD(5)',0xb888:'ClearMemory(35)',0x90ec:'IsPlaying(37)',0xa9b0:'GetSoundDuration(15)',0xaa20:'GetSoundPitch(16)',
+ 0x6ee4:'Init(1)',0x926c:'InitMovieSound(26)',0x92ac:'GetMovieSoundBuffer(27)',0x92e0:'StartMovieSound(28)',
+ 0x9364:'PauseMovieSound(29)',0x9404:'StopMovieSound(30)',0x9464:'GetMovieStatus(31)',0x726c:'AreBatchesWaiting(38)',
+ 0xb9e8:'ShowMemoryUsed(36)',0x9bb4:'*PlayStream',0xa084:'*StopStream',0x1764:'*ServiceVoices',0x124c:'*PrivateStopVoice'}
+src, dst = sys.argv[1], sys.argv[2]
+out = open(dst, 'w')
+lines = open(src, errors='replace').read().split('\n')
+probe = re.compile(r'\[iop-probe\] 0x([0-9A-F]+) a0 ([0-9A-F]+) .* time (\d+)')
+kon = re.compile(r'\[spu2\] ([0-9.]+) s core (\d) reg 0x1A[02] = 0x([0-9A-F]+)')
+plays, kons, n = [], [], 0
+for i, l in enumerate(lines):
+    m = probe.match(l)
+    if m:
+        name = names.get(int(m.group(1), 16) - B)
+        if not name: continue
+        t = int(m.group(3))
+        mem = lines[i + 1].split(':', 1)[1].strip() if i + 1 < len(lines) and lines[i + 1].startswith('[iop-probe]   r') else ''
+        if name == '*ServiceVoices': mem = ''
+        elif name == '*PrivateStopVoice': mem = m.group(2)
+        elif name in ('*PlayStream', '*StopStream'):
+            w = mem.split()
+            mem = '%08X' % ((int(w[1], 16) - 0x15020) // 0x6000) if len(w) > 1 else ''
+        elif name == 'PlaySound(8)' and mem.split()[1] == '00000000': plays.append(t)
+        out.write('%12d %-22s %s\n' % (t, name, mem)); n += 1
+        continue
+    m = kon.match(l)
+    if m and int(m.group(3), 16): kons.append(float(m.group(1)))
+print('%d lines written to %s' % (n, dst))
+# the first sound started (PlaySound of a loaded sound) keys its voice on within the same pass
+if plays and kons:
+    first = [k for k in kons if k > 0.001]
+    print('t0 %.6f' % (plays[0] / 36864000.0 - first[0]))
+    print('first PlaySound at %.6f s IOP time; key-on trace times (chip time): %s' % (plays[0] / 36864000.0, first[:4]))

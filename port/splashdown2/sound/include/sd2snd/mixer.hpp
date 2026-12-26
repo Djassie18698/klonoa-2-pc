@@ -1,0 +1,117 @@
+// A 48-voice mixer at 48000 Hz that behaves like the part of the PS2's sound chip (SPU2, two cores of 24 voices) which
+// PS2SOUND.IRX uses. It knows nothing about the game: the driver port (driver.hpp) sets it the way the IRX set the chip through
+// libsd, and the methods are named after what they stood for there.
+//
+// Kept from the chip, because it decides what is heard: PS-ADPCM read block by block with the blocks' own end / repeat / loop-start
+// flags (the loop address survives a key on, as on the emulated chip), the pitch counter (0x1000 = one sample a sample) with the
+// four-point Gaussian interpolation, the ADSR envelope, voice volumes of 15 bits whose sign bit inverts the phase, volume sweeps,
+// both cores' master volume with core 0 passing through core 1, saturation at each stage, and the block-transfer input of core 0
+// (film sound). Left out: noise, pitch modulation, the IRQ address, the output rings in sound memory, and the reverb unit, which is
+// behind the small Effect interface below (nothing was ever routed to it in the recorded runs).
+#pragma once
+
+#include <cstddef>
+#include <cstdint>
+#include <functional>
+#include <memory>
+
+namespace sd2snd {
+
+// Where a voice reads its sound from: 16-byte PS-ADPCM blocks by index. nullptr = nothing there (the voice stops).
+// The pointer only has to stay valid until the next call.
+struct BlockSource {
+    virtual ~BlockSource() = default;
+    virtual const std::uint8_t *block(std::uint32_t index) = 0;
+};
+using SourcePtr = std::shared_ptr<BlockSource>;
+
+// The reverb unit of a core: one stereo sample of everything sent to it in, one stereo sample of echo out.
+struct Effect {
+    virtual ~Effect() = default;
+    virtual void run(const std::int32_t in[2], std::int32_t out[2]) = 0;
+};
+
+class Mixer {
+public:
+    static constexpr int kCores = 2, kVoices = 24;
+
+    Mixer();
+    void reset();  // as libsd's sceSdInit leaves the chip
+
+    // voice registers (sceSdSetParam / sceSdGetParam / sceSdSetAddr)
+    void set_volume(int core, int voice, int side, std::uint16_t value);  // VOLL / VOLR, raw register value
+    std::uint16_t volume(int core, int voice, int side) const;
+    void set_pitch(int core, int voice, std::uint16_t value);
+    void set_adsr(int core, int voice, std::uint16_t adsr1, std::uint16_t adsr2);
+    void set_start(int core, int voice, SourcePtr source, std::uint32_t index = 0);  // SSA
+    std::uint16_t envelope(int core, int voice) const;                               // ENVX
+    // switches (sceSdSetSwitch / sceSdGetSwitch), one bit per voice
+    void key_on(int core, std::uint32_t mask);
+    void key_off(int core, std::uint32_t mask);
+    std::uint32_t ended(int core) const;  // ENDX
+    void set_dry(int core, std::uint32_t mask) { cores_[core].dry = mask; }  // VMIXL and VMIXR
+    void set_wet(int core, std::uint32_t mask) { cores_[core].wet = mask; }  // VMIXEL and VMIXER
+    std::uint32_t wet(int core) const { return cores_[core].wet; }
+    // core registers
+    void set_master_volume(int core, int side, std::uint16_t value);  // MVOLL / MVOLR
+    void set_effect_volume(int core, std::int16_t value) { cores_[core].evol = value; }  // EVOLL and EVOLR
+    void set_effect(int core, std::unique_ptr<Effect> effect) { cores_[core].effect = std::move(effect); }
+    void set_input_volume(std::int16_t left, std::int16_t right);  // BVOLL / BVOLR of core 0
+    // sceSdBlockTrans on core 0: `pull` hands over the next 1024 bytes (512 left, 512 right) each time 256 frames of room are free
+    void start_input(std::function<bool(std::uint8_t *)> pull);
+    void stop_input();
+    void set_input_phase(unsigned frames) { input_phase_ = frames % 512; }  // where the chip's input ring stands at frame 0 (tools)
+    bool input_running() const { return static_cast<bool>(pull_); }
+
+    void render(std::int16_t *out, std::size_t frames);  // interleaved stereo
+
+    // for tests and reports
+    bool sounding(int core, int voice) const;
+    void set_solo(std::uint64_t mask) { solo_ = mask; }  // bit core*24+voice: only these voices are mixed (all when 0)
+
+private:
+    enum Phase : std::uint8_t { kOff, kAttack, kDecay, kSustain, kRelease };
+    struct Envelope {
+        int counter = 0;
+        std::int32_t level = 0;
+    };
+    struct Place {
+        SourcePtr source;
+        std::uint32_t index = 0;
+    };
+    struct Voice {
+        std::uint16_t vol[2] = {0, 0}, pitch = 0x3FFF, adsr1 = 0, adsr2 = 0;
+        Envelope sweep[2];
+        Place start, loop, next, block[2];
+        std::uint8_t flags[2] = {};
+        bool end = false;
+        Phase phase = kOff;
+        Envelope env;
+        std::int16_t buffer[56] = {};
+        std::int32_t s1 = 0, s2 = 0;
+        std::uint32_t position = 0;
+    };
+    struct Core {
+        Voice voices[kVoices];
+        std::uint32_t dry = 0xFFFFFF, wet = 0xFFFFFF;
+        std::uint16_t mvol[2] = {0, 0};
+        Envelope master[2];
+        std::int16_t evol = 0, bvol[2] = {0, 0};
+        std::unique_ptr<Effect> effect;
+    };
+
+    void decode(Voice &v, int slot);
+    void enter_block(Voice &v);
+    void start(Voice &v);
+    std::int32_t step(Voice &v);
+    void feed_input();
+
+    Core cores_[kCores];
+    std::function<bool(std::uint8_t *)> pull_;
+    std::int16_t input_[512][2] = {};
+    unsigned input_read_ = 0, input_count_ = 0, since_feed_ = 0, input_phase_ = 0;
+    std::uint64_t rendered_ = 0;
+    std::uint64_t solo_ = 0;
+};
+
+}
