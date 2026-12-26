@@ -24,11 +24,11 @@ ones.
 | Saving | 100% | `██████████` | Saves are plain files in a folder. Format, save, overwrite and reload tested. Old memory card files can be imported. |
 | Second processor (IOP) | 100% | `██████████` | None of the game's six PS2 modules are loaded. The emulated IOP runs 0 cycles of module code; it only passes sound output on. |
 | Sound | 95% | `██████████` | Own sound engine, matches the emulated chip in the compared scenes. The echo effect is not ported; menu music after quitting a race starts about 0.15 s late. |
-| Renderer | 85% | `████████░░` | Direct3D 11 renderer made for this game, 2x to 4x resolution, 60 fps. It still takes PS2-style draw commands. Some overlapping transparent shapes blend slightly wrong. |
+| Renderer | 92% | `█████████░` | Direct3D 11 renderer made for this game, 2x to 4x resolution, 60 fps. Menus match the exact software renderer in every pixel, races and split screen to within about 0.5% of pixels. It still takes PS2-style draw commands. Its full speed uses an NVIDIA driver call; AMD and Intel cards are untested. |
 | Vertex programs (VU1) | 45% | `████░░░░░░` | 8 of the game's 53 modules run as PC code (C++ with AVX2), the water, sky, wake and foam among them, with 0 differences on three tracks. They cover most of the time: translated PS2 vector-unit code is down from about 8 ms to 0.65 ms a frame. The other modules, the clipper and per-object setup are still translated code, and none are GPU shaders. |
 | Films | 90% | `█████████░` | Own film player: all 18 films decode to the same pictures as the game's player, sound in sync, skipping works. Not yet watched and listened to by a person; some clips were only checked outside their own menus. |
-| Played and checked | 5% | `░░░░░░░░░░` | Menus, films and arcade races on two tracks, mostly by scripted runs. Career, Versus and most tracks are not played yet. |
-| **Total** | **82%** | `████████░░` | Plain average of the rows above. |
+| Played and checked | 10% | `█░░░░░░░░░` | Menus, films, arcade races on four tracks and split-screen Versus, by scripted runs and picture comparisons. Nobody has played it through by hand; Career and most tracks are not played yet. |
+| **Total** | **83%** | `████████░░` | Plain average of the rows above. |
 <!-- progress:end -->
 
 The numbers come from [`port/splashdown2/progress.json`](port/splashdown2/progress.json);

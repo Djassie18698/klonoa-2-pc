@@ -34,8 +34,8 @@
     },
     {
       "name": "Renderer",
-      "percent": 85,
-      "state": "Direct3D 11 renderer made for this game, 2x to 4x resolution, 60 fps. It still takes PS2-style draw commands. Some overlapping transparent shapes blend slightly wrong."
+      "percent": 92,
+      "state": "Direct3D 11 renderer made for this game, 2x to 4x resolution, 60 fps. Menus match the exact software renderer in every pixel, races and split screen to within about 0.5% of pixels. It still takes PS2-style draw commands. Its full speed uses an NVIDIA driver call; AMD and Intel cards are untested."
     },
     {
       "name": "Vertex programs (VU1)",
@@ -49,8 +49,8 @@
     },
     {
       "name": "Played and checked",
-      "percent": 5,
-      "state": "Menus, films and arcade races on two tracks, mostly by scripted runs. Career, Versus and most tracks are not played yet."
+      "percent": 10,
+      "state": "Menus, films, arcade races on four tracks and split-screen Versus, by scripted runs and picture comparisons. Nobody has played it through by hand; Career and most tracks are not played yet."
     }
   ]
 }
