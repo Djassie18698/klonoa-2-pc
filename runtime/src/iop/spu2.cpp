@@ -96,6 +96,7 @@ bool *block_end(const Voice &v) {
 }
 std::uint16_t g_spdif_out = 0, g_spdif_mode = 0, g_spdif_media = 0;
 std::function<void(const std::int16_t *, std::size_t)> g_sink;
+std::function<void(std::int16_t *, std::size_t)> g_source;  // set_source: a native engine's sound in place of the cores' mix
 std::uint64_t g_next_tick = 0;
 bool g_reverb_off = false;  // PS2_SPU2_REVERB=0 leaves the reverb out (to compare with the sound from before it existed)
 bool g_tick_pending = false;
@@ -965,6 +966,7 @@ void tick() {
         std::fprintf(stderr, "[spu2] %.1f voices per batch (attack %.1f decay %.1f sustain %.1f release %.1f)\n", static_cast<double>(active) / ticks,
                      static_cast<double>(phases[1]) / ticks, static_cast<double>(phases[2]) / ticks, static_cast<double>(phases[3]) / ticks, static_cast<double>(phases[4]) / ticks);
     if (output) {
+        if (g_source) g_source(out, kBatch);
         if (!g_first_tick) g_first_tick = kernel::now();
         g_last_tick = kernel::now();
         g_chip_wav.write(out, kBatch);
@@ -1447,6 +1449,9 @@ void dma_stop(int core) {
 }
 
 void set_sink(std::function<void(const std::int16_t *, std::size_t)> sink) { g_sink = std::move(sink); }
+
+void set_source(std::function<void(std::int16_t *, std::size_t)> source) { g_source = std::move(source); }
+void start_ticks() { keep_ticking(); }
 
 void dump_voices() {
     for (int c = 0; c < 2; ++c) {

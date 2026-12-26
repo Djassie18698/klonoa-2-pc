@@ -780,6 +780,7 @@ void machine_state(state::Stream &s) {
     gif::state(s);
     iop::state(s);
     sif::state(s);
+    native::state(s);  // what a game's port keeps outside the machine (ps2/native.hpp, StateHooks); nothing in a build or run without one
     s.tag("end");
     if (s.loading() && !s.transient()) invalidate_window_instances();
 }

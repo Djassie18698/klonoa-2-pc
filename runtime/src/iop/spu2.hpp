@@ -26,5 +26,13 @@ void dump_voices();
 // one-line reading. Safe to call from any thread; it only reads counters the emulation thread keeps (not part of a save state).
 std::string summary();
 void set_sink(std::function<void(const std::int16_t *samples, std::size_t frames)> sink);
+// A native sound engine in the chip's place (a game's port, port/<game>): while a source is set, every batch of sound (`frames` stereo
+// frames at 48000 Hz, once per batch of emulated time) comes from it instead of from the two cores' mix, and goes the chip's way: the
+// sink, PS2_DUMP_AUDIO, PS2_AUDIO_DUMP. The chip's own tick goes on as before. An empty function gives the output back to the chip.
+// Not called for predicted frames (run-ahead).
+void set_source(std::function<void(std::int16_t *samples, std::size_t frames)> source);
+// Batches are only made once something has touched the chip. A source that needs them without that (no driver ever writes a register)
+// starts them here, at the moment the game's own driver would have; no effect when they run already.
+void start_ticks();
 
 }

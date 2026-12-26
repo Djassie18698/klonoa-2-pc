@@ -37,7 +37,17 @@ std::uint64_t unhandled_commands(std::uint32_t cid);
 // a thread of its own. kHleNoQueue is for a server whose held calls are never answered (a call that waits for an event that does not
 // come here): it never keeps a later call waiting.
 constexpr std::uint32_t kHleNoQueue = 0xFFFFFFFFu;
-void register_hle_server(std::uint32_t id, HleServer server, std::uint32_t thread = 0);
+// `in_states` false: a server of a game's port (port/<game>), which is not written into save states. A state then loads in a run without
+// that server too, and whoever registered it registers it again after a load (ps2/native.hpp, StateHooks).
+void register_hle_server(std::uint32_t id, HleServer server, std::uint32_t thread = 0, bool in_states = true);
+// The server the EE reaches under this id: 0 none, 1 an HLE one, 2 an IOP module's.
+int server_kind(std::uint32_t id);
+// Called each time the IOP has started (power-on, and every reboot the game asks for), after the runtime's own servers are registered:
+// the place for a port to register its servers again. Kept for the whole run.
+void on_iop_start(std::function<void()> callback);
+// Asked for every module the EE loads from a file (LOADFILE's sceSifLoadModule): true = do not load it; the EE is told it loaded and
+// started fine. For a port that stands in for that module natively. An empty function asks nobody.
+void set_module_filter(std::function<bool(const std::string &path)> filter);
 std::optional<std::uint32_t> held_method(std::uint32_t id);
 void complete_call(std::uint32_t id);
 

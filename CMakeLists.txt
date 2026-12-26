@@ -1196,8 +1196,13 @@ if(PS2_GENERATED)
     if(PS2_PORT_DIR)
         # Native code that takes over functions of this game (ps2/native.hpp). Part of the program itself, not of a library:
         # its static objects register the hooks, and a library would leave out an object file nothing refers to.
-        file(GLOB PS2_PORT_SOURCES CONFIGURE_DEPENDS "${PS2_PORT_DIR}/*.cpp")
+        # A part with more to it than one file sits in a folder of its own, laid out <part>/src/*.cpp and <part>/include (the sound engine,
+        # port/splashdown2/sound); its tools and tests in other subfolders are not part of the game. Port code may use the runtime's own
+        # headers (runtime/src: the SIF servers, the sound chip's output), as the runtime's parts do.
+        file(GLOB PS2_PORT_SOURCES CONFIGURE_DEPENDS "${PS2_PORT_DIR}/*.cpp" "${PS2_PORT_DIR}/*/src/*.cpp")
+        file(GLOB PS2_PORT_INCLUDES CONFIGURE_DEPENDS LIST_DIRECTORIES true "${PS2_PORT_DIR}/*/include")
         target_sources(ps2run PRIVATE ${PS2_PORT_SOURCES})
+        target_include_directories(ps2run PRIVATE ${PS2_PORT_INCLUDES} "${CMAKE_SOURCE_DIR}/runtime/src")
     endif()
     if(PS2_GS_PCSX2)
         ps2_link_pcsx2_gs(ps2run)

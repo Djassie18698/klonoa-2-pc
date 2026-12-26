@@ -10,6 +10,8 @@
 // behind the small Effect interface below (nothing was ever routed to it in the recorded runs).
 #pragma once
 
+#include "sd2snd/iface.hpp"
+
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -64,6 +66,15 @@ public:
     bool input_running() const { return static_cast<bool>(pull_); }
 
     void render(std::int16_t *out, std::size_t frames);  // interleaved stereo
+
+    // Save states. The mixer does not own what its voices read from: `name_of` gives a source a number the owner can find it by again
+    // (0 = none, also for a source the owner no longer knows), `source_of` is the way back. When loading, `pull` is the block-transfer
+    // input as start_input() would get it; it is taken only if the state had the input running.
+    struct Names {
+        std::function<std::uint32_t(const SourcePtr &)> name_of;
+        std::function<SourcePtr(std::uint32_t)> source_of;
+    };
+    void state(Archive &a, const Names &names, std::function<bool(std::uint8_t *)> pull);
 
     // for tests and reports
     bool sounding(int core, int voice) const;

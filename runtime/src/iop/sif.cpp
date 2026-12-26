@@ -104,6 +104,7 @@ struct Server {
     // kHleNoQueue: its held calls never keep another call waiting. Not in save states: set again from the registration when one loads.
     std::uint32_t thread = 0;
     std::uint32_t sd = 0, sid = 0, func = 0, buf = 0, cfunc = 0, cbuf = 0, queue = 0;
+    bool in_states = true;  // false: a port's server (register_hle_server), left out of save states
 };
 
 struct Request {
@@ -1485,6 +1486,10 @@ bool load_ee_elf(std::uint32_t args, std::uint32_t ret, std::uint32_t ret_size) 
     return finish(0, nullptr);
 }
 
+std::function<bool(const std::string &)> g_module_filter;  // set_module_filter
+std::uint32_t g_modules_stood_in = 0;
+std::vector<std::function<void()>> g_on_iop_start;         // on_iop_start
+
 void install_servers() {
     register_hle_server(0x80000006u, [](std::uint32_t method, std::uint32_t args, std::uint32_t, std::uint32_t ret, std::uint32_t ret_size) {
         if (method == 0x01) return load_ee_elf(args, ret, ret_size);
@@ -1493,6 +1498,12 @@ void install_servers() {
             const std::uint32_t arg_len = ee_read<std::uint32_t>(args);
             const std::string margs = ee_bytes(args + 8 + 252, std::min<std::uint32_t>(arg_len, 252));
             std::fprintf(stderr, "[loadfile] %s\n", path.c_str());
+            if (g_module_filter && g_module_filter(path)) {  // a port stands in for this module: nothing is loaded, nothing of it runs
+                std::fprintf(stderr, "[loadfile] %s is not loaded: native code stands in for it\n", path.c_str());
+                store<std::int32_t>(g_ram + ret, 0x7F00 + static_cast<std::int32_t>(++g_modules_stood_in & 0xFF));
+                store<std::int32_t>(g_ram + ret + 4, 0);
+                return true;
+            }
             const std::int32_t id = iop::load_module(path, margs, [ret](int module, int result) {
                 store<std::int32_t>(g_ram + ret, module);
                 store<std::int32_t>(g_ram + ret + 4, result);
@@ -1830,15 +1841,28 @@ void pump() {
     hw::dmac_raise(5);
 }
 
-void register_hle_server(std::uint32_t id, HleServer server, std::uint32_t thread) {
+void register_hle_server(std::uint32_t id, HleServer server, std::uint32_t thread, bool in_states) {
     Server s;
     s.hle = true;
     s.sid = id;
     s.invoke = std::move(server);
     s.thread = thread ? thread : id;
+    s.in_states = in_states;
     g_servers[id] = std::move(s);
     complete_pending_bind(id);
 }
+
+int server_kind(std::uint32_t id) {
+    const auto it = g_servers.find(id);
+    return it == g_servers.end() ? 0 : it->second.hle ? 1 : 2;
+}
+
+void on_iop_start(std::function<void()> callback) { g_on_iop_start.push_back(std::move(callback)); }
+void port_servers() {
+    for (const auto &callback : g_on_iop_start) callback();
+}
+
+void set_module_filter(std::function<bool(const std::string &)> filter) { g_module_filter = std::move(filter); }
 
 void dump() {
     for (const auto &[id, c] : g_held_calls) std::fprintf(stderr, "[sif] endpoint 0x%08X call fn %u is waiting for its reply\n", id, c.rpc_number);
@@ -1964,6 +1988,7 @@ void install_sif() {
     sif::install_iop_side();
     sif::install_servers();
     install_cdvdfsv();
+    sif::port_servers();  // a game's port registers its own (sif::on_iop_start)
 }
 
 }
@@ -1984,7 +2009,10 @@ static void disk_servers(ps2::state::Stream &s) {
         }
     };
     std::map<std::uint32_t, Server> servers;
-    if (s.saving()) servers = g_servers;
+    if (s.saving()) {
+        servers = g_servers;
+        std::erase_if(servers, [](const auto &entry) { return !entry.second.in_states; });  // a port's servers: registered again after a load
+    }
     s.map(servers, state_server);
     if (s.loading()) {
         for (auto &[id, server] : servers) {

@@ -52,6 +52,12 @@ public:
     // Emulated time moves: `frames` samples at 48000 Hz are mixed into `sink`, with the driver's loop passes in between.
     void run(std::size_t frames, AudioSink &sink);
 
+    // Save states: everything the engine holds, written to or read from `a`. Sound data is not in it: a loaded sound is named by where
+    // it came from on the disc and read again when the state is loaded (kept as it is when the engine already holds that sound).
+    // False when loading and the bytes are not a state of this version; the engine is then as after its constructor.
+    bool state(Archive &a);
+    bool initialised() const { return init_done_; }
+
     // -- for tools that follow a recorded run (tools/replay.cpp) --
     void exec(std::uint32_t command, const std::uint32_t *args);  // one command (16 argument words), without the RPC wrapping
     std::uint32_t result() const { return return_; }
@@ -99,6 +105,8 @@ private:
     void stop_stream(Stream &s);
     bool preload(Stream &s);
     void notify(std::uint32_t address, std::uint32_t value);
+    std::function<bool(std::uint8_t *)> movie_pull();
+    void clear();
 
     // the commands, by the IRX's names
     std::uint32_t Init(const std::uint32_t *w);

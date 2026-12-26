@@ -17,8 +17,13 @@
 #include <cstddef>
 #include <cstdint>
 #include <string>
+#include <vector>
 
 namespace ps2 {
+
+namespace state {
+class Stream;
+}
 
 // Called by translated code (the only caller). False: go on with the translated instruction at pc.
 bool native_call(Cpu &c, std::uint32_t pc);
@@ -91,6 +96,23 @@ Pad pad(int index);                                                 // host pad 
 int pad_index(int port, int slot);
 Pad pad_at(int port, int slot);
 void set_rumble(int index, bool small_motor, std::uint8_t large);   // what the window run sends to the controller
+
+// ---- state a port keeps outside the machine (a native sound engine's voices, say) ----
+
+// Save states and run-ahead ask every registered part. In a state file each part that has something to keep gets a section of its own
+// right before the file's end mark; a file without the section loads too (the part is told so), and a part that keeps nothing writes
+// nothing, so a run with every group off makes the same files as a build without native code.
+struct StateHooks {
+    const char *name;  // the section's name, up to 7 characters
+    // Saving to a file: append what must be kept to `out`. Leaving it empty writes no section.
+    void (*save)(std::vector<std::uint8_t> &out);
+    // A file was loaded (the whole machine is in place): the section's bytes, or size 0 when the file has none.
+    void (*load)(const std::uint8_t *data, std::size_t size);
+    // Run-ahead: true = remember everything in memory (a prediction starts), false = put it back (the prediction is thrown away).
+    void (*checkpoint)(bool save);
+};
+void add_state(const StateHooks &hooks);  // call once, before the game's program is loaded; `hooks` must stay valid
+void state(ps2::state::Stream &s);        // machine_state() calls this (system.cpp)
 
 // The game folder (--game-dir), "" when the run has none; and the folder of loose files the disc was given as
 // (--disc <folder>), "" when the disc is an image.

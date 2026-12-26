@@ -4,8 +4,41 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
+#include <vector>
 
 namespace sd2snd {
+
+// The engine's state as a flat run of bytes (Driver::state, Mixer::state): written when saving, read back in the same order when
+// loading. Reading past the end gives zeros and makes ok() false.
+class Archive {
+public:
+    Archive(std::vector<std::uint8_t> &bytes, bool saving) : bytes_(bytes), saving_(saving) {}
+    bool saving() const { return saving_; }
+    bool loading() const { return !saving_; }
+    bool ok() const { return ok_; }
+    void fail() { ok_ = false; }
+    void raw(void *data, std::size_t size) {
+        if (saving_) {
+            const auto *p = static_cast<const std::uint8_t *>(data);
+            bytes_.insert(bytes_.end(), p, p + size);
+        } else if (bytes_.size() - at_ < size) {
+            std::memset(data, 0, size);
+            at_ = bytes_.size();
+            ok_ = false;
+        } else {
+            std::memcpy(data, bytes_.data() + at_, size);
+            at_ += size;
+        }
+    }
+    template <typename T>
+    void pod(T &value) { raw(&value, sizeof value); }
+
+private:
+    std::vector<std::uint8_t> &bytes_;
+    std::size_t at_ = 0;
+    bool saving_, ok_ = true;
+};
 
 // Disc data by sector number, as the driver's commands give it (LoadSoundCD / LoadStreamCD carry absolute LSNs of files inside
 // AUDIO/AUDIO.RES; the driver itself called sceCdRead with them). 2048 bytes a sector.

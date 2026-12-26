@@ -15,6 +15,7 @@
 #include "ps2/memory.hpp"
 #include "ps2/os.hpp"
 #include "ps2/snapshot.hpp"
+#include "ps2/state.hpp"
 #include "ps2/system.hpp"
 
 #include <algorithm>
@@ -118,6 +119,60 @@ void report() {
 }
 
 void add(const Group &group) { groups().push_back({&group, false, {}}); }
+
+namespace {
+std::vector<const StateHooks *> &state_parts() {
+    static std::vector<const StateHooks *> list;
+    return list;
+}
+constexpr char kPortSection[] = "port";
+}
+
+void add_state(const StateHooks &hooks) { state_parts().push_back(&hooks); }
+
+// A section in a state file: the tag "port", the part's name (8 bytes), the length, the bytes. Any number of them, then the file goes on.
+void state(ps2::state::Stream &s) {
+    if (s.transient()) {
+        for (const StateHooks *part : state_parts())
+            if (part->checkpoint) part->checkpoint(s.saving());
+        return;
+    }
+    if (s.saving()) {
+        for (const StateHooks *part : state_parts()) {
+            std::vector<std::uint8_t> bytes;
+            if (part->save) part->save(bytes);
+            if (bytes.empty()) continue;
+            char name[8] = {};
+            std::strncpy(name, part->name, sizeof name - 1);
+            s.tag(kPortSection);
+            s.bytes(name, sizeof name);
+            s.vec(bytes);
+        }
+        return;
+    }
+    std::vector<std::pair<std::string, std::vector<std::uint8_t>>> found;
+    while (s.next_is(kPortSection)) {
+        char name[8];
+        std::vector<std::uint8_t> bytes;
+        s.tag(kPortSection);
+        s.bytes(name, sizeof name);
+        name[sizeof name - 1] = 0;
+        s.vec(bytes);
+        found.emplace_back(name, std::move(bytes));
+    }
+    for (const StateHooks *part : state_parts()) {
+        if (!part->load) continue;
+        const std::vector<std::uint8_t> *bytes = nullptr;
+        for (const auto &[name, data] : found)
+            if (name == part->name) bytes = &data;
+        part->load(bytes ? bytes->data() : nullptr, bytes ? bytes->size() : 0);
+    }
+    for (const auto &[name, data] : found) {
+        bool known = false;
+        for (const StateHooks *part : state_parts()) known = known || name == part->name;
+        if (!known) std::fprintf(stderr, "[native] the state holds %zu bytes of \"%s\", which this build has no native code for: left out\n", data.size(), name.c_str());
+    }
+}
 
 void compiled(const std::uint32_t *addresses, std::size_t count) {
     g_compiled.assign(addresses, addresses + count);

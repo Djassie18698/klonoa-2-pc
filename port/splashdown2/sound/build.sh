@@ -1,12 +1,12 @@
 #!/bin/sh
 # Builds the sound engine (libsd2snd.a), the offline player (replay.exe) and the comparison tool (compare.exe) with the portable
-# clang of the recompiler project. Output: I:\Recomps\ps2-native-recomp\build\agent-sound\proto\build (or the folder given).
-#   sh build.sh [output folder]
+# clang of the recompiler project. Not part of the game build (CMake compiles src/ into ps2run).
+#   sh build.sh [output folder]      (default: build/sd2snd-tools of this source tree)
 set -e
 HERE=$(cd "$(dirname "$0")" && pwd)
 P=/i/Recomps/ps2-native-recomp/tools/portable
 export PATH="$P/llvm-mingw/bin:$PATH"
-OUT=${1:-/i/Recomps/ps2-native-recomp/build/agent-sound/proto/build}
+OUT=${1:-$HERE/../../../build/sd2snd-tools}
 mkdir -p "$OUT"
 FLAGS="-std=c++20 -O2 -g -Wall -Wextra -Wpedantic -Wno-gnu-anonymous-struct"
 INC="$HERE/include"

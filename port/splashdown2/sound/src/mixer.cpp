@@ -235,6 +235,61 @@ std::int32_t Mixer::step(Voice &v) {
     return made;
 }
 
+void Mixer::state(Archive &a, const Names &names, std::function<bool(std::uint8_t *)> pull) {
+    const auto place = [&](Place &p) {
+        std::uint32_t name = a.saving() && p.source ? names.name_of(p.source) : 0;
+        a.pod(name);
+        a.pod(p.index);
+        if (a.loading()) p.source = name ? names.source_of(name) : nullptr;
+    };
+    for (Core &k : cores_) {
+        for (Voice &v : k.voices) {
+            a.pod(v.vol);
+            a.pod(v.pitch);
+            a.pod(v.adsr1);
+            a.pod(v.adsr2);
+            a.pod(v.sweep);
+            place(v.start);
+            place(v.loop);
+            place(v.next);
+            place(v.block[0]);
+            place(v.block[1]);
+            a.pod(v.flags);
+            a.pod(v.end);
+            a.pod(v.phase);
+            a.pod(v.env);
+            a.pod(v.buffer);
+            a.pod(v.s1);
+            a.pod(v.s2);
+            a.pod(v.position);
+        }
+        a.pod(k.dry);
+        a.pod(k.wet);
+        a.pod(k.mvol);
+        a.pod(k.master);
+        a.pod(k.evol);
+        a.pod(k.bvol);
+    }
+    std::uint8_t input = static_cast<bool>(pull_);
+    a.pod(input);
+    a.pod(input_);
+    a.pod(input_read_);
+    a.pod(input_count_);
+    a.pod(since_feed_);
+    a.pod(input_phase_);
+    a.pod(rendered_);
+    if (a.loading()) {
+        pull_ = input ? std::move(pull) : nullptr;
+        input_read_ %= 512;
+        if (input_count_ > 512) input_count_ = 0;
+        for (Core &k : cores_)
+            for (Voice &v : k.voices) {
+                if (v.phase > kRelease) v.phase = kOff;
+                if (v.position >= kBlockSpan) v.position = 0;
+            }
+    }
+}
+
 void Mixer::render(std::int16_t *out, std::size_t frames) {
     for (std::size_t n = 0; n < frames; ++n) {
         std::int32_t core0[2] = {0, 0};

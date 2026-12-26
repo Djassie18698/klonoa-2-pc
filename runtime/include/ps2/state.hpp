@@ -26,6 +26,8 @@ public:
     virtual void bytes(void *data, std::size_t size) = 0;
     // Stable, page-aligned guest memory. File states still contain every byte.
     virtual void pages(void *data, std::size_t size) { bytes(data, size); }
+    // Loading from a file: do the next 8 bytes hold this section name (as tag() writes it)? Nothing is taken. False for any other stream.
+    virtual bool next_is(const char * /*name*/) { return false; }
 
     template <typename T>
     void pod(T &v) {
@@ -172,6 +174,11 @@ public:
         if (static_cast<std::size_t>(end_ - at_) < size) throw std::runtime_error("state file is truncated");
         std::memcpy(data, at_, size);
         at_ += size;
+    }
+    bool next_is(const char *name) override {
+        char text[8] = {};
+        std::strncpy(text, name, sizeof text);
+        return static_cast<std::size_t>(end_ - at_) >= sizeof text && std::memcmp(at_, text, sizeof text) == 0;
     }
 
 private:
