@@ -52,6 +52,7 @@ struct Options {
     u32 sw_prims = 8;        // PS2_NATIVE_SW_PRIMS: a batch that reads the destination with up to this many primitives is drawn one by one
     bool moves = true;       // PS2_NATIVE_MOVES=0: rows never go from one buffer to another on the card, always through graphics memory
     bool shuffle = true;     // PS2_NATIVE_SHUFFLE=0: the channel shuffle goes the general way, through graphics memory
+    bool pages = true;       // PS2_NATIVE_PAGES=0: a row another buffer takes a part of is written back whole, not kept page by page
     bool stats = false;      // PS2_NATIVE_STATS=1: the counters every 600 frames and at the end
 } g_opt;
 
@@ -68,6 +69,7 @@ void read_options() {
     g_opt.stats = flag("PS2_NATIVE_STATS", false);
     g_opt.moves = flag("PS2_NATIVE_MOVES", true);
     g_opt.shuffle = flag("PS2_NATIVE_SHUFFLE", true);
+    g_opt.pages = flag("PS2_NATIVE_PAGES", true);
     if (const std::string v = os::env("PS2_NATIVE_SW_PRIMS"); !v.empty()) g_opt.sw_prims = static_cast<u32>(std::atoi(v.c_str()));
 }
 
@@ -512,6 +514,9 @@ struct Target {
     ID3D11DepthStencilView *dsv = nullptr;
     ID3D11ShaderResourceView *srv = nullptr;
     u64 have = 0, dirty = 0;
+    // Pages of a dirty row that another buffer has taken over since (it holds or wrote those bytes): they are not this buffer's any more.
+    // Such a row is not in `have`; its other pages are still newer here than in memory.
+    u32 gone[64] = {};
     bool z32 = false;  // a 32-bit depth format was drawn: all four bytes go back to memory
     u64 used = 0;      // the frame it was last drawn into or read
     u32 row_height() const { return half_layout(layout) ? 64 : 32; }
@@ -522,6 +527,7 @@ struct Target {
 std::vector<std::unique_ptr<Target>> g_targets;
 u64 g_frame = 0;
 
+inline u32 page_mask(u32 bw) { return bwp(bw) >= 32 ? ~0u : (1u << bwp(bw)) - 1u; }
 u64 row_mask(s32 r0, s32 r1) {  // r0 to r1, both counted
     r0 = std::max(r0, 0), r1 = std::min(r1, 63);
     if (r0 > r1) return 0;
@@ -576,6 +582,7 @@ bool alloc_target(Target &t, u32 h) {
         g_dev->CreateShaderResourceView(t.tex, nullptr, &t.srv);
     }
     t.have = t.dirty = 0;
+    std::memset(t.gone, 0, sizeof t.gone);
     return true;
 }
 
@@ -585,6 +592,17 @@ void map_failed(const char *what) { std::fprintf(stderr, "[native] %s: the card 
 void flush_rows(Target &t, u64 rows) {
     rows &= t.dirty;
     if (!rows) return;
+    static const int noback = std::atoi(os::env("PS2_NATIVE_XNOBACK").c_str());  // experiment
+    if (noback) { t.dirty &= ~rows; return; }
+    u64 whole = 0;  // rows with pages that are still this buffer's
+    for (s32 r = 0; r < 64; ++r)
+        if (((rows >> r) & 1) && (t.gone[r] & page_mask(t.bw)) != page_mask(t.bw)) whole |= 1ull << r;
+    if (!whole) {
+        for (s32 r = 0; r < 64; ++r)
+            if ((rows >> r) & 1) t.gone[r] = 0;
+        t.dirty &= ~rows;
+        return;
+    }
     Timed timed(kTimeBack);
     s32 r0, r1;
     rows_span(rows, r0, r1);
@@ -609,18 +627,23 @@ void flush_rows(Target &t, u64 rows) {
     const bool is16 = half_layout(t.layout);
     for (s32 r = r0; r <= r1; ++r) {
         if (!((rows >> r) & 1)) continue;
+        const u32 gone = t.gone[r];
+        t.gone[r] = 0;
         for (u32 y = static_cast<u32>(r) * rh; y < std::min<u32>(static_cast<u32>(r + 1) * rh, t.h); ++y) {
             const u32 *src = reinterpret_cast<const u32 *>(static_cast<const u8 *>(m.pData) + static_cast<std::size_t>(y - y0) * m.RowPitch);
             if (!is16) {
                 const bool keep_top = t.depth && !t.z32;
                 for (u32 x = 0; x < t.w; ++x) {
+                    if ((gone >> (x >> 6)) & 1u) continue;
                     const u32 a = addr(t.layout, t.bp, t.bw, x, y);
                     put32(a, keep_top ? (get32(a) & 0xFF000000u) | (src[x] & 0xFFFFFFu) : src[x]);
                 }
             } else if (t.depth) {
-                for (u32 x = 0; x < t.w; ++x) put16(addr(t.layout, t.bp, t.bw, x, y), std::min<u32>(src[x], 0xFFFFu));
+                for (u32 x = 0; x < t.w; ++x)
+                    if (!((gone >> (x >> 6)) & 1u)) put16(addr(t.layout, t.bp, t.bw, x, y), std::min<u32>(src[x], 0xFFFFu));
             } else {
                 for (u32 x = 0; x < t.w; ++x) {
+                    if ((gone >> (x >> 6)) & 1u) continue;
                     const u32 c = src[x];
                     put16(addr(t.layout, t.bp, t.bw, x, y), ((c >> 3) & 0x1Fu) | (((c >> 11) & 0x1Fu) << 5) | (((c >> 19) & 0x1Fu) << 10) | ((c & 0x80000000u) ? 0x8000u : 0u));
                 }
@@ -635,9 +658,9 @@ void flush_rows(Target &t, u64 rows) {
 }
 
 // What any buffer on the card has newer than graphics memory in [a, b): into memory.
-void sync_bytes(u32 a, u32 b) {
+void sync_bytes(u32 a, u32 b, const Target *but = nullptr) {
     for (auto &t : g_targets)
-        if (t->dirty)
+        if (t->dirty && t.get() != but)
             if (const u64 rows = rows_touching(*t, a, b) & t->dirty) flush_rows(*t, rows);
 }
 void sync_all() {
@@ -662,11 +685,25 @@ Target *page_source(const Target *self, int layout, u32 at, u32 &x, u32 &y) {
         if (o.get() == self || !o->dirty || at < o->base()) continue;
         if (o->depth ? !(layout == kC32 && o->layout == kZ32 && o->z32 && g_lut_srv) : o->layout != layout) continue;
         const u32 page = (at - o->base()) / 8192, orow = page / bwp(o->bw);
-        if (orow >= o->rows() || !((o->dirty >> orow) & 1)) continue;
+        if (orow >= o->rows() || !((o->dirty >> orow) & 1) || ((o->gone[orow] >> (page % bwp(o->bw))) & 1u)) continue;
         x = (page % bwp(o->bw)) * 64, y = orow * rh;
         return o.get();
     }
     return nullptr;
+}
+
+// One page of a colour buffer from the buffer page_source named.
+void move_page(Target &t, s32 r, u32 k, Target &from, u32 sx, u32 sy) {
+    const u32 rh = t.row_height(), dx = k * 64, dy = static_cast<u32>(r) * rh;
+    if (from.depth) {
+        const float l = -1.0f + 2.0f * static_cast<float>(dx) / static_cast<float>(t.w), tp = 1.0f - 2.0f * static_cast<float>(dy) / static_cast<float>(t.h);
+        const QuadConst qc{{l, tp, l + 128.0f / static_cast<float>(t.w), tp - 2.0f * static_cast<float>(rh) / static_cast<float>(t.h)}, {static_cast<float>(sx), static_cast<float>(sy), 0, 0}};
+        quad_pass(t.rtv, nullptr, t.w, t.h, g_ps_depth_as_colour, from.srv, qc, g_blend_off, g_ds_off, g_lut_srv);
+        g_n.converted_pages++;
+        return;
+    }
+    const D3D11_BOX box{sx, sy, 0, sx + 64, sy + rh, 1};
+    g_ctx->CopySubresourceRegion(t.tex, 0, dx, dy, 0, from.tex, 0, &box);
 }
 
 u64 move_rows(Target &t, u64 rows) {
@@ -686,19 +723,7 @@ u64 move_rows(Target &t, u64 rows) {
             all = from[k].o != nullptr;
         }
         if (!all) continue;
-        for (u32 k = 0; k < bw; ++k) {
-            const u32 dx = k * 64, dy = static_cast<u32>(r) * rh;
-            if (from[k].o->depth) {
-                const float l = -1.0f + 2.0f * static_cast<float>(dx) / static_cast<float>(t.w), tp = 1.0f - 2.0f * static_cast<float>(dy) / static_cast<float>(t.h);
-                const QuadConst qc{{l, tp, l + 128.0f / static_cast<float>(t.w), tp - 2.0f * static_cast<float>(rh) / static_cast<float>(t.h)},
-                                   {static_cast<float>(from[k].x), static_cast<float>(from[k].y), 0, 0}};
-                quad_pass(t.rtv, nullptr, t.w, t.h, g_ps_depth_as_colour, from[k].o->srv, qc, g_blend_off, g_ds_off, g_lut_srv);
-                g_n.converted_pages++;
-                continue;
-            }
-            const D3D11_BOX box{from[k].x, from[k].y, 0, from[k].x + 64, from[k].y + rh, 1};
-            g_ctx->CopySubresourceRegion(t.tex, 0, dx, dy, 0, from[k].o->tex, 0, &box);
-        }
+        for (u32 k = 0; k < bw; ++k) move_page(t, r, k, *from[k].o, from[k].x, from[k].y);
         g_n.moved_rows++;
         t.have |= 1ull << r;
         left &= ~(1ull << r);
@@ -707,8 +732,60 @@ u64 move_rows(Target &t, u64 rows) {
 }
 
 // Rows of a buffer from graphics memory onto the card.
+// One page of a buffer from graphics memory onto the card.
+void load_page(Target &t, s32 r, u32 k) {
+    Timed timed(kTimeLoad);
+    const u32 rh = t.row_height(), x0 = k * 64, y0 = static_cast<u32>(r) * rh, y1 = std::min<u32>(y0 + rh, t.h);
+    if (y1 <= y0) return;
+    g_n.loads++, g_n.load_pixels += 64ull * (y1 - y0);
+    g_scratch.resize(64u * rh);
+    const bool is16 = half_layout(t.layout);
+    for (u32 y = y0; y < y1; ++y) {
+        u32 *dst = g_scratch.data() + static_cast<std::size_t>(y - y0) * 64;
+        for (u32 x = 0; x < 64; ++x) {
+            const u32 a = addr(t.layout, t.bp, t.bw, x0 + x, y);
+            if (!is16) dst[x] = get32(a) & (t.depth && t.psm == PSMZ24 ? 0xFFFFFFu : 0xFFFFFFFFu);
+            else if (t.depth) dst[x] = get16(a);
+            else {
+                const u32 c = get16(a);
+                dst[x] = ((c & 0x1Fu) << 3) | ((c & 0x3E0u) << 6) | ((c & 0x7C00u) << 9) | ((c & 0x8000u) ? 0x80000000u : 0u);
+            }
+        }
+    }
+    const D3D11_BOX box{x0, y0, 0, x0 + 64, y1, 1};
+    if (t.depth) {
+        g_ctx->UpdateSubresource(g_zscratch, 0, &box, g_scratch.data(), 64 * 4, 0);
+        const float fw = static_cast<float>(t.w), fh = static_cast<float>(t.h), l = static_cast<float>(x0), tp = static_cast<float>(y0), rt = l + 64.0f, bt = static_cast<float>(y1);
+        QuadConst qc{{-1.0f + 2.0f * l / fw, 1.0f - 2.0f * tp / fh, -1.0f + 2.0f * rt / fw, 1.0f - 2.0f * bt / fh}, {l, tp, rt, bt}};
+        quad_pass(nullptr, t.dsv, t.w, t.h, g_ps_depth_in, g_zscratch_srv, qc, g_blend_none, g_ds_always);
+    } else {
+        g_ctx->UpdateSubresource(t.tex, 0, &box, g_scratch.data(), 64 * 4, 0);
+    }
+}
+
 void load_rows(Target &t, u64 rows) {
     rows &= ~t.have & row_mask(0, static_cast<s32>(t.rows()) - 1);
+    if (!rows) return;
+    // rows that are still partly this buffer's: only the pages that went to another buffer come back
+    for (s32 r = 0; r < 64; ++r) {
+        if (!((rows >> r) & 1) || !((t.dirty >> r) & 1)) continue;
+        for (u32 k = 0; k < bwp(t.bw); ++k) {
+            if (!((t.gone[r] >> k) & 1u)) continue;
+            const u32 at = t.base() + (static_cast<u32>(r) * bwp(t.bw) + k) * 8192;
+            u32 sx = 0, sy = 0;
+            Target *from = t.depth || !g_opt.moves ? nullptr : page_source(&t, t.layout, at, sx, sy);
+            if (from) {
+                move_page(t, r, k, *from, sx, sy);
+            } else {
+                sync_bytes(at, at + 8192, &t);
+                load_page(t, r, k);
+            }
+        }
+        g_n.partial_rows++;
+        t.gone[r] = 0;
+        t.have |= 1ull << r;
+        rows &= ~(1ull << r);
+    }
     if (!rows) return;
     rows = move_rows(t, rows);
     if (!rows) return;
@@ -827,11 +904,43 @@ void prepare_rows(Target &t, u64 rows, u64 cover, bool writes) {
                 g_n.dead_rows += static_cast<u64>(__builtin_popcountll(dead));
                 o->dirty &= ~dead;
                 lost &= ~dead;
-                if (lost) flush_rows(*o, lost);
+                for (s32 r = 0; r < 64; ++r)
+                    if ((dead >> r) & 1) o->gone[r] = 0;
+                // The rest page by page: a page of the other buffer that lies wholly in rows this one holds is gone there, and the row
+                // stays on the card with its other pages.
+                if (lost && g_opt.pages && !((t.bp | o->bp) & 31u)) {
+                    const u32 obw = bwp(o->bw);
+                    const u32 all = page_mask(o->bw);
+                    for (s32 r = 0; r < 64; ++r) {
+                        if (!((lost >> r) & 1)) continue;
+                        bool ok = true;
+                        u32 gone = 0;
+                        for (u32 k = 0; k < obw && ok; ++k) {
+                            const u32 pa = o->base() + (static_cast<u32>(r) * obw + k) * 8192;
+                            const u64 mine = rows_touching(t, pa, pa + 8192);
+                            if (!(mine & rows) || ((o->gone[r] >> k) & 1u)) continue;  // not in what is written now, or gone before
+                            if (pa < a || pa + 8192 > b) { ok = false; break; }
+                            const bool same = g_opt.moves && !t.depth && (o->depth ? t.layout == kC32 && o->layout == kZ32 && o->z32 && g_lut_srv : t.layout == o->layout);
+                            if ((mine & ~cover) && !same) ok = false;
+                            gone |= 1u << k;
+                        }
+                        if (!ok) continue;
+                        o->gone[r] |= gone;
+                        lost &= ~(1ull << r);
+                        g_n.gone_pages += static_cast<u64>(__builtin_popcount(gone));
+                        if ((o->gone[r] & all) == all) o->dirty &= ~(1ull << r), o->gone[r] = 0;
+                    }
+                }
+                if (lost) {
+                    NLOG("  (drawing into %s %X bw %u layout %d rows %llX cover %llX takes rows %llX of the next)", t.depth ? "depth" : "colour", t.bp, t.bw, t.layout, static_cast<unsigned long long>(rows), static_cast<unsigned long long>(cover), static_cast<unsigned long long>(lost));
+                    flush_rows(*o, lost);
+                }
             }
             o->have &= ~over;
         }
     }
+    for (s32 r = 0; r < 64; ++r)
+        if ((rows >> r) & 1) t.gone[r] = 0;
     t.have |= rows;
     if (writes) t.dirty |= rows;
 }
@@ -2310,10 +2419,10 @@ void print_stats(const char *when) {
     const auto u = [](u64 v) { return static_cast<unsigned long long>(v); };
     std::fprintf(stderr,
                  "[native] %s frame %llu: batches %llu draws %llu prims %llu | read back %llu (%llu px) loaded %llu (%llu px) dead rows %llu clears %llu | textures made %llu (%llu px) hits %llu "
-                 "direct %llu self %llu | uploads %llu (%llu px) downloads %llu | shader-blend batches %llu (%llu not one by one) two-pass %llu factor over 1 %llu unsupported %llu shuffles %llu rows moved on the card %llu depth pages as colour %llu | lines %llu points %llu | "
+                 "direct %llu self %llu | uploads %llu (%llu px) downloads %llu | shader-blend batches %llu (%llu not one by one) two-pass %llu factor over 1 %llu unsupported %llu shuffles %llu rows moved on the card %llu depth pages as colour %llu pages gone %llu rows made whole %llu | lines %llu points %llu | "
                  "targets %zu textures %zu\n",
                  when, u(g_frame), u(n.batches), u(n.draws), u(n.prims), u(n.readbacks), u(n.readback_pixels), u(n.loads), u(n.load_pixels), u(n.dead_rows), u(n.clears), u(n.decodes),
-                 u(n.decode_pixels), u(n.tex_hits), u(n.direct), u(n.feedback), u(n.uploads), u(n.upload_pixels), u(n.downloads), u(n.sw_batches), u(n.sw_inexact), u(n.two_pass), u(n.over_batches), u(n.unsupported), u(n.shuffles), u(n.moved_rows), u(n.converted_pages),
+                 u(n.decode_pixels), u(n.tex_hits), u(n.direct), u(n.feedback), u(n.uploads), u(n.upload_pixels), u(n.downloads), u(n.sw_batches), u(n.sw_inexact), u(n.two_pass), u(n.over_batches), u(n.unsupported), u(n.shuffles), u(n.moved_rows), u(n.converted_pages), u(n.gone_pages), u(n.partial_rows),
                  u(g_lines), u(g_points), g_targets.size(), g_textures.size());
     std::fprintf(stderr, "[native]   ms a frame: all %.2f", g_busy_ms / static_cast<double>(std::max<u64>(g_frame, 1)));
     for (int i = 0; i < kTimes; ++i) std::fprintf(stderr, ", %s %.2f", kTimeNames[i], g_time[i] / static_cast<double>(std::max<u64>(g_frame, 1)));
@@ -2376,7 +2485,7 @@ void b_gif_reset() {
 void b_reset(bool power_on) {
     flush_batch();
     if (power_on) {
-        for (auto &t : g_targets) t->have = t->dirty = 0;
+        for (auto &t : g_targets) t->have = t->dirty = 0, std::memset(t->gone, 0, sizeof t->gone);
         std::memset(g_mem, 0, kMemorySize);
         touch_bytes(0, kMemorySize);
         R = Regs{};
@@ -2473,7 +2582,7 @@ void b_wait_idle() {
 
 void b_load(const State &state, const u8 *mem, const Extras &extras) {
     reset_batch();
-    for (auto &t : g_targets) t->have = t->dirty = 0;
+    for (auto &t : g_targets) t->have = t->dirty = 0, std::memset(t->gone, 0, sizeof t->gone);
     if (mem != g_mem) std::memcpy(g_mem, mem, kMemorySize);
     touch_bytes(0, kMemorySize);
     R.prim = state.prim, R.prmode = state.prmode, R.prmodecont = state.prmodecont, R.rgbaq = state.rgbaq, R.st = state.st, R.uv = state.uv, R.fog = state.fog;
