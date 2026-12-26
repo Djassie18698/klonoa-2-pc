@@ -15,7 +15,7 @@
 // PS2_NATIVE=sound / -sound switches it (the group "sound"). A state file says by itself which driver it was saved with, and the run
 // follows it: a state saved with the game's own driver goes on with that driver (it is in the state's IOP memory), one saved with the
 // native engine goes on with the native engine, whatever the switch says. The switch decides at power-on and at an IOP reboot.
-// PS2_NATIVE_TRACE=sound prints every call.
+// PS2_NATIVE_TRACE=sound prints every call (sound+: also the SettingsVoice commands inside the batches).
 
 #include "iop/iop.hpp"
 #include "iop/kernel.hpp"
@@ -138,6 +138,13 @@ bool serve(std::uint32_t server, std::uint32_t method, std::uint32_t args, std::
                          w[1], w[2], w[3], args_size, reply[0]);
         else
             std::fprintf(stderr, "[sd2snd] frame %llu: batch on 0x%05X, %u commands, sequence %u\n", static_cast<unsigned long long>(frames_run()), server, w[0], w[1]);
+        if (server != sd2snd::kServerNormal)
+            for (std::uint32_t i = 0; i < w[0] && i < 64 && 8 + (i + 1) * 268 <= sent.size(); ++i) {
+                std::uint32_t c[10];
+                std::memcpy(c, sent.data() + 8 + i * 268, sizeof c);
+                if (c[0] == sd2snd::kSettingsVoice && os::env("PS2_NATIVE_TRACE") != "sound+") continue;  // about 8 a frame in a race
+                std::fprintf(stderr, "[sd2snd]   batched command %u (%08X %08X %08X %08X %08X %08X %08X %08X %08X)\n", c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7], c[8], c[9]);
+            }
     }
     return true;
 }
@@ -191,7 +198,7 @@ void install() {
     if (g_installed) return;
     g_installed = true;
     const std::string trace = os::env("PS2_NATIVE_TRACE");
-    g_trace = trace == "sound" || trace == "1" || trace == "all";
+    g_trace = trace == "sound" || trace == "sound+" || trace == "1" || trace == "all";  // sound+: with the SettingsVoice commands
     // The IOP has started (power-on, or the reboot the game asks for with its IOPRP image): the runtime's servers are new, ours go in
     // again, and the engine starts over like the module the game is about to load.
     sif::on_iop_start([] {
