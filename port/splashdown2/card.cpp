@@ -261,15 +261,17 @@ std::vector<DirEntry> list_folder(const std::vector<std::string> &parts) {
     return out;
 }
 
-// Clusters of 1024 bytes that everything below a folder takes: a file its bytes rounded up, a folder one entry of 512 bytes for each
-// thing in it and for "." and "..", and one more. (With the game's save, 5 files of 232048 bytes, MCMAN says 7765 of 8000 are free;
-// this gives the same.)
+// Clusters of 1024 bytes that a folder and everything below it take, counted as MCMAN's free space shows it (card=watch, a format
+// and a save: 8000 free on the empty card, 7998 after the folder is made, 7996 with a file of 4 bytes in it, 7810 with icon.sys and
+// the three icons, 7765 with the save): a file takes its bytes rounded up; a folder takes one cluster for every two entries, "." and
+// ".." included; the top folder's first cluster is not counted.
 std::int64_t used_clusters(const std::vector<std::string> &parts) {
-    std::int64_t total = 0;
-    for (const DirEntry &e : list_folder(parts)) {
+    const std::vector<DirEntry> entries = list_folder(parts);
+    std::int64_t total = (static_cast<std::int64_t>(entries.size()) + 3) / 2 - (parts.empty() ? 1 : 0);
+    for (const DirEntry &e : entries) {
         std::vector<std::string> below = parts;
         below.push_back(e.name);
-        if (e.attr == kAttrFolder) total += (static_cast<std::int64_t>(list_folder(below).size()) + 3) / 2 + 1 + used_clusters(below);
+        if (e.attr == kAttrFolder) total += used_clusters(below);
         else total += (static_cast<std::int64_t>(e.size) + 1023) / 1024;
     }
     return total;
@@ -311,7 +313,7 @@ bool commit(Handle &h) {
     h.dirty = false;
     ++g_counts.files_written;
     g_counts.bytes_written += h.data.size();
-    std::fprintf(stderr, "[card] frame %llu: wrote %s (%zu bytes)\n", static_cast<unsigned long long>(frames_run()), os::utf8(file).c_str(), h.data.size());
+    std::fprintf(stderr, "[card] frame %llu: wrote %s (%zu bytes)\n", static_cast<unsigned long long>(frames_run()), file.generic_string().c_str(), h.data.size());
     return true;
 }
 
@@ -798,7 +800,7 @@ bool mc_delete(Cpu &c) {
         else if (snapshot::speculating()) value = kOk;
         else {
             value = fs::remove(host(parts), error) && !error ? kOk : kDenied;
-            std::fprintf(stderr, "[card] frame %llu: the game deleted %s%s\n", static_cast<unsigned long long>(frames_run()), os::utf8(host(parts)).c_str(), value == kOk ? "" : " (it could not be removed)");
+            std::fprintf(stderr, "[card] frame %llu: the game deleted %s%s\n", static_cast<unsigned long long>(frames_run()), host(parts).generic_string().c_str(), value == kOk ? "" : " (it could not be removed)");
         }
     }
     return answer(c, kDelete, value);
