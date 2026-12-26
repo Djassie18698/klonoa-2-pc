@@ -1742,8 +1742,10 @@ std::string generate_as(const Program &p0, std::string &name, const std::vector<
         replace_all(o, "vu::give_up(", "fl.flush_q(r); vu::give_up(");
     }
     if (o.find("fl.end_p(") != std::string::npos) {
-        // a result still in the EFU is in P when the program is left
-        replace_all(o, "vu::interpret(", "fl.flush_p(r); vu::interpret(");
+        // a result still in the EFU is in P when the program is left, but goes over with the pipeline as the quotient does: the target may
+        // read the old one. Without float arithmetic only the hop at `dispatch` hands the pipeline over (below), the other ways out do not.
+        if (!pipe_hop) replace_all(o, "vu::interpret(", "fl.flush_p(r); vu::interpret(");
+        else if (!lazy) replace_all(o, "vu::interpret(1, (", "fl.flush_p(r); vu::interpret(1, (");
         replace_all(o, "r.tpc = ", "fl.flush_p(r); r.tpc = ");
         replace_all(o, "vu::give_up(", "fl.flush_p(r); vu::give_up(");
     }
@@ -1833,7 +1835,8 @@ namespace ps2::vurecomp {
 // 37: VU0 programs that call subroutines in their own code (BAL, JR back) are compiled, the divide unit included.
 // 38: a VU1 program the generator refused is tried again with the calls (BAL) and returns (JR) in its own code kept in one function.
 // 39: the result of the EFU reaches P when its latency is over; an MFP before that reads the one before.
-const char *const kGeneratorVersion = "vurecomp 39";
+// 40: a result still in the EFU at a jump that hands its pipeline over (interpret_pipe) goes with it instead of into P at once.
+const char *const kGeneratorVersion = "vurecomp 40";
 
 // The key a program is built and found under, worked out from its code: VU0 keeps program_key (the address counts), VU1 has program_key_moved
 // (the same code at any address is one program). A recording of the old kind (VU1, its name holds a key that counted the address) is a

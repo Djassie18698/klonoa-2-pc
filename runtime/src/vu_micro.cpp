@@ -105,7 +105,7 @@ void read_q(const Unit &u, vuops::FlagPipe &pipe, Vu0Regs &r, std::uint32_t pc, 
         // a pair the start cannot reach (after a jump through a register) is left to the cycle counter
         d.value = q_read_kind(u.code, u.code_mask, reach.pcs, u.start, pc);
     }
-    if (d.value == kQNew) pipe.flush_q(r), pipe.flush_p(r);
+    if (d.value == kQNew) pipe.flush_q(r);  // Q only: the EFU has a latency of its own (an MFP asks for it, FlagPipe::sync_p)
     else if (d.value == kQDynamic) pipe.sync_q(r);
 }
 
@@ -2318,7 +2318,7 @@ void run_fast(int n, std::uint32_t address, const vuops::FlagPipe *initial_pipe,
         // It asks for a program once: every address asked for is a program of its own to record and to compile, so when
         // there is none here the interpreter finishes the target.
         if (hand_back && steps > 0 && !ending && (!u.kick.active() || g_chaining) && npc == ((pc + 8u) & u.code_mask)
-            && ready_max <= pipe.t + 1u
+            && ready_max <= pipe.t + 1u && (!pipe.p_pending || pipe.p_visible <= pipe.t + 1u)  // p_ready is a cycle before P has the result
             && pipe.mac_ts[(pipe.mh - 1u) & 7u] + 4u <= pipe.t + 1u && pipe.status_v[(pipe.mh - 1u) & 7u] == r.status
             && pipe.clip_ts[(pipe.ch - 1u) & 7u] + 4u <= pipe.t + 1u
             && !view.old_value_at(u.code + pc)) {

@@ -99,6 +99,8 @@ struct Case {
     bool jit;  // false: the pipeline state depends on the path, the Wasm translator leaves the program to the interpreter
     // The MAC and status flags the program leaves in the registers (kAny: not checked), and what the Wasm run's flag stand-ins answer.
     unsigned mac = kAny, status = kAny, stub_mac = 0, stub_status = 0;
+    // false: translated to Wasm but not run there. The Wasm translator (vu_jit.cpp) still puts a result of the EFU into P at once.
+    bool wasm = true;
 };
 
 inline std::vector<Pair> finish(std::vector<Pair> p) {
@@ -162,6 +164,29 @@ inline std::vector<Case> cases() {
         kNop,
     };
     c.push_back({"Champions of Norrath: 4-cycle SQI (vi2++) chain before IBNE", finish(sqi4), 0, 2, 256, true});
+    // The EFU's result is in P when its latency is over (p_unit_latency: 12 cycles for ESQRT); an MFP before that reads the result before it.
+    // Only a WAITP or the next EFU instruction waits for it. ESQRT of vf1.x = 2 gives 3FB504F3, ELENG of vf1 = {2, 2, 2} gives 405DB3D7,
+    // and P starts as 0; MTIR takes the low half of what the MFP read.
+    const Pair ES = {lower_special(0x78, 0, 0, 1), kUnop}, EL = {lower_special(0x72, 0, 0, 1), kUnop}, MP = {lower_special(0x64, 15, 5, 0), kUnop};
+    const Pair WP = {lower_special(0x7B, 0, 0, 0), kUnop}, D = {divide(3, 0, 3, 0), kUnop}, AQ = {kLnop, fmac(0x20, 15, 6, 3, 0)};
+    const auto efu_case = [&](const char *name, std::vector<Pair> p, unsigned want) {
+        p.push_back(MP);
+        p.push_back({lower_special(0x3C, 0, 2, 5), kUnop});  // MTIR vi2, vf5.x
+        c.push_back({name, finish(std::move(p)), 0, 2, want, true, kAny, kAny, 0, 0, false});
+    };
+    const auto after = [](std::vector<Pair> p, std::size_t pairs, std::vector<Pair> end = {}) {  // filled up with NOPs to `pairs` pairs, then `end`
+        while (p.size() < pairs) p.push_back(kNop);
+        p.insert(p.end(), end.begin(), end.end());
+        return p;
+    };
+    efu_case("an MFP 11 cycles after an ESQRT reads the P before it", after({ES}, 11), 0);
+    efu_case("an MFP 12 cycles after an ESQRT reads its result", after({ES}, 12), 0x04F3);
+    efu_case("a WAITP waits for the ESQRT", {ES, WP}, 0x04F3);
+    efu_case("the next ELENG one cycle before the MFP that fetches the last result", after({ES}, 11, {EL}), 0x04F3);
+    efu_case("the next ELENG waits for the ESQRT, the MFP reads the ESQRT's result", {ES, EL}, 0x04F3);
+    // A read of Q that finds the quotient done says nothing about P: the interpreter used to bring both.
+    efu_case("a read of Q does not bring P", after({D, ES}, 8, {AQ}), 0);
+    efu_case("a WAITQ does not bring P", {D, ES, {waitq(), kUnop}}, 0);
     return c;
 }
 
@@ -630,11 +655,12 @@ int main(int argc, char **argv) {
                 std::memcpy(p.code.data() + pc, &lo, 4);
                 std::memcpy(p.code.data() + pc + 4, &hi, 4);
             };
-            for (unsigned pc = 0; pc < 128; pc += 8) put(pc, nop);
+            for (unsigned pc = 0; pc < 256; pc += 8) put(pc, nop);
             fill(put);
             return p;
         };
-        struct PipeCase { const char *name; Program prog; std::uint16_t want_vi5; std::uint16_t want_vi6; };
+        // tail: the address in the target from which a compiled program is there too (0: none), for the interpreter to hand back to
+        struct PipeCase { const char *name; Program prog; std::uint16_t want_vi5; std::uint16_t want_vi6; std::uint32_t tail = 0; };
         std::vector<PipeCase> pcases;
         // 1. Early MAC read after JR: ADD (positive, MAC=0) in JR pair, SUB (negative, MAC=0xF0) in delay slot.
         // Target reads FMAND at cycle +3 (must see ADD's 0x0000) and cycle +4 (must see SUB's 0x00F0).
@@ -667,7 +693,25 @@ int main(int argc, char **argv) {
             put(48, fmand(5, 7), addf(4, 3, 2));
             put(56, fsand(6, 0x03u), unop | end);
         }), 0x00F0u, 0x0002u});
-        std::vector<std::string> fnames;
+        // 4. A result still in the EFU when the program jumps: ESQRT at cycle 1 is in P at cycle 13. The target (0x30) starts at cycle 4 and has the early
+        // MAC read that makes the jump hand its pipeline over; the MFP at cycle 12 must see P as it was (0), the one at cycle 13 the root of 2.
+        const auto efu_hop = [&](auto &&put) {
+            put(0, (0x08u << 25) | (10u << 16) | 6u);
+            put(8, tc::lower_special(0x78, 0, 0, 1));
+            put(16, (0x24u << 25) | (10u << 11), addf(3, 1, 2));
+            put(24, nop, subf(4, 0, 1));
+            put(64, fmand(9, 7));
+            put(112, tc::lower_special(0x64, 15, 8, 0));
+            put(120, tc::lower_special(0x64, 15, 9, 0));
+            put(176, tc::lower_special(0x3C, 0, 5, 8));
+            put(184, tc::lower_special(0x3C, 0, 6, 9));
+            put(192, nop, unop | end);
+        };
+        pcases.push_back({"jr_efu_in_flight", make_prog(923u, efu_hop), 0x0000u, 0x04F3u});
+        // 5. The same with a compiled program at the first MFP: the interpreter may not hand over to it (which ends the wait for P) at cycle 12,
+        // when the next EFU instruction could issue already but the result is not in P yet. (One pair differs from 4, whose lookup is remembered.)
+        pcases.push_back({"jr_efu_hand_back", make_prog(924u, [&](auto &&put) { efu_hop(put); put(160, fmand(9, 7)); }), 0x0000u, 0x04F3u, 112u});
+        std::vector<std::string> fnames, tails;
         for (const auto &c : pcases) {
             std::string name;
             const std::string text = generate(c.prog, name);
@@ -677,13 +721,24 @@ int main(int argc, char **argv) {
             }
             ph << text;
             fnames.push_back(name);
+            std::string tail = "{0, nullptr}";
+            if (c.tail) {
+                Program t = c.prog;
+                t.entry = c.tail;
+                t.key = ps2::vu::program_key_moved(t.code.data(), ps2::vu::reachable(t.code.data(), 16383u, t.entry), t.entry, 16383u);
+                std::string tail_name;
+                ph << generate(t, tail_name);
+                if (tail_name.empty()) { std::fprintf(stderr, "pipe_hop case %s: no plan for its tail\n", c.name); return 1; }
+                tail = std::format("{{0x{:X}ull, {}}}", t.key, tail_name);
+            }
+            tails.push_back(tail);
         }
         ph << "int main() {\n"
-           << "    struct C { const char *name; void (*fn)(Vu0Regs &, std::uint8_t *); std::uint16_t w5, w6; std::uint32_t code[32]; };\n"
+           << "    struct C { const char *name; void (*fn)(Vu0Regs &, std::uint8_t *); std::uint16_t w5, w6; vu::Program tail; std::uint32_t code[64]; };\n"
            << "    const C cases[] = {\n";
         for (std::size_t i = 0; i < pcases.size(); ++i) {
-            ph << "        {\"" << pcases[i].name << "\", " << fnames[i] << ", " << pcases[i].want_vi5 << "u, " << pcases[i].want_vi6 << "u, {";
-            for (unsigned w = 0; w < 32; ++w) {
+            ph << "        {\"" << pcases[i].name << "\", " << fnames[i] << ", " << pcases[i].want_vi5 << "u, " << pcases[i].want_vi6 << "u, " << tails[i] << ", {";
+            for (unsigned w = 0; w < 64; ++w) {
                 std::uint32_t v = 0;
                 std::memcpy(&v, pcases[i].prog.code.data() + w * 4, 4);
                 ph << (w ? "," : "") << v << "u";
@@ -703,6 +758,7 @@ int main(int argc, char **argv) {
            << "        std::memset(g_vu1_mem, 0, sizeof g_vu1_mem);\n"
            << "        init(vu::regs(1)); vu::run(1, 0);\n"
            << "        const Vu0Regs ref_r = vu::regs(1); std::uint8_t ref_m[4096]; std::memcpy(ref_m, g_vu1_mem, 4096);\n"
+           << "        if (c.tail.function) { vu::register_programs(&c.tail, 1); vu::code_changed(1); }\n"
            << "        std::memset(g_vu1_mem, 0, sizeof g_vu1_mem);\n"
            << "        init(vu::regs(1)); c.fn(vu::regs(1), g_vu1_mem);\n"
            << "        const Vu0Regs got_r = vu::regs(1); std::uint8_t got_m[4096]; std::memcpy(got_m, g_vu1_mem, 4096);\n"
@@ -750,7 +806,7 @@ int main(int argc, char **argv) {
         const bool jit = ps2::vu::jit::translate(p.code.data(), 0, {0x1000, 0x2000, 0x2100}, wasm);
         if (jit != cases[i].jit) { std::fprintf(stderr, "case %zu: Wasm translation %d, expected %d\n", i, jit, cases[i].jit); return 1; }
         if (jit) std::ofstream(out / std::format("case{}.wasm", i), std::ios::binary).write(reinterpret_cast<const char *>(wasm.data()), wasm.size());
-        json << std::format("{}{{\"name\":\"{}\",\"jit\":{},\"vi1\":{},\"check\":{},\"want\":{},\"mac\":{},\"status\":{},\"stub_mac\":{},\"stub_status\":{},\"file\":\"case{}.wasm\"}}", i ? "," : "", cases[i].name, jit ? "true" : "false", cases[i].vi1, cases[i].check, cases[i].want, cases[i].mac == tc::kAny ? -1 : static_cast<int>(cases[i].mac), cases[i].status == tc::kAny ? -1 : static_cast<int>(cases[i].status), cases[i].stub_mac, cases[i].stub_status, i);
+        json << std::format("{}{{\"name\":\"{}\",\"jit\":{},\"vi1\":{},\"check\":{},\"want\":{},\"mac\":{},\"status\":{},\"stub_mac\":{},\"stub_status\":{},\"file\":\"case{}.wasm\"}}", i ? "," : "", cases[i].name, jit && cases[i].wasm ? "true" : "false", cases[i].vi1, cases[i].check, cases[i].want, cases[i].mac == tc::kAny ? -1 : static_cast<int>(cases[i].mac), cases[i].status == tc::kAny ? -1 : static_cast<int>(cases[i].status), cases[i].stub_mac, cases[i].stub_status, i);
     }
     json << "]";
     unsigned tracked = 0;
