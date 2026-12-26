@@ -195,7 +195,7 @@ constexpr u32 kVbBytes = 16u << 20;
 // The ordered path (native_shaders.hlsl, ps_ordered): every batch goes through one shader that tests, blends and writes both buffers itself, so
 // batches that follow each other on the same buffers wait here and go to the card as one draw (flush_group). A frame of the race is some
 // thousand batches and some twenty such draws; between two draws that write the same unordered view Direct3D 11 makes the card run dry,
-// which is what made the shader's blending slow on everything but NVIDIA's cards (find_uav_overlap).
+// which made the shader's blending slow when each batch was a draw.
 bool g_ord = false;
 struct BatchConst {
     u32 a[4], b[4], c[4];  // native_shaders.hlsl, load_batch
@@ -369,33 +369,12 @@ void make_back() {
     }
 }
 
-// Direct3D 11 makes the card finish each draw that writes an unordered view before the next one starts, although the ordered views already
-// put the pixels in order across draws. NVIDIA's driver has a call that takes this wait away between the draws of ps_ordered (its own library,
-// asked for by number; without it everything works, only slower).
-int (*g_uav_overlap_begin)(IUnknown *) = nullptr;
-int (*g_uav_overlap_end)(IUnknown *) = nullptr;
-bool g_overlapping = false;
-void find_uav_overlap() {
-    HMODULE lib = LoadLibraryExA("nvapi64.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
-    if (!lib) return;
-    const auto query = reinterpret_cast<void *(*)(unsigned)>(reinterpret_cast<void *>(GetProcAddress(lib, "nvapi_QueryInterface")));
-    if (!query) return;
-    const auto init = reinterpret_cast<int (*)()>(query(0x0150E828u));
-    const auto begin = reinterpret_cast<int (*)(IUnknown *)>(query(0x65B93CA8u));
-    const auto end = reinterpret_cast<int (*)(IUnknown *)>(query(0x2216A357u));
-    if (!init || !begin || !end || init() != 0) return;
-    if (begin(g_ctx) != 0 || end(g_ctx) != 0) return;  // not a device of that driver
-    g_uav_overlap_begin = begin, g_uav_overlap_end = end;
-}
-void uav_overlap(bool on) {
-    if (on == g_overlapping || !g_uav_overlap_begin) return;
-    on ? g_uav_overlap_begin(g_ctx) : g_uav_overlap_end(g_ctx);
-    g_overlapping = on;
-}
-// for everything that is not a draw of ps_ordered and may touch what one wrote
+// The context, for everything that is not a draw of ps_ordered: what waits in the group is drawn first.
+// (NVIDIA's driver has a call that lets draws on unordered views overlap. It was used here once and is not worth having: ended and begun
+// again between two draws it makes no wait at all, so a draw could read a buffer as its texture before that was finished (dark marks in
+// the menu, a different number each run). With the batches drawn together the waits cost nothing that could be measured, up to 4x.)
 ID3D11DeviceContext *for_copy() {
     flush_group();
-    uav_overlap(false);
     return g_ctx;
 }
 
@@ -567,9 +546,6 @@ bool open_device() {
         g_ord = SUCCEEDED(g_dev->CheckFeatureSupport(static_cast<D3D11_FEATURE>(14), &o2, sizeof o2)) && o2.rovs && SUCCEEDED(g_dev->CheckFeatureSupport(D3D11_FEATURE_D3D11_OPTIONS, &o, sizeof o)) &&
                 o.MapNoOverwriteOnDynamicBufferSRV;
         if (!g_ord) std::fprintf(stderr, "[native] the card has no rasterizer ordered views: blends are rounded as the card does it\n");
-        // PS2_NATIVE_PATH: "plain" = without the driver's call, as on any other maker's card; "auto" (default): by the adapter's maker
-        if (g_ord && g_vendor == 0x10DE && os::env("PS2_NATIVE_PATH") != "plain") find_uav_overlap();
-        if (g_opt.log || g_opt.stats) std::fprintf(stderr, "[native] ordered draws without a wait between them: %s\n", g_uav_overlap_begin ? "yes" : "no");
     }
     if (!make_shaders()) return false;
     D3D11_BUFFER_DESC bd{};
@@ -639,7 +615,6 @@ void quad_pass(ID3D11RenderTargetView *rtv, ID3D11DepthStencilView *dsv, u32 tw,
                ID3D11DepthStencilState *ds, ID3D11ShaderResourceView *srv1 = nullptr, const PsConst *pc = nullptr, float factor = 1.0f) {
     flush_group();
     g_bound.valid = false;
-    uav_overlap(false);
     ID3D11ShaderResourceView *none[2] = {nullptr, nullptr};
     g_ctx->PSSetShaderResources(0, 2, none);
     g_ctx->OMSetRenderTargets(1, &rtv, dsv);
@@ -2184,13 +2159,8 @@ void flush_group() {
     g_bound.valid = false;
     ID3D11ShaderResourceView *none[2] = {nullptr, nullptr};
     g_ctx->PSSetShaderResources(0, 2, none);
-    static ID3D11UnorderedAccessView *last[2] = {};
-    static ID3D11ShaderResourceView *last_tex = nullptr;
-    if (last[0] != g.colour || last[1] != g.depth || last_tex != g.tex) uav_overlap(false);
-    last[0] = g.colour, last[1] = g.depth, last_tex = g.tex;
     ID3D11UnorderedAccessView *const uavs[2] = {g.colour, g.depth};
     g_ctx->OMSetRenderTargetsAndUnorderedAccessViews(0, nullptr, nullptr, 0, 2, uavs, nullptr);
-    uav_overlap(true);
     g_ctx->IASetInputLayout(nullptr);
     g_ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
     D3D11_MAPPED_SUBRESOURCE m{};
@@ -3535,7 +3505,6 @@ void b_vsync(const PrivRegs &regs) {
     flush_group();
     g_regs = regs, g_have_regs = true;
     present();
-    uav_overlap(false);
     if (g_opt.stats) card_clock();
     g_ctx->Flush();  // the card starts on the frame now, not at the next read back
     static const bool xsync = !os::env("PS2_NATIVE_XSYNC").empty();  // measurement: how long the card still needs for the frame
