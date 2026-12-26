@@ -341,15 +341,63 @@ bool make_copies(u32 lines) {
     return true;
 }
 
+// The adapter to draw with. PS2_NATIVE_ADAPTER: "warp" (Windows' software one), or a part of an adapter's name ("nvidia", "amd", "intel");
+// empty: the system's first.
+IDXGIAdapter1 *choose_adapter() {
+    std::string want = os::env("PS2_NATIVE_ADAPTER");
+    if (want.empty() || want == "warp") return nullptr;
+    const auto lower = [](std::string t) {
+        for (char &c : t) c = static_cast<char>(c >= 'A' && c <= 'Z' ? c + 32 : c);
+        return t;
+    };
+    want = lower(want);
+    IDXGIFactory1 *factory = nullptr;
+    if (FAILED(CreateDXGIFactory1(__uuidof(IDXGIFactory1), reinterpret_cast<void **>(&factory)))) return nullptr;
+    IDXGIAdapter1 *a = nullptr;
+    for (UINT i = 0; factory->EnumAdapters1(i, &a) == S_OK; ++i) {
+        DXGI_ADAPTER_DESC1 d{};
+        a->GetDesc1(&d);
+        std::string name;
+        for (const WCHAR *c = d.Description; *c; ++c) name += static_cast<char>(*c < 128 ? *c : '?');
+        if (lower(name).find(want) != std::string::npos) {
+            factory->Release();
+            return a;
+        }
+        a->Release();
+    }
+    factory->Release();
+    std::fprintf(stderr, "[native] PS2_NATIVE_ADAPTER=%s: no adapter with that name, the system's first one is used\n", want.c_str());
+    return nullptr;
+}
+u32 g_vendor = 0;  // the PCI number of the adapter's maker: 10DE NVIDIA, 1002 AMD, 8086 Intel, 1414 Microsoft (WARP)
+void name_adapter() {
+    IDXGIDevice *dxgi = nullptr;
+    IDXGIAdapter *adapter = nullptr;
+    g_dev->QueryInterface(__uuidof(IDXGIDevice), reinterpret_cast<void **>(&dxgi));
+    if (dxgi) dxgi->GetAdapter(&adapter);
+    if (adapter) {
+        DXGI_ADAPTER_DESC d{};
+        adapter->GetDesc(&d);
+        g_vendor = d.VendorId;
+        std::fprintf(stderr, "[native] adapter: %ls (vendor %04X)\n", d.Description, d.VendorId);
+    }
+    release(adapter), release(dxgi);
+}
+
 bool open_device() {
     const D3D_FEATURE_LEVEL want[] = {D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0};
     D3D_FEATURE_LEVEL got{};
     UINT flags = 0;
     if (!os::env("PS2_NATIVE_DEBUG").empty()) flags |= D3D11_CREATE_DEVICE_DEBUG;
-    if (FAILED(D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, flags, want, 2, D3D11_SDK_VERSION, &g_dev, &got, &g_ctx))) {
+    IDXGIAdapter1 *chosen = choose_adapter();
+    const bool warp = !chosen && os::env("PS2_NATIVE_ADAPTER") == "warp";
+    const HRESULT made = D3D11CreateDevice(chosen, chosen ? D3D_DRIVER_TYPE_UNKNOWN : warp ? D3D_DRIVER_TYPE_WARP : D3D_DRIVER_TYPE_HARDWARE, nullptr, flags, want, 2, D3D11_SDK_VERSION, &g_dev, &got, &g_ctx);
+    release(chosen);
+    if (FAILED(made)) {
         std::fprintf(stderr, "[native] no Direct3D 11 device\n");
         return false;
     }
+    name_adapter();
     if (g_hwnd) {
         IDXGIDevice *dxgi = nullptr;
         IDXGIAdapter *adapter = nullptr;
@@ -412,7 +460,8 @@ bool open_device() {
                 b->Release();
             }
         }
-        if (g_ps_rov && os::env("PS2_NATIVE_XWAIT").empty()) find_uav_overlap();
+        // PS2_NATIVE_PATH: "plain" = without the driver's call, as on any other maker's card; "auto" (default): by the adapter's maker
+        if (g_ps_rov && g_vendor == 0x10DE && os::env("PS2_NATIVE_PATH") != "plain") find_uav_overlap();
         if (g_opt.log || g_opt.stats) std::fprintf(stderr, "[native] ordered draws without a wait between them: %s\n", g_uav_overlap_begin ? "yes" : "no");
         if (!g_ps_rov) std::fprintf(stderr, "[native] the card has no rasterizer ordered views: blends are rounded as the card does it\n");
     }
