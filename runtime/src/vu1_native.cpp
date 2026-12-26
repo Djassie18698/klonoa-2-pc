@@ -38,6 +38,8 @@ struct Entry {
             if (l.pc == pc) bits |= l.integers;
         return bits;
     }
+    std::vector<std::uint8_t> code;     // the module's code, once it has been seen
+    std::vector<std::uint64_t> others;  // and what lay at its address and was something else
     // verify and shadow, where one of the two sides sends nothing: the time of the handler (verify) and of the program (shadow) alone
     unsigned long long native_ticks = 0, program_ticks = 0;
     unsigned long long calls = 0, handled = 0, refused = 0, compared = 0, differed = 0;
@@ -253,12 +255,41 @@ void dump(const Vu0Regs &r, const std::uint8_t *mem, const std::uint8_t *code, s
 }
 }
 
+namespace {
+// Which modules lie in micro memory. A game loads another one many times a frame, so the hash is worked out only for code that has not been
+// looked at yet: a module that was found once is known by its bytes, code that was none by a quicker hash (a mistake there could only
+// leave the program to itself). Two modules at one address exclude each other.
+void find_modules(const std::uint8_t *code) {
+    auto &list = entries();
+    for (Entry &e : list) e.present = e.on && !e.code.empty() && std::memcmp(code + e.module.address, e.code.data(), e.code.size()) == 0;
+    for (Entry &e : list) {
+        if (!e.on || !e.code.empty()) continue;
+        if (std::any_of(list.begin(), list.end(), [&](const Entry &o) { return o.present && o.module.address == e.module.address; })) continue;
+        const std::uint8_t *const p = code + e.module.address;
+        std::uint64_t quick = 0;
+        for (std::size_t i = 0; i + 8 <= e.module.size; i += 8) {
+            std::uint64_t v;
+            std::memcpy(&v, p + i, 8);
+            quick = ((quick ^ v) * 0x9E3779B97F4A7C15ull);
+            quick ^= quick >> 29;
+        }
+        if (std::find(e.others.begin(), e.others.end(), quick) != e.others.end()) continue;
+        if (fnv(p, e.module.size) == e.module.hash) {
+            e.present = true;
+            e.code.assign(p, p + e.module.size);
+        } else if (e.others.size() < 256) {
+            e.others.push_back(quick);
+        }
+    }
+}
+}
+
 bool dispatch(Vu0Regs &r, std::uint8_t *mem, const std::uint8_t *code, std::uint32_t generation, std::uint32_t pc, std::uint32_t top, std::uint32_t itop) {
     auto &list = entries();
     if (!g_dump.empty()) [[unlikely]] dump(r, mem, code, pc, top, itop);
     if (generation != g_generation) {
         g_generation = generation;
-        for (Entry &e : list) e.present = e.on && fnv(code + e.module.address, e.module.size) == e.module.hash;
+        find_modules(code);
     }
     for (Entry &e : list) {
         if (!e.present || pc < e.module.address || pc >= e.module.address + e.module.size) continue;
