@@ -23,12 +23,12 @@ add_tools() {
 }
 step() { echo; echo "== $*"; }
 
-step "1/5 build tools"
+step "1/6 build tools"
 add_tools
 if [ ! -x build/tools/eerecomp ] && [ ! -x build/tools/eerecomp.exe ]; then bash scripts/setup.sh --native-only; add_tools; else echo "already there"; fi
 py=python; command -v python >/dev/null 2>&1 || py=python3
 
-step "2/5 checking the disc"
+step "2/6 checking the disc"
 check="build/splashdown-check"; rm -rf "$check"; mkdir -p "$check"
 case "${iso,,}" in
   *.iso)
@@ -41,7 +41,7 @@ case "${iso,,}" in
   *) echo "not a plain .iso, port.sh unpacks it and the program is checked when the game starts" ;;
 esac
 
-step "3/5 widescreen patch"
+step "3/6 widescreen patch"
 pnach=()
 if "$py" -I scripts/pnach.py fetch "$iso" --out build/pnach > "$check/pnach.log" 2>&1; then
   file=$(ls build/pnach/SLUS-20686_*.pnach 2>/dev/null | head -1 || true)
@@ -49,18 +49,29 @@ if "$py" -I scripts/pnach.py fetch "$iso" --out build/pnach > "$check/pnach.log"
 fi
 [ ${#pnach[@]} -gt 0 ] || echo "no patch file found (no internet?), building without it: the picture is 4:3 stretched to 16:9"
 
-step "4/5 translating and building (the game plays by itself a few times, without a window; this takes a while)"
+step "4/6 translating and building (the game plays by itself a few times, without a window; this takes a while)"
 # The presses: through the intro and title, down to ARCADE, through the menus into a race, then the throttle held.
 presses=(--press 300:start)
 for f in 600 900 1200 1500 1800 2100; do presses+=(--press "$f:cross"); done
 presses+=(--press 3300:down:4 --press 3340:down:4)
 for ((f = 3400; f < 5200; f += 150)); do presses+=(--press "$f:cross:5"); done
 presses+=(--press 5300:cross:3000)
-PS2_NATIVE=-files bash scripts/port.sh "$name" "$iso" --native-only --widescreen "${pnach[@]}" --frames 8400 --rounds 4 "${presses[@]}"
+# (its own empty save folder: with a save the menu starts on another entry and the presses would not reach a race)
+rm -rf build/splashdown-saves
+PS2_NATIVE_SAVES="$ROOT/build/splashdown-saves" PS2_NATIVE=-files bash scripts/port.sh "$name" "$iso" --native-only --widescreen "${pnach[@]}" --frames 8400 --rounds 4 "${presses[@]}"
 
-step "5/5 taking the disc's files out for the native file loader"
+step "5/6 taking the disc's files out for the native file loader"
 image="$iso"; [ -f "$game/disc.iso" ] && image="$game/disc.iso"
 if [ -d "$game/files/layer0" ]; then echo "already there"; else "$py" scripts/extract_disc.py extract "$image" "$game/files" | tail -2; fi
+
+step "6/6 a tour of the other courses, to build in what they need (about 7 minutes; SPLASHDOWN_TOUR=0 skips it)"
+# One race is not the game: the other courses, the stadiums and the split screen bring over a hundred vector programs more.
+# The tour rides a few events that have them all between them, then what it found is built in.
+if [ "${SPLASHDOWN_TOUR:-1}" = 0 ]; then
+  echo "skipped"
+elif bash scripts/splashdown_tour.sh "$iso"; then
+  PS2_NATIVE=-files bash scripts/port.sh "$name" "$iso" --native-only --widescreen "${pnach[@]}" --no-explore
+fi
 
 echo
 echo "Done. Start the game with \"Play Splashdown.cmd\" in $ROOT"
