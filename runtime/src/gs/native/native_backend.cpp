@@ -64,6 +64,7 @@ struct Options {
 } g_opt;
 
 int g_xskip = 0;  // experiments
+bool g_narrow_1x = true;
 void read_options() {
     const auto flag = [](const char *name, bool def) {
         const std::string v = os::env(name);
@@ -80,6 +81,7 @@ void read_options() {
     g_opt.pages = flag("PS2_NATIVE_PAGES", true);
     g_opt.over3 = flag("PS2_NATIVE_OVER3", true);
     g_opt.exact_small = flag("PS2_NATIVE_EXACT_SMALL", false);
+    g_narrow_1x = flag("PS2_NATIVE_WAKE_1X", true);
     g_opt.fast_down = flag("PS2_NATIVE_DOWNLOAD", true);
     g_xskip = std::atoi(os::env("PS2_NATIVE_XSKIP").c_str());
     if (const std::string v = os::env("PS2_NATIVE_SW_PRIMS"); !v.empty()) g_opt.sw_prims = static_cast<u32>(std::atoi(v.c_str()));
@@ -142,6 +144,11 @@ constexpr u32 kMaxSide = 2048;
 // The card's pixels to a GS pixel, each way (PS2_SCALE, the quick menu): every buffer on the card is that much larger. Graphics memory,
 // the bookkeeping (rows, pages) and all coordinates below stay in GS pixels; only what touches a buffer's texture multiplies.
 u32 g_s = 1;
+u32 g_draw_s = 1;  // of the buffers the batch being drawn goes to
+// Splashdown's wake maps (192 and 256 pixels wide at 16C0, their depth at 22C0 and 1AC0) are drawn from themselves frame after frame and
+// read back by the game: they stay one to one, so the wakes and what the game reads are the same at every scale.
+
+u32 scale_for(u32 bp, u32 bw) { return g_narrow_1x && bw <= 4 && bp >= 0x16C0 && bp < 0x24C0 ? 1 : g_s; }
 constexpr u32 kMaxScale = 4;
 ID3D11Texture2D *g_stage_rgba = nullptr, *g_stage_u32 = nullptr;                  // read back from here
 ID3D11Texture2D *g_zscratch = nullptr;                                             // R32_UINT: a depth buffer's rows on the way out or in
@@ -204,7 +211,7 @@ struct Bound {
     ID3D11ShaderResourceView *srv0 = nullptr, *srv1 = nullptr;
     ID3D11BlendState *blend = nullptr;
     ID3D11DepthStencilState *ds = nullptr;
-    u32 vw = 0, vh = 0;
+    u32 vw = 0, vh = 0, vs = 0;
     s32 sc[4] = {-1, -1, -1, -1};
 } g_bound;
 
@@ -542,7 +549,8 @@ struct Target {
     u32 bp = 0, bw = 0;
     int layout = kC32;
     u32 psm = 0;
-    u32 w = 0, h = 0;
+    u32 w = 0, h = 0;  // in GS pixels
+    u32 s = 1;         // the card's pixels to a GS pixel, each way
     ID3D11Texture2D *tex = nullptr;
     ID3D11RenderTargetView *rtv = nullptr;
     ID3D11DepthStencilView *dsv = nullptr;
@@ -604,7 +612,7 @@ bool alloc_target(Target &t, u32 h) {
     free_target(t);
     t.w = bwp(t.bw) * 64, t.h = h;
     if (t.depth) {
-        t.tex = make_texture(t.w * g_s, t.h * g_s, DXGI_FORMAT_R32_TYPELESS, D3D11_BIND_DEPTH_STENCIL | D3D11_BIND_SHADER_RESOURCE);
+        t.tex = make_texture(t.w * t.s, t.h * t.s, DXGI_FORMAT_R32_TYPELESS, D3D11_BIND_DEPTH_STENCIL | D3D11_BIND_SHADER_RESOURCE);
         if (!t.tex) return false;
         D3D11_DEPTH_STENCIL_VIEW_DESC dv{};
         dv.Format = DXGI_FORMAT_D32_FLOAT, dv.ViewDimension = D3D11_DSV_DIMENSION_TEXTURE2D;
@@ -613,7 +621,7 @@ bool alloc_target(Target &t, u32 h) {
         sv.Format = DXGI_FORMAT_R32_FLOAT, sv.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D, sv.Texture2D.MipLevels = 1;
         g_dev->CreateShaderResourceView(t.tex, &sv, &t.srv);
     } else {
-        t.tex = make_texture(t.w * g_s, t.h * g_s, DXGI_FORMAT_R8G8B8A8_UNORM, D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE);
+        t.tex = make_texture(t.w * t.s, t.h * t.s, DXGI_FORMAT_R8G8B8A8_UNORM, D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE);
         if (!t.tex) return false;
         g_dev->CreateRenderTargetView(t.tex, nullptr, &t.rtv);
         g_dev->CreateShaderResourceView(t.tex, nullptr, &t.srv);
@@ -630,8 +638,8 @@ void map_failed(const char *what) { std::fprintf(stderr, "[native] %s: the card 
 // Lines y0 to y1 of a colour buffer as a texture of one-to-one pixels, at the same place: the buffer itself, or at a larger scale a
 // reduced copy.
 ID3D11Texture2D *one_to_one(const Target &t, u32 y0, u32 y1) {
-    if (g_s == 1) return t.tex;
-    QuadConst qc{{-1.0f, 1.0f - 2.0f * static_cast<float>(y0) / kMaxSide, -1.0f + 2.0f * static_cast<float>(t.w) / kMaxSide, 1.0f - 2.0f * static_cast<float>(y1) / kMaxSide}, {static_cast<float>(g_s), 0, 0, 0}};
+    if (t.s == 1) return t.tex;
+    QuadConst qc{{-1.0f, 1.0f - 2.0f * static_cast<float>(y0) / kMaxSide, -1.0f + 2.0f * static_cast<float>(t.w) / kMaxSide, 1.0f - 2.0f * static_cast<float>(y1) / kMaxSide}, {static_cast<float>(t.s), 0, 0, 0}};
     quad_pass(g_one_rtv, nullptr, kMaxSide, kMaxSide, g_ps_down, t.srv, qc, g_blend_off, g_ds_off);
     return g_one;
 }
@@ -639,14 +647,14 @@ ID3D11Texture2D *one_to_one(const Target &t, u32 y0, u32 y1) {
 // GS pixels x0..x1, y0..y1 of a colour buffer from `pixels` (one to one, `pitch` of them a line).
 void put_pixels(Target &t, u32 x0, u32 y0, u32 x1, u32 y1, const u32 *pixels, u32 pitch) {
     const D3D11_BOX box{x0, y0, 0, x1, y1, 1};
-    if (g_s == 1) {
+    if (t.s == 1) {
         g_ctx->UpdateSubresource(t.tex, 0, &box, pixels, pitch * 4, 0);
         return;
     }
     g_ctx->UpdateSubresource(g_one, 0, &box, pixels, pitch * 4, 0);
     const float fw = static_cast<float>(t.w), fh = static_cast<float>(t.h), l = static_cast<float>(x0), tp = static_cast<float>(y0), r = static_cast<float>(x1), b = static_cast<float>(y1);
     const QuadConst qc{{-1.0f + 2.0f * l / fw, 1.0f - 2.0f * tp / fh, -1.0f + 2.0f * r / fw, 1.0f - 2.0f * b / fh}, {l, tp, r, b}};
-    quad_pass(t.rtv, nullptr, t.w * g_s, t.h * g_s, g_ps_up, g_one_srv, qc, g_blend_off, g_ds_off);
+    quad_pass(t.rtv, nullptr, t.w * t.s, t.h * t.s, g_ps_up, g_one_srv, qc, g_blend_off, g_ds_off);
 }
 
 // Rows of a buffer from the card into graphics memory.
@@ -674,7 +682,7 @@ void flush_rows(Target &t, u64 rows) {
     const D3D11_BOX box{0, y0, 0, t.w, y1, 1};
     if (t.depth) {
         // through a whole-number copy: a depth texture cannot be copied in part
-        QuadConst qc{{-1.0f, 1.0f - 2.0f * static_cast<float>(y0) / kMaxSide, -1.0f + 2.0f * static_cast<float>(t.w) / kMaxSide, 1.0f - 2.0f * static_cast<float>(y1) / kMaxSide}, {static_cast<float>(g_s), 0, 0, 0}};
+        QuadConst qc{{-1.0f, 1.0f - 2.0f * static_cast<float>(y0) / kMaxSide, -1.0f + 2.0f * static_cast<float>(t.w) / kMaxSide, 1.0f - 2.0f * static_cast<float>(y1) / kMaxSide}, {static_cast<float>(t.s), 0, 0, 0}};
         quad_pass(g_zscratch_rtv, nullptr, kMaxSide, kMaxSide, g_ps_depth_out, t.srv, qc, g_blend_off, g_ds_off);
         g_ctx->CopySubresourceRegion(stage, 0, 0, 0, 0, g_zscratch, 0, &box);
     } else {
@@ -744,7 +752,7 @@ std::vector<u32> g_scratch;
 Target *page_source(const Target *self, int layout, u32 at, u32 &x, u32 &y) {
     const u32 rh = half_layout(layout) ? 64 : 32;
     for (auto &o : g_targets) {
-        if (o.get() == self || !o->dirty || at < o->base()) continue;
+        if (o.get() == self || !o->dirty || at < o->base() || (self && o->s != self->s && !o->depth)) continue;  // colour at another scale: through memory
         if (o->depth ? !(layout == kC32 && o->layout == kZ32 && o->z32 && g_lut_srv) : o->layout != layout) continue;
         const u32 page = (at - o->base()) / 8192, orow = page / bwp(o->bw);
         if (orow >= o->rows() || !((o->dirty >> orow) & 1) || ((o->gone[orow] >> (page % bwp(o->bw))) & 1u)) continue;
@@ -759,13 +767,13 @@ void move_page(Target &t, s32 r, u32 k, Target &from, u32 sx, u32 sy) {
     const u32 rh = t.row_height(), dx = k * 64, dy = static_cast<u32>(r) * rh;
     if (from.depth) {
         const float l = -1.0f + 2.0f * static_cast<float>(dx) / static_cast<float>(t.w), tp = 1.0f - 2.0f * static_cast<float>(dy) / static_cast<float>(t.h);
-        const QuadConst qc{{l, tp, l + 128.0f / static_cast<float>(t.w), tp - 2.0f * static_cast<float>(rh) / static_cast<float>(t.h)}, {static_cast<float>(sx), static_cast<float>(sy), static_cast<float>(g_s), 0}};
-        quad_pass(t.rtv, nullptr, t.w * g_s, t.h * g_s, g_ps_depth_as_colour, from.srv, qc, g_blend_off, g_ds_off, g_lut_srv);
+        const QuadConst qc{{l, tp, l + 128.0f / static_cast<float>(t.w), tp - 2.0f * static_cast<float>(rh) / static_cast<float>(t.h)}, {static_cast<float>(sx), static_cast<float>(sy), static_cast<float>(t.s), static_cast<float>(from.s)}};
+        quad_pass(t.rtv, nullptr, t.w * t.s, t.h * t.s, g_ps_depth_as_colour, from.srv, qc, g_blend_off, g_ds_off, g_lut_srv);
         g_n.converted_pages++;
         return;
     }
-    const D3D11_BOX box{sx * g_s, sy * g_s, 0, (sx + 64) * g_s, (sy + rh) * g_s, 1};
-    g_ctx->CopySubresourceRegion(t.tex, 0, dx * g_s, dy * g_s, 0, from.tex, 0, &box);
+    const D3D11_BOX box{sx * t.s, sy * t.s, 0, (sx + 64) * t.s, (sy + rh) * t.s, 1};
+    g_ctx->CopySubresourceRegion(t.tex, 0, dx * t.s, dy * t.s, 0, from.tex, 0, &box);
 }
 
 u64 move_rows(Target &t, u64 rows) {
@@ -819,7 +827,7 @@ void load_page(Target &t, s32 r, u32 k) {
         g_ctx->UpdateSubresource(g_zscratch, 0, &box, g_scratch.data(), 64 * 4, 0);
         const float fw = static_cast<float>(t.w), fh = static_cast<float>(t.h), l = static_cast<float>(x0), tp = static_cast<float>(y0), rt = l + 64.0f, bt = static_cast<float>(y1);
         QuadConst qc{{-1.0f + 2.0f * l / fw, 1.0f - 2.0f * tp / fh, -1.0f + 2.0f * rt / fw, 1.0f - 2.0f * bt / fh}, {l, tp, rt, bt}};
-        quad_pass(nullptr, t.dsv, t.w * g_s, t.h * g_s, g_ps_depth_in, g_zscratch_srv, qc, g_blend_none, g_ds_always);
+        quad_pass(nullptr, t.dsv, t.w * t.s, t.h * t.s, g_ps_depth_in, g_zscratch_srv, qc, g_blend_none, g_ds_always);
     } else {
         put_pixels(t, x0, y0, x0 + 64, y1, g_scratch.data(), 64);
     }
@@ -889,7 +897,7 @@ void load_rows(Target &t, u64 rows) {
             while (e < r1 && ((rows >> (e + 1)) & 1)) ++e;
             const float top = static_cast<float>(static_cast<u32>(r) * rh), bottom = static_cast<float>(std::min<u32>(static_cast<u32>(e + 1) * rh, t.h));
             QuadConst qc{{-1.0f, 1.0f - 2.0f * top / static_cast<float>(t.h), 1.0f, 1.0f - 2.0f * bottom / static_cast<float>(t.h)}, {0, top, static_cast<float>(t.w), bottom}};
-            quad_pass(nullptr, t.dsv, t.w * g_s, t.h * g_s, g_ps_depth_in, g_zscratch_srv, qc, g_blend_none, g_ds_always);
+            quad_pass(nullptr, t.dsv, t.w * t.s, t.h * t.s, g_ps_depth_in, g_zscratch_srv, qc, g_blend_none, g_ds_always);
             r = e + 1;
         }
     } else {
@@ -914,7 +922,7 @@ Target *get_target(bool depth, u32 bp, u32 bw, int layout, u32 need_h) {
     if (!t) {
         g_targets.push_back(std::make_unique<Target>());
         t = g_targets.back().get();
-        t->depth = depth, t->bp = bp, t->bw = bw, t->layout = layout;
+        t->depth = depth, t->bp = bp, t->bw = bw, t->layout = layout, t->s = scale_for(bp, bw);
         if (!alloc_target(*t, want)) {
             g_targets.pop_back();
             return nullptr;
@@ -1607,19 +1615,20 @@ void bind_draw(ID3D11RenderTargetView *rtv, ID3D11DepthStencilView *dsv, u32 w, 
         g_ctx->OMSetRenderTargets(1, &rtv, dsv);
         b.rtv = rtv, b.dsv = dsv;
     }
-    if (b.vw != w || b.vh != h) {
-        const D3D11_VIEWPORT vp{0, 0, static_cast<float>(w * g_s), static_cast<float>(h * g_s), 0, 1};
+    if (b.vw != w || b.vh != h || b.vs != g_draw_s) {
+        b.vs = g_draw_s, b.sc[0] = -1;
+        const D3D11_VIEWPORT vp{0, 0, static_cast<float>(w * g_draw_s), static_cast<float>(h * g_draw_s), 0, 1};
         g_ctx->RSSetViewports(1, &vp);
         D3D11_MAPPED_SUBRESOURCE m{};
         if (SUCCEEDED(g_ctx->Map(g_cb_vs, 0, D3D11_MAP_WRITE_DISCARD, 0, &m))) {
-            const float scale[4] = {2.0f / static_cast<float>(w), 2.0f / static_cast<float>(h), 0.5f / static_cast<float>(g_s), 0};
+            const float scale[4] = {2.0f / static_cast<float>(w), 2.0f / static_cast<float>(h), 0.5f / static_cast<float>(g_draw_s), 0};
             std::memcpy(m.pData, scale, sizeof scale);
             g_ctx->Unmap(g_cb_vs, 0);
         }
         b.vw = w, b.vh = h;
     }
     if (std::memcmp(b.sc, sc, sizeof b.sc)) {
-        const LONG k = static_cast<LONG>(g_s);
+        const LONG k = static_cast<LONG>(g_draw_s);
         const D3D11_RECT r{sc[0] * k, sc[1] * k, sc[2] * k, sc[3] * k};
         g_ctx->RSSetScissorRects(1, &r);
         std::memcpy(b.sc, sc, sizeof b.sc);
@@ -1690,7 +1699,7 @@ bool hw_blend(u32 a, u32 b, u32 d, HwBlend &out) {
 
 struct TexUse {
     ID3D11ShaderResourceView *srv = nullptr;
-    u32 kind = 0, levels = 1, max_alpha = 255;
+    u32 kind = 0, levels = 1, max_alpha = 255, scale = 1;
 };
 
 bool resolve_texture(const Context &c, const Target *drawn, const Target *drawn_depth, TexUse &out) {
@@ -1724,7 +1733,7 @@ bool resolve_texture(const Context &c, const Target *drawn, const Target *drawn_
             load_rows(*t, rows);
             t->used = g_frame;
             g_n.direct++;
-            out.kind = psm == PSMZ32 ? 4 : 5, out.levels = 1;
+            out.kind = psm == PSMZ32 ? 4 : 5, out.levels = 1, out.scale = t->s;
             out.max_alpha = psm == PSMZ32 ? 255u : static_cast<u32>(R.texa) & 0xFFu;
             out.srv = t->srv;
             return true;
@@ -1757,7 +1766,7 @@ bool resolve_texture(const Context &c, const Target *drawn, const Target *drawn_
                 load_rows(*t, rows);
                 t->used = g_frame;
                 g_n.direct++;
-                out.kind = kind, out.levels = 1;
+                out.kind = kind, out.levels = 1, out.scale = t->s;
                 out.max_alpha = kind == 2 ? static_cast<u32>(R.texa) & 0xFFu : kind == 3 ? std::max(static_cast<u32>(R.texa) & 0xFFu, static_cast<u32>(R.texa >> 32) & 0xFFu) : 255u;
                 if (t == drawn) {
                     // a buffer drawn from itself: from a copy of the rows it reads
@@ -1765,7 +1774,7 @@ bool resolve_texture(const Context &c, const Target *drawn, const Target *drawn_
                     if (rows) {
                         s32 r0, r1;
                         rows_span(rows, r0, r1);
-                        const D3D11_BOX box{0, static_cast<UINT>(r0 * rh) * g_s, 0, t->w * g_s, std::min<UINT>(static_cast<UINT>((r1 + 1) * rh), t->h) * g_s, 1};
+                        const D3D11_BOX box{0, static_cast<UINT>(r0 * rh) * t->s, 0, t->w * t->s, std::min<UINT>(static_cast<UINT>((r1 + 1) * rh), t->h) * t->s, 1};
                         g_ctx->CopySubresourceRegion(g_selfcopy, 0, 0, box.top, 0, t->tex, 0, &box);
                     }
                     out.srv = g_selfcopy_srv;
@@ -1838,20 +1847,20 @@ bool try_shuffle(const Context &c) {
     const u32 src_rows = (rows * fbw + src->bw - 1) / src->bw;
     if (src_rows > src->rows()) return false;
     Target *dst = get_target(false, fbp, fbw, kC32, rows * 32);
-    if (!dst || dst == src) return false;
+    if (!dst || dst == src || dst->s != src->s) return false;
     dst->psm = PSMCT32;
     load_rows(*src, row_mask(0, static_cast<s32>(src_rows) - 1));
     prepare_rows(*dst, row_mask(0, static_cast<s32>(rows) - 1), 0, true);
     src->used = g_frame;
     const u32 mask16 = ((fbmsk >> 3) & 0x1Fu) | ((fbmsk >> 6) & 0x3E0u) | ((fbmsk >> 9) & 0x7C00u) | ((fbmsk >> 16) & 0x8000u);
-    const D3D11_BOX box{0, 0, 0, width * g_s, rows * 32 * g_s, 1};
+    const D3D11_BOX box{0, 0, 0, width * dst->s, rows * 32 * dst->s, 1};
     g_ctx->CopySubresourceRegion(g_dstcopy, 0, 0, 0, 0, dst->tex, 0, &box);
     PsConst pc{};
-    pc.scale = static_cast<s32>(g_s);
+    pc.scale = static_cast<s32>(dst->s);
     pc.fbmask = mask16;
     pc.tw = static_cast<s32>(fbw), pc.th = static_cast<s32>(src->bw);
     const QuadConst qc{{-1.0f, 1.0f, -1.0f + 2.0f * static_cast<float>(width) / static_cast<float>(dst->w), 1.0f - 2.0f * static_cast<float>(rows * 32) / static_cast<float>(dst->h)}, {0, 0, 0, 0}};
-    quad_pass(dst->rtv, nullptr, dst->w * g_s, dst->h * g_s, g_ps_shuffle, src->srv, qc, g_blend_off, g_ds_off, g_dstcopy_srv, &pc);
+    quad_pass(dst->rtv, nullptr, dst->w * dst->s, dst->h * dst->s, g_ps_shuffle, src->srv, qc, g_blend_off, g_ds_off, g_dstcopy_srv, &pc);
     g_n.shuffles++;
     NLOG("shuffle %X from %X bw %u, %u rows, mask %04X", fbp, tbp, src->bw, rows, mask16);
     return true;
@@ -1949,6 +1958,12 @@ void draw_batch() {
     const u32 need_h = static_cast<u32>(y1);
     if (wfb) tc = get_target(false, fbp, fbw, color_layout(fpsm), need_h);
     if (z_used) tz = get_target(true, zbp, fbw, depth_layout(zpsm), need_h);
+    if (tc && tz && tc->s != tz->s) {
+        // (not seen in this game) the depth buffer goes through memory to the colour buffer's scale
+        flush_rows(*tz, tz->dirty);
+        tz->s = tc->s;
+        if (!alloc_target(*tz, tz->h)) return;
+    }
     if (tc && tz && tc->h != tz->h) {
         Target *low = tc->h < tz->h ? tc : tz;
         flush_rows(*low, low->dirty);
@@ -2064,7 +2079,7 @@ void draw_batch() {
     pc.lodl = static_cast<s32>((c.tex1 >> 19) & 3u);
     pc.lodk16 = static_cast<s32>(static_cast<u32>(c.tex1 >> 32) << 20) >> 20;
     pc.levels = static_cast<s32>(tex.levels);
-    pc.scale = static_cast<s32>(g_s), pc.texscale = tex.kind ? static_cast<s32>(g_s) : 1;
+    pc.scale = static_cast<s32>(g_draw_s), pc.texscale = tex.kind ? static_cast<s32>(tex.scale) : 1;
     {
         const bool min_linear = pc.mmin == 1 || pc.mmin >= 4;
         const bool mip = pc.mmag != static_cast<s32>(min_linear) || (pc.mxl > 0 && pc.mmin >= 2);
@@ -2088,6 +2103,7 @@ void draw_batch() {
     const u32 first = upload_vertices();
     const u32 count = static_cast<u32>(g_bv.size());
     Target *size_of = tc ? tc : tz;
+    g_draw_s = size_of->s;
     const s32 sc[4] = {std::max(scx0, 0), std::max(scy0, 0), std::min(scx1, static_cast<s32>(size_of->w)), std::min(scy1, static_cast<s32>(size_of->h))};
     g_n.batches++, g_n.prims += g_bprims;
     for (int p = 0; p < np; ++p) {
@@ -2113,14 +2129,14 @@ void draw_batch() {
                     const s32 bx0 = std::max(static_cast<s32>(std::ceil(std::max(px0, -4096.0f))), sc[0]), bx1 = std::min(static_cast<s32>(std::ceil(std::min(px1, 8192.0f))), sc[2]);
                     const s32 by0 = std::max(static_cast<s32>(std::ceil(std::max(py0, -4096.0f))), sc[1]), by1 = std::min(static_cast<s32>(std::ceil(std::min(py1, 8192.0f))), sc[3]);
                     if (bx0 >= bx1 || by0 >= by1) continue;
-                    const D3D11_BOX box{static_cast<UINT>(bx0) * g_s, static_cast<UINT>(by0) * g_s, 0, static_cast<UINT>(bx1) * g_s, static_cast<UINT>(by1) * g_s, 1};
+                    const D3D11_BOX box{static_cast<UINT>(bx0) * g_draw_s, static_cast<UINT>(by0) * g_draw_s, 0, static_cast<UINT>(bx1) * g_draw_s, static_cast<UINT>(by1) * g_draw_s, 1};
                     g_ctx->CopySubresourceRegion(g_dstcopy, 0, box.left, box.top, 0, tc->tex, 0, &box);
                     g_ctx->Draw(g_bvpp, first + k * g_bvpp);
                     g_n.draws++;
                 }
             } else {
                 g_n.sw_inexact++;
-                const D3D11_BOX box{static_cast<UINT>(std::max(x0, sc[0])) * g_s, static_cast<UINT>(std::max(y0, sc[1])) * g_s, 0, static_cast<UINT>(std::min(x1, sc[2])) * g_s, static_cast<UINT>(std::min(y1, sc[3])) * g_s, 1};
+                const D3D11_BOX box{static_cast<UINT>(std::max(x0, sc[0])) * g_draw_s, static_cast<UINT>(std::max(y0, sc[1])) * g_draw_s, 0, static_cast<UINT>(std::min(x1, sc[2])) * g_draw_s, static_cast<UINT>(std::min(y1, sc[3])) * g_draw_s, 1};
                 if (box.left < box.right && box.top < box.bottom) {
                     g_ctx->CopySubresourceRegion(g_dstcopy, 0, box.left, box.top, 0, tc->tex, 0, &box);
                     g_ctx->Draw(count, first);
@@ -2164,7 +2180,7 @@ void draw_batch() {
             pc.blend = 5;
             pc.fbmask = (mask | ps.mask_more) | ~bits_used;
             set_ps_const(pc);
-            const D3D11_BOX box{static_cast<UINT>(std::max(x0, sc[0])) * g_s, static_cast<UINT>(std::max(y0, sc[1])) * g_s, 0, static_cast<UINT>(std::min(x1, sc[2])) * g_s, static_cast<UINT>(std::min(y1, sc[3])) * g_s, 1};
+            const D3D11_BOX box{static_cast<UINT>(std::max(x0, sc[0])) * g_draw_s, static_cast<UINT>(std::max(y0, sc[1])) * g_draw_s, 0, static_cast<UINT>(std::min(x1, sc[2])) * g_draw_s, static_cast<UINT>(std::min(y1, sc[3])) * g_draw_s, 1};
             if (box.left < box.right && box.top < box.bottom) {
                 bind_draw(rtv, dsv, size_of->w, size_of->h, sc, tex.srv, nullptr, g_blend_off, ds);
                 g_ctx->CopySubresourceRegion(g_dstcopy, 0, box.left, box.top, 0, tc->tex, 0, &box);
@@ -2614,13 +2630,13 @@ bool picture(std::vector<u32> &rgba, u32 &width, u32 &height) {
     const Shown s = shown();
     if (!s.ok) return false;
     const u32 rows = s.halved ? (s.h + 1) / 2 : s.h;
-    if (g_s > 1 && g_opt.direct) {
+    if (g_s > 1 && g_opt.direct && scale_for(s.fbp, s.fbw) > 1) {
         // at a larger scale: the buffer's own pixels, straight from the card
         Target *t = find_target(false, s.fbp, s.fbw, color_layout(s.psm));
         if (t && s.dbx + s.w <= t->w && s.dby + rows <= t->h) {
             const s32 rh = static_cast<s32>(t->row_height());
             load_rows(*t, row_mask(static_cast<s32>(s.dby) / rh, static_cast<s32>(s.dby + rows - 1) / rh) & row_mask(0, static_cast<s32>(t->rows()) - 1));
-            const u32 w = s.w * g_s, h = rows * g_s;
+            const u32 w = s.w * t->s, h = rows * t->s;
             if (!g_stage_big || g_stage_big_w < w || g_stage_big_h < h) {
                 release(g_stage_big);
                 g_stage_big_w = std::max(g_stage_big_w, w), g_stage_big_h = std::max(g_stage_big_h, h);
@@ -2628,10 +2644,10 @@ bool picture(std::vector<u32> &rgba, u32 &width, u32 &height) {
             }
             D3D11_MAPPED_SUBRESOURCE m{};
             if (g_stage_big) {
-                const D3D11_BOX box{s.dbx * g_s, s.dby * g_s, 0, s.dbx * g_s + w, s.dby * g_s + h, 1};
+                const D3D11_BOX box{s.dbx * t->s, s.dby * t->s, 0, s.dbx * t->s + w, s.dby * t->s + h, 1};
                 g_ctx->CopySubresourceRegion(g_stage_big, 0, 0, 0, 0, t->tex, 0, &box);
                 if (SUCCEEDED(g_ctx->Map(g_stage_big, 0, D3D11_MAP_READ, 0, &m))) {
-                    width = w, height = s.h * g_s;
+                    width = w, height = s.h * t->s;
                     rgba.resize(static_cast<std::size_t>(width) * height);
                     for (u32 y = 0; y < height; ++y) {
                         const u32 *src = reinterpret_cast<const u32 *>(static_cast<const u8 *>(m.pData) + static_cast<std::size_t>(s.halved ? y / 2 : y) * m.RowPitch);
@@ -2679,7 +2695,7 @@ void present() {
             const u64 rows = row_mask(static_cast<s32>(s.dby) / rh, static_cast<s32>(s.dby + src_rows - 1) / rh) & row_mask(0, static_cast<s32>(t->rows()) - 1);
             load_rows(*t, rows);
             srv = t->srv;
-            const float k = static_cast<float>(g_s);
+            const float k = static_cast<float>(t->s);
             u0 = static_cast<float>(s.dbx) * k, v0 = static_cast<float>(s.dby) * k, u1 = u0 + static_cast<float>(s.w) * k, v1 = v0 + static_cast<float>(src_rows) * k;
         } else {
             static std::vector<u32> pixels;

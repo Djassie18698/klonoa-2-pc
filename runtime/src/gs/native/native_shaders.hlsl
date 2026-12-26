@@ -115,10 +115,10 @@ uint4 sample_level(float2 uv, int level, bool lin) {
     float lv = 1.0 / float(1 << level);
     if (!lin) {
         // a 1024th of a texel on top: a coordinate that lands on a whole number must not fall to the texel before it by the card's rounding
-        if (!g_fine) return texel(int2(floor(uv * lv + 1.0 / 1024.0)), level);
+        if (!g_fine) return texel(int2(floor(uv * lv + 1.0 / 1024.0)) * f_texscale + f_texscale / 2, level);  // of a larger buffer: the middle of the texel's block
         // Nearest at a larger scale. Where the texture goes texel for pixel, every pixel of the block takes the texel the GS takes for
         // the block (of a buffer: its own pixel of that texel's block), whichever part of a texel the game aims at. Elsewhere the
-        // coordinate is taken as if the GS's sample stood in the middle of the block.
+        // coordinate is taken as if the GS's sample stood in the middle of the block (so the picture stays where it is at 1x).
         float2 per = abs(g_duv) * float(f_scale) * lv;           // texels to a GS pixel
         bool2 same = abs(per - 1.0) < 1.0 / 32.0;
         float2 mid = (uv - g_duv * (float(f_scale - 1) * 0.5)) * lv;
@@ -132,7 +132,7 @@ uint4 sample_level(float2 uv, int level, bool lin) {
         return texel(int2(t), level);
     }
     if (g_fine) uv = (uv - g_duv * (float(f_scale - 1) * 0.5)) * lv * ts;
-    else uv = uv * lv;
+    else uv = uv * lv * ts;
     uv -= 0.5 - 1.0 / 1024.0;
     int2 p0 = int2(floor(uv));
     int2 g = int2((uv - float2(p0)) * 16.0);
@@ -268,8 +268,11 @@ PSOut ps_main(VSOut i) {
         int oa = c.a & 255;
         if (f_flags & 16) oa |= 128;
         if (f_framekind == 2) {
-            if (f_flags & 32) rgb = clamp(rgb + f_dimx[gp.y & 3][gp.x & 3], 0, 255);
-            rgb &= 0xF8;
+            // at a larger scale a 16-bit buffer keeps all eight bits on the card (no dither pattern in blocks, no banding); memory gets five
+            if (f_scale == 1) {
+                if (f_flags & 32) rgb = clamp(rgb + f_dimx[gp.y & 3][gp.x & 3], 0, 255);
+                rgb &= 0xF8;
+            }
             oa &= 128;
         }
         uint src = uint(rgb.r) | (uint(rgb.g) << 8) | (uint(rgb.b) << 16) | (uint(oa) << 24);
@@ -285,8 +288,11 @@ PSOut ps_main(VSOut i) {
     int oa = c.a & 255;
     if (f_flags & 16) oa |= 128;
     if (f_framekind == 2) {
-        if (f_flags & 32) rgb = clamp(rgb + f_dimx[gp.y & 3][gp.x & 3], 0, 255);
-        rgb &= 0xF8;
+        // at a larger scale a 16-bit buffer keeps all eight bits on the card (no dither pattern in blocks, no banding); memory gets five
+        if (f_scale == 1) {
+            if (f_flags & 32) rgb = clamp(rgb + f_dimx[gp.y & 3][gp.x & 3], 0, 255);
+            rgb &= 0xF8;
+        }
         oa &= 128;
     }
     o.c0 = float4(float3(rgb), float(oa)) / 255.0;
@@ -377,11 +383,12 @@ float4 ps_overlay(QuadOut i) : SV_Target0 {
 // Lut: for a pixel of the colour page, the pixel of the depth page at the same bytes. q_uv.xy: the depth page's corner.
 Texture2D<uint2> Lut : register(t1);
 float4 ps_depth_as_colour(QuadOut i) : SV_Target0 {
-    int sc = max(int(q_uv.z), 1);  // the card's pixels to a GS pixel, in both buffers
+    int sc = max(int(q_uv.z), 1), from = max(int(q_uv.w), 1);  // the card's pixels to a GS pixel in the colour buffer and in the depth buffer
     int2 cp = int2(i.pos.xy);
     int2 p = cp / sc;
     uint2 at = Lut.Load(int3(p.x & 63, p.y & 31, 0));
-    uint z = uint(min(DepthTex.Load(int3((int2(q_uv.xy) + int2(at)) * sc + (cp - p * sc), 0)) * 4294967296.0, 4294967040.0));
+    int2 sub = from == sc ? cp - p * sc : int2(from / 2, from / 2);
+    uint z = uint(min(DepthTex.Load(int3((int2(q_uv.xy) + int2(at)) * from + sub, 0)) * 4294967296.0, 4294967040.0));
     return float4(float(z & 255), float((z >> 8) & 255), float((z >> 16) & 255), float(z >> 24)) / 255.0;
 }
 
