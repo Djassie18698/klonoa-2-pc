@@ -60,8 +60,8 @@ struct Options {
     // rounding grows). PS2_NATIVE_EXACT_SMALL=1: in every buffer, as Stage 1 did (135 batches a frame more in the race).
     bool exact_small = false;
     bool overlap = false;    // PS2_NATIVE_OVERLAP=1: count where primitives of one batch lie over each other in the two blends done batch by batch
-    // PS2_NATIVE_ROV=0: blends that read the buffer are not done in the shader in primitive order (rasterizer ordered views), but with the
-    // card's own blending, which rounds where the GS cuts off and takes some batches all at once. That is also what a card without them gets.
+    // PS2_NATIVE_ROV=0: not the ordered path (rasterizer ordered views: tests, blends and depth in the shader, exact), but the card's own
+    // blending and depth buffer, which round where the GS cuts off and take some batches all at once. That is what a card without them gets.
     bool rov = true;
     // PS2_NATIVE_MERGE: what the display's first read circuit adds to the second's picture. 0: nothing. 1: another picture is laid over it
     // as PMODE says. 2: also the same picture moved by a pixel and a line, half and half: the game's filter against the flicker of a
@@ -145,9 +145,9 @@ HWND g_hwnd = nullptr;
 u32 g_win_w = 0, g_win_h = 0;
 bool g_wide = false;
 
-ID3D11VertexShader *g_vs = nullptr, *g_vs_quad = nullptr;
+ID3D11VertexShader *g_vs = nullptr, *g_vs_quad = nullptr;  // g_vs: of the path in use
 ID3D11PixelShader *g_ps_down = nullptr, *g_ps_up = nullptr;
-ID3D11PixelShader *g_ps_rov = nullptr, *g_ps_rov_depth = nullptr;  // null: the card has no rasterizer ordered views, or PS2_NATIVE_ROV=0
+ID3D11PixelShader *g_ps_ordered = nullptr, *g_ps_point_down = nullptr, *g_ps_number_as_colour = nullptr;  // null: the card has no rasterizer ordered views, or PS2_NATIVE_ROV=0
 ID3D11PixelShader *g_ps = nullptr, *g_ps_shuffle = nullptr, *g_ps_depth_as_colour = nullptr, *g_ps_depth_out = nullptr, *g_ps_depth_in = nullptr, *g_ps_show = nullptr, *g_ps_overlay = nullptr;
 ID3D11ShaderResourceView *g_vb_srv = nullptr;  // the batches' vertices, as vs_main reads them
 ID3D11Buffer *g_vb = nullptr, *g_cb_vs = nullptr, *g_cb_ps = nullptr, *g_cb_quad = nullptr;
@@ -178,9 +178,6 @@ u32 g_stage_big_w = 0, g_stage_big_h = 0;
 u32 g_copy_h = 0;                                                                   // GS lines the two copies below have room for
 ID3D11Texture2D *g_dstcopy = nullptr, *g_selfcopy = nullptr;                       // the destination for the shader; a buffer drawn from itself
 ID3D11ShaderResourceView *g_dstcopy_srv = nullptr, *g_selfcopy_srv = nullptr;
-ID3D11Texture2D *g_zrov = nullptr;                                                 // a depth buffer's copy for ps_rov_depth, as large as the last one
-ID3D11UnorderedAccessView *g_zrov_uav = nullptr;
-u32 g_zrov_w = 0, g_zrov_h = 0;
 ID3D11Texture2D *g_lut_tex = nullptr;                                              // colour page pixel to depth page pixel at the same bytes
 ID3D11ShaderResourceView *g_lut_srv = nullptr;
 ID3D11Texture2D *g_pic_tex = nullptr;                                              // the picture, when no buffer on the card is the shown one
@@ -191,6 +188,62 @@ ID3D11ShaderResourceView *g_overlay_srv = nullptr;
 u32 g_overlay_w = 0, g_overlay_h = 0, g_overlay_x = 0, g_overlay_y = 0;
 
 constexpr u32 kVbBytes = 16u << 20;
+// The ordered path (native_shaders.hlsl, ps_ordered): every batch goes through one shader that tests, blends and writes both buffers itself, so
+// batches that follow each other on the same buffers wait here and go to the card as one draw (flush_group). A frame of the race is some
+// thousand batches and some twenty such draws; between two draws that write the same unordered view Direct3D 11 makes the card run dry,
+// which is what made the shader's blending slow on everything but NVIDIA's cards (find_uav_overlap).
+bool g_ord = false;
+struct BatchConst {
+    u32 a[4], b[4], c[4];  // native_shaders.hlsl, load_batch
+};
+static_assert(sizeof(BatchConst) == 48);
+constexpr u32 kBatchRing = 16384;
+ID3D11Buffer *g_batch_buf = nullptr;
+ID3D11ShaderResourceView *g_batch_srv = nullptr;
+struct Group {
+    u32 count = 0, first = 0;                              // vertices
+    ID3D11UnorderedAccessView *colour = nullptr, *depth = nullptr;
+    ID3D11ShaderResourceView *tex = nullptr;               // the buffer its batches read as a texture, if any does
+    u32 w = 0, h = 0, s = 1;
+    s32 sc[4] = {};
+} g_group;
+u8 *g_vb_map = nullptr;                                    // both stay mapped while a group is open
+BatchConst *g_batch_map = nullptr;
+u32 g_batch_at = 0;
+void flush_group();
+struct Target;
+Target *g_group_colour = nullptr, *g_group_depth = nullptr;  // whose views they are
+
+// The textures of the ordered path lie in one buffer, so that batches with different ones can share a draw. Offsets and sizes in texels.
+constexpr u32 kHeapTexels = 32u << 20;
+ID3D11Buffer *g_heap = nullptr;
+ID3D11ShaderResourceView *g_heap_srv = nullptr;
+std::map<u32, u32> g_heap_free;  // offset, size
+u32 heap_take(u32 texels) {      // ~0: no room
+    texels = (texels + 63u) & ~63u;
+    for (auto it = g_heap_free.begin(); it != g_heap_free.end(); ++it) {
+        if (it->second < texels) continue;
+        const u32 at = it->first, left = it->second - texels;
+        g_heap_free.erase(it);
+        if (left) g_heap_free[at + texels] = left;
+        return at;
+    }
+    return ~0u;
+}
+void heap_give(u32 at, u32 texels) {
+    texels = (texels + 63u) & ~63u;
+    auto next = g_heap_free.lower_bound(at);
+    if (next != g_heap_free.end() && at + texels == next->first) texels += next->second, next = g_heap_free.erase(next);
+    if (next != g_heap_free.begin()) {
+        auto before = std::prev(next);
+        if (before->first + before->second == at) {
+            before->second += texels;
+            return;
+        }
+    }
+    g_heap_free[at] = texels;
+}
+
 u32 g_vb_at = 0;
 bool g_append = false;  // the driver lets a batch be added behind others the card has not read yet (all since Windows 8)
 
@@ -237,8 +290,6 @@ struct QuadConst {
 struct Bound {
     bool valid = false;
     ID3D11RenderTargetView *rtv = nullptr;
-    ID3D11UnorderedAccessView *uav = nullptr;  // instead of rtv: the buffer as ps_rov takes it
-    ID3D11UnorderedAccessView *zuav = nullptr; // and the depth's copy, for ps_rov_depth
     ID3D11DepthStencilView *dsv = nullptr;
     ID3D11ShaderResourceView *srv0 = nullptr, *srv1 = nullptr;
     ID3D11BlendState *blend = nullptr;
@@ -311,7 +362,7 @@ void make_back() {
 }
 
 // Direct3D 11 makes the card finish each draw that writes an unordered view before the next one starts, although the ordered views already
-// put the pixels in order across draws. NVIDIA's driver has a call that takes this wait away between the draws of ps_rov (its own library,
+// put the pixels in order across draws. NVIDIA's driver has a call that takes this wait away between the draws of ps_ordered (its own library,
 // asked for by number; without it everything works, only slower).
 int (*g_uav_overlap_begin)(IUnknown *) = nullptr;
 int (*g_uav_overlap_end)(IUnknown *) = nullptr;
@@ -333,8 +384,9 @@ void uav_overlap(bool on) {
     on ? g_uav_overlap_begin(g_ctx) : g_uav_overlap_end(g_ctx);
     g_overlapping = on;
 }
-// for everything that is not a draw of ps_rov and may touch what one wrote
+// for everything that is not a draw of ps_ordered and may touch what one wrote
 ID3D11DeviceContext *for_copy() {
+    flush_group();
     uav_overlap(false);
     return g_ctx;
 }
@@ -394,6 +446,32 @@ void name_adapter() {
     release(adapter), release(dxgi);
 }
 
+bool make_shaders() {
+    const D3D_SHADER_MACRO batch_vs[] = {{"PSC_AT", "b1"}, {nullptr, nullptr}}, ordered[] = {{"ORDERED", "1"}, {nullptr, nullptr}}, cards_depth[] = {{"CARDS_DEPTH", "1"}, {nullptr, nullptr}};
+    const struct {
+        const char *entry;
+        ID3D11VertexShader **vs;
+        ID3D11PixelShader **ps;
+        const D3D_SHADER_MACRO *macros;
+        int when;  // 0 always, 1 the ordered path, 2 the other one
+    } all[] = {{"vs_main", &g_vs, nullptr, g_ord ? ordered : batch_vs, 0}, {"vs_quad", &g_vs_quad, nullptr, nullptr, 0},
+               {"ps_ordered", nullptr, &g_ps_ordered, ordered, 1}, {"ps_point_down", nullptr, &g_ps_point_down, nullptr, 1}, {"ps_number_as_colour", nullptr, &g_ps_number_as_colour, nullptr, 1},
+               {"ps_main", nullptr, &g_ps, g_vendor == 0x1002 ? cards_depth : nullptr, 2}, {"ps_depth_as_colour", nullptr, &g_ps_depth_as_colour, nullptr, 2}, {"ps_depth_out", nullptr, &g_ps_depth_out, nullptr, 2}, {"ps_depth_in", nullptr, &g_ps_depth_in, nullptr, 2},
+               {"ps_shuffle", nullptr, &g_ps_shuffle, nullptr, 0}, {"ps_down", nullptr, &g_ps_down, nullptr, 0}, {"ps_up", nullptr, &g_ps_up, nullptr, 0}, {"ps_show", nullptr, &g_ps_show, nullptr, 0}, {"ps_overlay", nullptr, &g_ps_overlay, nullptr, 0}};
+    for (const auto &p : all) {
+        if (p.when && (p.when == 1) != g_ord) continue;
+        ID3DBlob *b = nullptr;
+        if (!compile(p.entry, p.vs ? "vs_5_0" : "ps_5_0", &b, p.macros)) return false;
+        const HRESULT hr = p.vs ? g_dev->CreateVertexShader(b->GetBufferPointer(), b->GetBufferSize(), nullptr, p.vs) : g_dev->CreatePixelShader(b->GetBufferPointer(), b->GetBufferSize(), nullptr, p.ps);
+        b->Release();
+        if (FAILED(hr)) {
+            std::fprintf(stderr, "[native] shader %s: %08lX\n", p.entry, static_cast<unsigned long>(hr));
+            return false;
+        }
+    }
+    return true;
+}
+
 bool open_device() {
     const D3D_FEATURE_LEVEL want[] = {D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0};
     D3D_FEATURE_LEVEL got{};
@@ -430,23 +508,6 @@ bool open_device() {
         release(factory), release(adapter), release(dxgi);
         make_back();
     }
-    ID3DBlob *b = nullptr;
-    const D3D_SHADER_MACRO batch_vs[] = {{"PSC_AT", "b1"}, {nullptr, nullptr}};
-    if (!compile("vs_main", "vs_5_0", &b, batch_vs)) return false;
-    g_dev->CreateVertexShader(b->GetBufferPointer(), b->GetBufferSize(), nullptr, &g_vs);
-    b->Release();
-    if (!compile("vs_quad", "vs_5_0", &b)) return false;
-    g_dev->CreateVertexShader(b->GetBufferPointer(), b->GetBufferSize(), nullptr, &g_vs_quad);
-    b->Release();
-    const struct {
-        const char *entry;
-        ID3D11PixelShader **to;
-    } pixel[] = {{"ps_main", &g_ps}, {"ps_shuffle", &g_ps_shuffle}, {"ps_down", &g_ps_down}, {"ps_up", &g_ps_up}, {"ps_depth_as_colour", &g_ps_depth_as_colour}, {"ps_depth_out", &g_ps_depth_out}, {"ps_depth_in", &g_ps_depth_in}, {"ps_show", &g_ps_show}, {"ps_overlay", &g_ps_overlay}};
-    for (const auto &p : pixel) {
-        if (!compile(p.entry, "ps_5_0", &b)) return false;
-        g_dev->CreatePixelShader(b->GetBufferPointer(), b->GetBufferSize(), nullptr, p.to);
-        b->Release();
-    }
     if (g_opt.rov) {
         // D3D11_FEATURE_DATA_D3D11_OPTIONS2 (feature 14), which not every SDK's header has
         struct {
@@ -454,22 +515,15 @@ bool open_device() {
             UINT conservative, tiled;
             BOOL map_default, standard_swizzle, unified;
         } o2{};
-        if (SUCCEEDED(g_dev->CheckFeatureSupport(static_cast<D3D11_FEATURE>(14), &o2, sizeof o2)) && o2.rovs) {
-            const D3D_SHADER_MACRO with[] = {{"WITH_ROV", "1"}, {nullptr, nullptr}};
-            if (compile("ps_rov", "ps_5_0", &b, with)) {
-                if (const HRESULT hr = g_dev->CreatePixelShader(b->GetBufferPointer(), b->GetBufferSize(), nullptr, &g_ps_rov); FAILED(hr)) std::fprintf(stderr, "[native] ps_rov: %08lX\n", static_cast<unsigned long>(hr));
-                b->Release();
-            }
-            if (g_ps_rov && compile("ps_rov_depth", "ps_5_0", &b, with)) {
-                g_dev->CreatePixelShader(b->GetBufferPointer(), b->GetBufferSize(), nullptr, &g_ps_rov_depth);
-                b->Release();
-            }
-        }
+        D3D11_FEATURE_DATA_D3D11_OPTIONS o{};
+        g_ord = SUCCEEDED(g_dev->CheckFeatureSupport(static_cast<D3D11_FEATURE>(14), &o2, sizeof o2)) && o2.rovs && SUCCEEDED(g_dev->CheckFeatureSupport(D3D11_FEATURE_D3D11_OPTIONS, &o, sizeof o)) &&
+                o.MapNoOverwriteOnDynamicBufferSRV;
+        if (!g_ord) std::fprintf(stderr, "[native] the card has no rasterizer ordered views: blends are rounded as the card does it\n");
         // PS2_NATIVE_PATH: "plain" = without the driver's call, as on any other maker's card; "auto" (default): by the adapter's maker
-        if (g_ps_rov && g_vendor == 0x10DE && os::env("PS2_NATIVE_PATH") != "plain") find_uav_overlap();
+        if (g_ord && g_vendor == 0x10DE && os::env("PS2_NATIVE_PATH") != "plain") find_uav_overlap();
         if (g_opt.log || g_opt.stats) std::fprintf(stderr, "[native] ordered draws without a wait between them: %s\n", g_uav_overlap_begin ? "yes" : "no");
-        if (!g_ps_rov) std::fprintf(stderr, "[native] the card has no rasterizer ordered views: blends are rounded as the card does it\n");
     }
+    if (!make_shaders()) return false;
     D3D11_BUFFER_DESC bd{};
     bd.ByteWidth = kVbBytes, bd.Usage = D3D11_USAGE_DYNAMIC, bd.BindFlags = D3D11_BIND_SHADER_RESOURCE, bd.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE, bd.MiscFlags = D3D11_RESOURCE_MISC_BUFFER_ALLOW_RAW_VIEWS;
     g_dev->CreateBuffer(&bd, nullptr, &g_vb);
@@ -481,6 +535,21 @@ bool open_device() {
         g_append = SUCCEEDED(g_dev->CheckFeatureSupport(D3D11_FEATURE_D3D11_OPTIONS, &o, sizeof o)) && o.MapNoOverwriteOnDynamicBufferSRV;
     }
     bd.MiscFlags = 0;
+    if (g_ord) {
+        D3D11_BUFFER_DESC d = bd;
+        d.ByteWidth = kBatchRing * sizeof(BatchConst), d.BindFlags = D3D11_BIND_SHADER_RESOURCE, d.MiscFlags = D3D11_RESOURCE_MISC_BUFFER_STRUCTURED, d.StructureByteStride = sizeof(BatchConst);
+        g_dev->CreateBuffer(&d, nullptr, &g_batch_buf);
+        if (g_batch_buf) g_dev->CreateShaderResourceView(g_batch_buf, nullptr, &g_batch_srv);
+        d.ByteWidth = kHeapTexels * 4, d.Usage = D3D11_USAGE_DEFAULT, d.CPUAccessFlags = 0, d.MiscFlags = D3D11_RESOURCE_MISC_BUFFER_ALLOW_RAW_VIEWS, d.StructureByteStride = 0;
+        g_dev->CreateBuffer(&d, nullptr, &g_heap);
+        if (g_heap) {
+            D3D11_SHADER_RESOURCE_VIEW_DESC vd{};
+            vd.Format = DXGI_FORMAT_R32_TYPELESS, vd.ViewDimension = D3D11_SRV_DIMENSION_BUFFEREX, vd.BufferEx.NumElements = kHeapTexels, vd.BufferEx.Flags = D3D11_BUFFEREX_SRV_FLAG_RAW;
+            g_dev->CreateShaderResourceView(g_heap, &vd, &g_heap_srv);
+        }
+        g_heap_free = {{0u, kHeapTexels}};
+        if (!g_batch_srv || !g_heap_srv) return false;
+    }
     bd.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
     bd.ByteWidth = 16;
     g_dev->CreateBuffer(&bd, nullptr, &g_cb_vs);
@@ -514,12 +583,13 @@ bool open_device() {
     g_dev->CreateShaderResourceView(g_zscratch, nullptr, &g_zscratch_srv);
     g_dev->CreateRenderTargetView(g_one, nullptr, &g_one_rtv);
     g_dev->CreateShaderResourceView(g_one, nullptr, &g_one_srv);
-    return g_vs && g_ps && g_vb_srv && g_cb_ps;
+    return g_vb_srv && g_cb_ps;
 }
 
 // a helper pass: a rectangle with one of the small pixel shaders. Leaves nothing bound that a batch relies on.
 void quad_pass(ID3D11RenderTargetView *rtv, ID3D11DepthStencilView *dsv, u32 tw, u32 th, ID3D11PixelShader *ps, ID3D11ShaderResourceView *srv, const QuadConst &qc, ID3D11BlendState *blend,
                ID3D11DepthStencilState *ds, ID3D11ShaderResourceView *srv1 = nullptr, const PsConst *pc = nullptr, float factor = 1.0f) {
+    flush_group();
     g_bound.valid = false;
     uav_overlap(false);
     ID3D11ShaderResourceView *none[2] = {nullptr, nullptr};
@@ -680,7 +750,7 @@ void rect_bytes(u32 psm, u32 bp, u32 bw, u32 x0, u32 y0, u32 w, u32 h, u32 &a, u
 }
 
 // ---------------------------------------------------------------------------------------------------------------- buffers on the card
-// A frame or depth buffer the game draws into. Its rows of pages (32 pixels high, 64 in the 16-bit formats) are each either on the card
+// A frame or depth buffer the game draws into (a depth buffer of the ordered path is made like a colour one: the number's four bytes). Its rows of pages (32 pixels high, 64 in the 16-bit formats) are each either on the card
 // (`have`), and then perhaps newer there than in graphics memory (`dirty`), or only in graphics memory.
 struct Target {
     bool depth = false;
@@ -743,6 +813,7 @@ void rows_bytes(const Target &t, u64 rows, u32 &a, u32 &b) {
 
 u64 g_stamp = 0;
 void free_target(Target &t) {
+    flush_group();
     t.stamp = ++g_stamp;
     release(t.rtv), release(t.uav), release(t.dsv), release(t.srv), release(t.tex);
 }
@@ -750,7 +821,8 @@ void free_target(Target &t) {
 bool alloc_target(Target &t, u32 h) {
     free_target(t);
     t.w = bwp(t.bw) * 64, t.h = h;
-    if (t.depth) {
+    t.z32 = g_ord && t.depth && t.layout == kZ32;  // (whole numbers: all four bytes are always right)
+    if (t.depth && !g_ord) {
         t.tex = make_texture(t.w * t.s, t.h * t.s, DXGI_FORMAT_R32_TYPELESS, D3D11_BIND_DEPTH_STENCIL | D3D11_BIND_SHADER_RESOURCE);
         if (!t.tex) return false;
         D3D11_DEPTH_STENCIL_VIEW_DESC dv{};
@@ -760,7 +832,7 @@ bool alloc_target(Target &t, u32 h) {
         sv.Format = DXGI_FORMAT_R32_FLOAT, sv.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D, sv.Texture2D.MipLevels = 1;
         g_dev->CreateShaderResourceView(t.tex, &sv, &t.srv);
     } else {
-        t.tex = make_texture(t.w * t.s, t.h * t.s, g_ps_rov ? DXGI_FORMAT_R8G8B8A8_TYPELESS : DXGI_FORMAT_R8G8B8A8_UNORM, D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE | (g_ps_rov ? D3D11_BIND_UNORDERED_ACCESS : 0));
+        t.tex = make_texture(t.w * t.s, t.h * t.s, g_ord ? DXGI_FORMAT_R8G8B8A8_TYPELESS : DXGI_FORMAT_R8G8B8A8_UNORM, D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE | (g_ord ? D3D11_BIND_UNORDERED_ACCESS : 0));
         if (!t.tex) return false;
         D3D11_RENDER_TARGET_VIEW_DESC rv{};
         rv.Format = DXGI_FORMAT_R8G8B8A8_UNORM, rv.ViewDimension = D3D11_RTV_DIMENSION_TEXTURE2D;
@@ -768,7 +840,7 @@ bool alloc_target(Target &t, u32 h) {
         D3D11_SHADER_RESOURCE_VIEW_DESC sv{};
         sv.Format = DXGI_FORMAT_R8G8B8A8_UNORM, sv.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D, sv.Texture2D.MipLevels = 1;
         g_dev->CreateShaderResourceView(t.tex, &sv, &t.srv);
-        if (g_ps_rov) {
+        if (g_ord) {
             D3D11_UNORDERED_ACCESS_VIEW_DESC uv{};
             uv.Format = DXGI_FORMAT_R32_UINT, uv.ViewDimension = D3D11_UAV_DIMENSION_TEXTURE2D;
             g_dev->CreateUnorderedAccessView(t.tex, &uv, &t.uav);
@@ -788,7 +860,7 @@ void map_failed(const char *what) { std::fprintf(stderr, "[native] %s: the card 
 ID3D11Texture2D *one_to_one(const Target &t, u32 y0, u32 y1) {
     if (t.s == 1) return t.tex;
     QuadConst qc{{-1.0f, 1.0f - 2.0f * static_cast<float>(y0) / kMaxSide, -1.0f + 2.0f * static_cast<float>(t.w) / kMaxSide, 1.0f - 2.0f * static_cast<float>(y1) / kMaxSide}, {static_cast<float>(t.s), 0, 0, 0}};
-    quad_pass(g_one_rtv, nullptr, kMaxSide, kMaxSide, g_ps_down, t.srv, qc, g_blend_off, g_ds_off);
+    quad_pass(g_one_rtv, nullptr, kMaxSide, kMaxSide, t.depth ? g_ps_point_down : g_ps_down, t.srv, qc, g_blend_off, g_ds_off);
     return g_one;
 }
 
@@ -826,9 +898,9 @@ void flush_rows(Target &t, u64 rows) {
     const u32 rh = t.row_height(), y0 = static_cast<u32>(r0) * rh, y1 = std::min<u32>(static_cast<u32>(r1 + 1) * rh, t.h);
     g_n.readbacks++, g_n.readback_pixels += static_cast<u64>(t.w) * (y1 - y0);
     NLOG("back %s %X bw %u layout %d rows %d-%d", t.depth ? "depth" : "colour", t.bp, t.bw, t.layout, r0, r1);
-    ID3D11Texture2D *stage = t.depth ? g_stage_u32 : g_stage_rgba;
+    ID3D11Texture2D *stage = t.depth && !g_ord ? g_stage_u32 : g_stage_rgba;
     const D3D11_BOX box{0, y0, 0, t.w, y1, 1};
-    if (t.depth) {
+    if (t.depth && !g_ord) {
         // through a whole-number copy: a depth texture cannot be copied in part
         QuadConst qc{{-1.0f, 1.0f - 2.0f * static_cast<float>(y0) / kMaxSide, -1.0f + 2.0f * static_cast<float>(t.w) / kMaxSide, 1.0f - 2.0f * static_cast<float>(y1) / kMaxSide}, {static_cast<float>(t.s), 0, 0, 0}};
         quad_pass(g_zscratch_rtv, nullptr, kMaxSide, kMaxSide, g_ps_depth_out, t.srv, qc, g_blend_off, g_ds_off);
@@ -916,7 +988,7 @@ void move_page(Target &t, s32 r, u32 k, Target &from, u32 sx, u32 sy) {
     if (from.depth) {
         const float l = -1.0f + 2.0f * static_cast<float>(dx) / static_cast<float>(t.w), tp = 1.0f - 2.0f * static_cast<float>(dy) / static_cast<float>(t.h);
         const QuadConst qc{{l, tp, l + 128.0f / static_cast<float>(t.w), tp - 2.0f * static_cast<float>(rh) / static_cast<float>(t.h)}, {static_cast<float>(sx), static_cast<float>(sy), static_cast<float>(t.s), static_cast<float>(from.s)}};
-        quad_pass(t.rtv, nullptr, t.w * t.s, t.h * t.s, g_ps_depth_as_colour, from.srv, qc, g_blend_off, g_ds_off, g_lut_srv);
+        quad_pass(t.rtv, nullptr, t.w * t.s, t.h * t.s, g_ord ? g_ps_number_as_colour : g_ps_depth_as_colour, from.srv, qc, g_blend_off, g_ds_off, g_lut_srv);
         g_n.converted_pages++;
         return;
     }
@@ -962,7 +1034,7 @@ void load_page(Target &t, s32 r, u32 k) {
         u32 *dst = g_scratch.data() + static_cast<std::size_t>(y - y0) * 64;
         for (u32 x = 0; x < 64; ++x) {
             const u32 a = addr(t.layout, t.bp, t.bw, x0 + x, y);
-            if (!is16) dst[x] = get32(a) & (t.depth && t.psm == PSMZ24 ? 0xFFFFFFu : 0xFFFFFFFFu);
+            if (!is16) dst[x] = get32(a) & (t.depth && !g_ord && t.psm == PSMZ24 ? 0xFFFFFFu : 0xFFFFFFFFu);
             else if (t.depth) dst[x] = get16(a);
             else {
                 const u32 c = get16(a);
@@ -971,7 +1043,7 @@ void load_page(Target &t, s32 r, u32 k) {
         }
     }
     const D3D11_BOX box{x0, y0, 0, x0 + 64, y1, 1};
-    if (t.depth) {
+    if (t.depth && !g_ord) {
         for_copy()->UpdateSubresource(g_zscratch, 0, &box, g_scratch.data(), 64 * 4, 0);
         const float fw = static_cast<float>(t.w), fh = static_cast<float>(t.h), l = static_cast<float>(x0), tp = static_cast<float>(y0), rt = l + 64.0f, bt = static_cast<float>(y1);
         QuadConst qc{{-1.0f + 2.0f * l / fw, 1.0f - 2.0f * tp / fh, -1.0f + 2.0f * rt / fw, 1.0f - 2.0f * bt / fh}, {l, tp, rt, bt}};
@@ -1021,7 +1093,7 @@ void load_rows(Target &t, u64 rows) {
     for (u32 y = y0; y < y1; ++y) {
         u32 *dst = g_scratch.data() + static_cast<std::size_t>(y - y0) * t.w;
         if (!is16) {
-            const u32 mask = t.depth && t.psm == PSMZ24 ? 0xFFFFFFu : 0xFFFFFFFFu;
+            const u32 mask = t.depth && !g_ord && t.psm == PSMZ24 ? 0xFFFFFFu : 0xFFFFFFFFu;
             for (u32 x = 0; x < t.w; ++x) dst[x] = get32(addr(t.layout, t.bp, t.bw, x, y)) & mask;
         } else if (t.depth) {
             for (u32 x = 0; x < t.w; ++x) dst[x] = get16(addr(t.layout, t.bp, t.bw, x, y));
@@ -1033,7 +1105,7 @@ void load_rows(Target &t, u64 rows) {
         }
     }
     const D3D11_BOX box{0, y0, 0, t.w, y1, 1};
-    if (t.depth) {
+    if (t.depth && !g_ord) {
         for_copy()->UpdateSubresource(g_zscratch, 0, &box, g_scratch.data(), t.w * 4, 0);
         // rows that are not asked for inside the span keep what they have: one rectangle per run of rows
         for (s32 r = r0; r <= r1;) {
@@ -1210,6 +1282,7 @@ inline u32 eff_prim() { return static_cast<u32>((R.prmodecont & 1u) ? R.prim : (
 struct TexEntry {
     ID3D11Texture2D *tex = nullptr;
     ID3D11ShaderResourceView *srv = nullptr;
+    u32 heap = 0, texels = 0;  // where it lies in g_heap instead
     u32 levels = 1;
     u32 max_alpha = 255;  // the largest alpha any of its texels has
     u64 used = 0;
@@ -1230,6 +1303,20 @@ u32 expand16(u32 c, u32 ta0, u32 ta1, bool aem) {
 }
 
 // One level of a texture out of graphics memory, as the colours the pixel pipeline starts from (raster.cpp, fetch).
+void free_texture(TexEntry &t) {
+    if (t.texels) {
+        flush_group();
+        heap_give(t.heap, t.texels);
+        t.texels = 0;
+    }
+    release(t.srv), release(t.tex);
+}
+void drop_textures() {
+    for (auto &t : g_textures) free_texture(t.second);
+    g_textures.clear();
+    g_bindings.clear();
+}
+
 void decode_level(u32 psm, u32 bp, u32 bw, u32 w, u32 h, u32 cpsm, u32 csa, u32 *out) {
     const u32 ta0 = static_cast<u32>(R.texa) & 0xFFu, ta1 = static_cast<u32>(R.texa >> 32) & 0xFFu;
     const bool aem = (R.texa >> 15) & 1u;
@@ -1283,7 +1370,16 @@ struct TexSource {
 
 std::vector<u32> g_blocks_tmp, g_decoded;
 
-ID3D11ShaderResourceView *memory_texture(const TexSource &src, u32 &levels_out, u32 &max_alpha) {
+std::vector<u32> blocks_of(const TexSource &src) {
+    std::vector<u32> out;
+    for (u32 n = 0; n < src.levels; ++n) {
+        rect_blocks(storage_psm(src.psm), src.bp[n], src.bw[n], 0, 0, std::max(src.w >> n, 1u), std::max(src.h >> n, 1u), g_blocks_tmp);
+        out.insert(out.end(), g_blocks_tmp.begin(), g_blocks_tmp.end());
+    }
+    return out;
+}
+
+const TexEntry *memory_texture(const TexSource &src) {
     u64 sig = 0x5D2;
     sig = mix(sig, src.psm | (src.tw << 8) | (src.th << 12) | (src.cpsm << 16) | (src.csa << 20) | (src.levels << 26));
     sig = mix(sig, src.w | (static_cast<u64>(src.h) << 32));
@@ -1294,18 +1390,11 @@ ID3D11ShaderResourceView *memory_texture(const TexSource &src, u32 &levels_out, 
     TexBinding &b = g_bindings[sig];
     if (b.entry && b.checked == g_gen) {
         b.entry->used = g_frame;
-        levels_out = b.entry->levels;
-        max_alpha = b.entry->max_alpha;
         g_n.tex_hits++;
-        return b.entry->srv;
+        return b.entry;
     }
     const u32 store = storage_psm(src.psm);
-    if (b.blocks.empty()) {
-        for (u32 n = 0; n < src.levels; ++n) {
-            rect_blocks(store, src.bp[n], src.bw[n], 0, 0, std::max(src.w >> n, 1u), std::max(src.h >> n, 1u), g_blocks_tmp);
-            b.blocks.insert(b.blocks.end(), g_blocks_tmp.begin(), g_blocks_tmp.end());
-        }
-    }
+    if (b.blocks.empty()) b.blocks = blocks_of(src);
     // what a buffer on the card has newer than memory comes back first
     for (u32 n = 0; n < src.levels; ++n) {
         u32 a, e;
@@ -1318,10 +1407,8 @@ ID3D11ShaderResourceView *memory_texture(const TexSource &src, u32 &levels_out, 
         if (newest <= b.checked) {
             b.checked = g_gen;
             b.entry->used = g_frame;
-            levels_out = b.entry->levels;
-            max_alpha = b.entry->max_alpha;
             g_n.tex_hits++;
-            return b.entry->srv;
+            return b.entry;
         }
     }
     u64 h = sig;
@@ -1342,12 +1429,27 @@ ID3D11ShaderResourceView *memory_texture(const TexSource &src, u32 &levels_out, 
             init[n].pSysMem = g_decoded.data() + at, init[n].SysMemPitch = w * 4;
             at += static_cast<std::size_t>(w) * hh;
         }
+        TexEntry e;
+        if (g_ord) {
+            const u32 texels = static_cast<u32>(total);
+            e.heap = heap_take(texels);
+            if (e.heap == ~0u) {
+                // full (not seen in this game): everything goes, what is still used comes again
+                drop_textures();
+                std::fprintf(stderr, "[native] the texture buffer was full and is filled anew\n");
+                e.heap = heap_take(texels);
+                if (e.heap == ~0u) return nullptr;
+            }
+            e.texels = texels;
+            const D3D11_BOX box{e.heap * 4, 0, 0, (e.heap + texels) * 4, 1, 1};
+            g_ctx->UpdateSubresource(g_heap, 0, &box, g_decoded.data(), 0, 0);  // (no batch that waits in the group reads that place)
+        } else {
         D3D11_TEXTURE2D_DESC d{};
         d.Width = src.w, d.Height = src.h, d.MipLevels = src.levels, d.ArraySize = 1, d.Format = DXGI_FORMAT_R8G8B8A8_UNORM, d.SampleDesc.Count = 1;
         d.Usage = D3D11_USAGE_IMMUTABLE, d.BindFlags = D3D11_BIND_SHADER_RESOURCE;
-        TexEntry e;
         if (FAILED(g_dev->CreateTexture2D(&d, init, &e.tex))) return nullptr;
         g_dev->CreateShaderResourceView(e.tex, nullptr, &e.srv);
+        }
         e.levels = src.levels;
         e.max_alpha = 0;
         for (const u32 c : g_decoded) e.max_alpha = std::max(e.max_alpha, c >> 24);
@@ -1356,18 +1458,12 @@ ID3D11ShaderResourceView *memory_texture(const TexSource &src, u32 &levels_out, 
     } else {
         g_n.tex_hits++;
     }
-    b.entry = &it->second;
-    b.checked = g_gen;
+    TexBinding &kept = g_bindings[sig];  // (b may be gone with drop_textures)
+    if (kept.blocks.empty()) kept.blocks = blocks_of(src);
+    kept.entry = &it->second;
+    kept.checked = g_gen;
     it->second.used = g_frame;
-    levels_out = it->second.levels;
-    max_alpha = it->second.max_alpha;
-    return it->second.srv;
-}
-
-void drop_textures() {
-    for (auto &t : g_textures) release(t.second.srv), release(t.second.tex);
-    g_textures.clear();
-    g_bindings.clear();
+    return kept.entry;
 }
 
 // textures nothing drew with for two seconds go
@@ -1376,7 +1472,7 @@ void age_textures() {
     bool any = false;
     for (auto it = g_textures.begin(); it != g_textures.end();) {
         if (g_frame - it->second.used > 120) {
-            release(it->second.srv), release(it->second.tex);
+            free_texture(it->second);
             it = g_textures.erase(it);
             any = true;
         } else ++it;
@@ -1738,7 +1834,7 @@ void reset_batch() {
 }
 
 void bind_draw(ID3D11RenderTargetView *rtv, ID3D11DepthStencilView *dsv, u32 w, u32 h, const s32 sc[4], ID3D11ShaderResourceView *srv0, ID3D11ShaderResourceView *srv1, ID3D11BlendState *blend,
-               ID3D11DepthStencilState *ds, ID3D11UnorderedAccessView *uav = nullptr, float zmax = 4294967296.0f, ID3D11UnorderedAccessView *zuav = nullptr) {
+               ID3D11DepthStencilState *ds, float zmax = 4294967296.0f) {
     Bound &b = g_bound;
     if (!b.valid) {
         g_ctx->IASetInputLayout(nullptr);
@@ -1756,19 +1852,14 @@ void bind_draw(ID3D11RenderTargetView *rtv, ID3D11DepthStencilView *dsv, u32 w, 
         b.valid = true;
         b.rtv = reinterpret_cast<ID3D11RenderTargetView *>(~std::uintptr_t{0});
     }
-    if (!b.uav != !uav || !b.zuav != !zuav) g_ctx->PSSetShader(zuav ? g_ps_rov_depth : uav ? g_ps_rov : g_ps, nullptr, 0);
-    if (b.rtv != rtv || b.dsv != dsv || b.uav != uav || b.zuav != zuav) {
+    if (b.rtv != rtv || b.dsv != dsv) {
         // a texture that becomes the target is taken out of its texture slot by Direct3D: set the slots again below
         ID3D11ShaderResourceView *none[2] = {nullptr, nullptr};
         g_ctx->PSSetShaderResources(0, 2, none);
         b.srv0 = b.srv1 = nullptr;
-        uav_overlap(false);
-        ID3D11UnorderedAccessView *const uavs[2] = {uav, zuav};
-        if (uav) g_ctx->OMSetRenderTargetsAndUnorderedAccessViews(0, nullptr, dsv, 0, 2, uavs, nullptr);
-        else g_ctx->OMSetRenderTargets(1, &rtv, dsv);
-        b.rtv = rtv, b.dsv = dsv, b.uav = uav, b.zuav = zuav;
+        g_ctx->OMSetRenderTargets(1, &rtv, dsv);
+        b.rtv = rtv, b.dsv = dsv;
     }
-    if (uav) uav_overlap(true);
     if (b.vw != w || b.vh != h || b.vs != g_draw_s || b.zmax != zmax) {
         b.vs = g_draw_s, b.sc[0] = -1;
         const D3D11_VIEWPORT vp{0, 0, static_cast<float>(w * g_draw_s), static_cast<float>(h * g_draw_s), 0, 1};
@@ -1865,6 +1956,7 @@ bool hw_blend(u32 a, u32 b, u32 d, HwBlend &out) {
 struct TexUse {
     ID3D11ShaderResourceView *srv = nullptr;
     u32 kind = 0, levels = 1, max_alpha = 255, scale = 1;
+    u32 heap = 0, w = 0, h = 0;  // of a texture from memory on the ordered path
 };
 
 bool resolve_texture(const Context &c, const Target *drawn, const Target *drawn_depth, TexUse &out) {
@@ -1898,7 +1990,7 @@ bool resolve_texture(const Context &c, const Target *drawn, const Target *drawn_
             load_rows(*t, rows);
             t->used = g_frame;
             g_n.direct++;
-            out.kind = psm == PSMZ32 ? 4 : 5, out.levels = 1, out.scale = t->s;
+            out.kind = g_ord ? (psm == PSMZ32 ? 1 : 2) : psm == PSMZ32 ? 4 : 5, out.levels = 1, out.scale = t->s;
             out.max_alpha = psm == PSMZ32 ? 255u : static_cast<u32>(R.texa) & 0xFFu;
             out.srv = t->srv;
             return true;
@@ -1963,8 +2055,10 @@ bool resolve_texture(const Context &c, const Target *drawn, const Target *drawn_
     src.levels = 1;
     if (mip && mmin >= 2 && src.w == (1u << tw) && src.h == (1u << th)) src.levels = std::min(mxl, std::min(tw, th)) + 1;
     out.kind = 0;
-    out.srv = memory_texture(src, out.levels, out.max_alpha);
-    return out.srv != nullptr;
+    const TexEntry *e = memory_texture(src);
+    if (!e) return false;
+    out.srv = e->srv, out.levels = e->levels, out.max_alpha = e->max_alpha, out.heap = e->heap, out.w = src.w, out.h = src.h;
+    return true;
 }
 
 std::unordered_map<u32, std::pair<u64, u64>> g_blend_use;
@@ -2029,6 +2123,114 @@ bool try_shuffle(const Context &c) {
     g_n.shuffles++;
     NLOG("shuffle %X from %X bw %u, %u rows, mask %04X", fbp, tbp, src->bw, rows, mask16);
     return true;
+}
+
+// ---- the ordered path's draws
+void flush_group() {
+    if (g_vb_map) g_ctx->Unmap(g_vb, 0), g_vb_map = nullptr;
+    if (g_batch_map) g_ctx->Unmap(g_batch_buf, 0), g_batch_map = nullptr;
+    Group &g = g_group;
+    if (!g.count) return;
+    const u32 count = g.count;
+    g.count = 0;
+    g_bound.valid = false;
+    ID3D11ShaderResourceView *none[2] = {nullptr, nullptr};
+    g_ctx->PSSetShaderResources(0, 2, none);
+    static ID3D11UnorderedAccessView *last[2] = {};
+    static ID3D11ShaderResourceView *last_tex = nullptr;
+    if (last[0] != g.colour || last[1] != g.depth || last_tex != g.tex) uav_overlap(false);
+    last[0] = g.colour, last[1] = g.depth, last_tex = g.tex;
+    ID3D11UnorderedAccessView *const uavs[2] = {g.colour, g.depth};
+    g_ctx->OMSetRenderTargetsAndUnorderedAccessViews(0, nullptr, nullptr, 0, 2, uavs, nullptr);
+    uav_overlap(true);
+    g_ctx->IASetInputLayout(nullptr);
+    g_ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+    D3D11_MAPPED_SUBRESOURCE m{};
+    if (SUCCEEDED(g_ctx->Map(g_cb_vs, 0, D3D11_MAP_WRITE_DISCARD, 0, &m))) {
+        float scale[4] = {2.0f / static_cast<float>(g.w), 2.0f / static_cast<float>(g.h), 0.5f / static_cast<float>(g.s), 0.0f};
+        std::memcpy(&scale[3], &g.first, 4);
+        std::memcpy(m.pData, scale, sizeof scale);
+        g_ctx->Unmap(g_cb_vs, 0);
+    }
+    g_ctx->VSSetShader(g_vs, nullptr, 0);
+    g_ctx->VSSetConstantBuffers(0, 1, &g_cb_vs);
+    g_ctx->VSSetShaderResources(2, 1, &g_vb_srv);
+    g_ctx->PSSetShader(g_ps_ordered, nullptr, 0);
+    ID3D11ShaderResourceView *const lists[2] = {g_batch_srv, g_heap_srv};
+    g_ctx->PSSetShaderResources(3, 2, lists);
+    g_ctx->PSSetShaderResources(0, 1, &g.tex);
+    g_ctx->RSSetState(g_rs);
+    const D3D11_VIEWPORT vp{0, 0, static_cast<float>(g.w * g.s), static_cast<float>(g.h * g.s), 0, 1};
+    g_ctx->RSSetViewports(1, &vp);
+    const LONG k = static_cast<LONG>(g.s);
+    const D3D11_RECT rect{g.sc[0] * k, g.sc[1] * k, g.sc[2] * k, g.sc[3] * k};
+    g_ctx->RSSetScissorRects(1, &rect);
+    g_ctx->OMSetBlendState(g_blend_off, nullptr, 0xFFFFFFFF);
+    g_ctx->OMSetDepthStencilState(g_ds_off, 0);
+    g_ctx->Draw(count, g.first);
+    g_n.draws++;
+}
+
+// The batch goes behind those that wait, or, when it draws into other buffers or reads another one, they are drawn first.
+void add_to_group(const Context &c, u32 attr, Target *tc, Target *tz, const TexUse &tex, u32 framekind, u32 zpsm, u32 keep, u32 test, bool colour, bool wz, u32 ztst) {
+    const Target &size_of = tc ? *tc : *tz;
+    const s32 sc[4] = {static_cast<s32>(c.scissor & 0x7FFu), static_cast<s32>((c.scissor >> 32) & 0x7FFu), std::min(static_cast<s32>((c.scissor >> 16) & 0x7FFu) + 1, static_cast<s32>(size_of.w)),
+                       std::min(static_cast<s32>((c.scissor >> 48) & 0x7FFu) + 1, static_cast<s32>(size_of.h))};
+    ID3D11UnorderedAccessView *const cu = tc ? tc->uav : nullptr, *const zu = tz ? tz->uav : nullptr;
+    ID3D11ShaderResourceView *const from = tex.kind ? tex.srv : nullptr;
+    const u32 n = static_cast<u32>(g_bv.size()), bytes = n * static_cast<u32>(sizeof(GpuVertex));
+    Group &g = g_group;
+    if (g.count && ((cu && g.colour && cu != g.colour) || (zu && g.depth && zu != g.depth) || (from && g.tex && from != g.tex) || g.w != size_of.w || g.h != size_of.h || g.s != size_of.s || std::memcmp(g.sc, sc, sizeof sc)))
+        flush_group();
+    // a buffer that waits to be written and is read now, or the other way round
+    if (g.count && ((from && ((g_group_colour && g_group_colour->srv == from) || (g_group_depth && g_group_depth->srv == from))) || (g.tex && ((tc && tc->srv == g.tex) || (tz && tz->srv == g.tex))))) flush_group();
+    D3D11_MAP how = D3D11_MAP_WRITE_NO_OVERWRITE, how_b = D3D11_MAP_WRITE_NO_OVERWRITE;
+    if (g_vb_at + bytes > kVbBytes) flush_group(), g_vb_at = 0, how = D3D11_MAP_WRITE_DISCARD;
+    if (g_batch_at >= kBatchRing) flush_group(), g_batch_at = 0, how_b = D3D11_MAP_WRITE_DISCARD;
+    D3D11_MAPPED_SUBRESOURCE m{};
+    if (!g_vb_map) {
+        if (FAILED(g_ctx->Map(g_vb, 0, how, 0, &m))) return map_failed("vertices");
+        g_vb_map = static_cast<u8 *>(m.pData);
+    }
+    if (!g_batch_map) {
+        if (FAILED(g_ctx->Map(g_batch_buf, 0, how_b, 0, &m))) return map_failed("batches");
+        g_batch_map = static_cast<BatchConst *>(m.pData);
+    }
+    if (!g.count) {
+        g = Group{};
+        g.first = g_vb_at / sizeof(GpuVertex), g.w = size_of.w, g.h = size_of.h, g.s = size_of.s;
+        std::memcpy(g.sc, sc, sizeof sc);
+        g_group_colour = g_group_depth = nullptr;
+    }
+    if (cu) g.colour = cu, g_group_colour = tc;
+    if (zu) g.depth = zu, g_group_depth = tz;
+    if (from) g.tex = from;
+    for (u32 k = 2; k < n; k += 3) g_bv[k].fog = (g_bv[k].fog & 0xFFFFu) | (g_batch_at << 16);
+    std::memcpy(g_vb_map + g_vb_at, g_bv.data(), bytes);
+    g_vb_at += bytes, g.count += n;
+
+    const u32 tme = (attr >> 4) & 1u, mmag = static_cast<u32>(c.tex1 >> 5) & 1u, mmin = static_cast<u32>(c.tex1 >> 6) & 7u, mxl = std::min<u32>(static_cast<u32>(c.tex1 >> 2) & 7u, 6u);
+    const bool mip = mmag != static_cast<u32>(mmin == 1 || mmin >= 4) || (mxl > 0 && mmin >= 2);
+    const auto bit = [](bool on, u32 at) { return on ? 1u << at : 0u; };
+    const u32 flags = bit(tme && colour, 0) | bit((c.tex0 >> 34) & 1u, 1) | bit((attr >> 5) & 1u, 2) | bit(!mip && mmag, 3) | bit((c.fba & 1u) && framekind != 1, 4) | bit((R.dthe & 1u) && g_opt.dither, 5) |
+                      bit(R.colclamp & 1u, 6) | bit((c.test >> 14) & 1u, 7) | bit((c.test >> 15) & 1u, 8) | bit((R.texa >> 15) & 1u, 9) | bit(mip, 10) | bit(c.tex1 & 1u, 11) | bit(R.pabe & 1u, 12);
+    const u32 zformat = zpsm == PSMZ24 ? 1u : zpsm == PSMZ16 || zpsm == PSMZ16S ? 2u : 0u;
+    BatchConst q;
+    q.a[0] = flags | ((static_cast<u32>(c.tex0 >> 35) & 3u) << 15) | (test << 17) | ((static_cast<u32>(c.test >> 4) & 0xFFu) << 21) | ((static_cast<u32>(c.test >> 12) & 3u) << 29);
+    q.a[1] = colour ? keep : 0xFFFFFFFFu;
+    q.a[2] = (static_cast<u32>(c.alpha) & 0xFFu) | bit(!((attr >> 6) & 1u), 8) | ((static_cast<u32>(c.alpha >> 32) & 0xFFu) << 9) | (framekind << 17) | (tex.kind << 19) | ((tz ? ztst : 1u) << 22) | bit(tz && wz, 24) | (zformat << 25) |
+             bit(g_bvpp != 3, 27);
+    q.a[3] = tex.heap;
+    q.b[0] = (static_cast<u32>(R.fogcol) & 0xFFFFFFu) | ((static_cast<u32>(R.texa) & 0xFFu) << 24);
+    q.b[1] = (static_cast<u32>(R.texa >> 32) & 0xFFu) | (std::min<u32>(static_cast<u32>(c.tex0 >> 26) & 0xFu, 10u) << 8) | (std::min<u32>(static_cast<u32>(c.tex0 >> 30) & 0xFu, 10u) << 12) |
+             ((static_cast<u32>(c.clamp) & 3u) << 16) | ((static_cast<u32>(c.clamp >> 2) & 3u) << 18) | (mxl << 20) | (mmin << 23) | (mmag << 26) | ((static_cast<u32>(c.tex1 >> 19) & 3u) << 27) | (size_of.s << 29);
+    q.b[2] = tex.w | (tex.h << 12) | (std::min(tex.levels, 7u) << 24) | ((tex.kind ? tex.scale : 1u) << 27);
+    q.b[3] = static_cast<u32>(static_cast<s32>(static_cast<u32>(c.tex1 >> 32) << 20) >> 20);
+    q.c[0] = (static_cast<u32>(c.clamp >> 4) & 0x3FFu) | ((static_cast<u32>(c.clamp >> 14) & 0x3FFu) << 16);
+    q.c[1] = (static_cast<u32>(c.clamp >> 24) & 0x3FFu) | ((static_cast<u32>(c.clamp >> 34) & 0x3FFu) << 16);
+    q.c[2] = static_cast<u32>(R.dimx), q.c[3] = static_cast<u32>(R.dimx >> 32);
+    g_batch_map[g_batch_at++] = q;
+    g_n.batches++, g_n.prims += g_bprims;
 }
 
 void draw_batch() {
@@ -2146,20 +2348,10 @@ void draw_batch() {
         return;
     }
 
-    // Where the card can order the shaders of one pixel, whatever reads the buffer is done there, exactly (ps_rov). Not where a pixel that
-    // is thrown out by a test must also leave the depth alone: the depth is written before that shader. Those (three or four batches a
-    // frame) do the depth in the shader too (ps_rov_depth), on a copy of the depth buffer.
-    const bool reads_buffer = need_dst || two || (blending && (ba == 1 || bb == 1 || bd == 1 || bc == 1));
-    const bool drops_depth = wz && (date || (!at_always && !at_never && afail != 2));
-    const bool rov_depth = g_ps_rov_depth && tc && tz && reads_buffer && drops_depth;
-    const bool rov = g_ps_rov && tc && reads_buffer && (!drops_depth || rov_depth);
-    if (rov) g_n.rov_batches++, g_n.rov_depth += rov_depth;
-    else if (g_ps_rov && tc && reads_buffer) g_n.rov_not++;
-
     // The card's blend factor ends at 1 where the GS's goes to 255/128. Where this batch's factor can be larger: its pixels with a
     // larger factor are drawn apart, from a copy of the buffer (or the whole batch is, one primitive at a time, when it is small).
     bool over = false;
-    if (blending && !need_dst && !two && !rov) {
+    if (blending && !need_dst && !two && !g_ord) {
         const bool limited = hb.mode == 4 || hb.src == D3D11_BLEND_SRC1_COLOR || hb.src == D3D11_BLEND_INV_SRC1_COLOR || hb.dst == D3D11_BLEND_SRC1_COLOR || hb.dst == D3D11_BLEND_INV_SRC1_COLOR;
         u32 bound = fix;
         if (bc == 0) {
@@ -2172,7 +2364,7 @@ void draw_batch() {
             else over = true, g_n.over_batches++;
         }
     }
-    if (g_opt.overlap && !rov && (two || over)) [[unlikely]] {
+    if (g_opt.overlap && !g_ord && (two || over)) [[unlikely]] {
         const s32 box[4] = {scx0, scy0, scx1, scy1};
         count_overlap(two ? 0 : 1, g_bvpp, box);
     }
@@ -2207,6 +2399,11 @@ void draw_batch() {
         prepare_rows(*tz, row_mask(y0 / rh, (y1 - 1) / rh), cover_z, wz);
     }
 
+    if (g_ord) {
+        add_to_group(c, attr, tc, tz, tex, framekind, zpsm, mask | ~bits_used, at_always || at_never ? 0u : atst + 1u, wfb, wz, ztst);
+        return;
+    }
+
     // passes: the alpha test's ways to fail need the failing pixels drawn on their own
     struct Pass {
         u32 atst, pass;
@@ -2216,13 +2413,7 @@ void draw_batch() {
     } passes[2];
     int np = 0;
     const u32 test = at_always || at_never ? 0u : atst + 1u;
-    if (rov) {
-        // one pass, whatever the test: the shader settles it pixel by pixel
-        if (rov_depth) passes[np++] = {test, 3, wz, cmask, 0};
-        else if (!test || afail == 1) passes[np++] = {0, 0, wz, cmask, 0};
-        else if (afail == 0 || afail == 2) passes[np++] = {test, 1, wz, cmask, 0};  // ZB_ONLY: the depth is written before, for all
-        else passes[np++] = {test, 3, wz, cmask, 0};
-    } else if (!test) passes[np++] = {0, 0, wz, cmask, 0};
+    if (!test) passes[np++] = {0, 0, wz, cmask, 0};
     else if (afail == 0) passes[np++] = {test, 0, wz, cmask, 0};
     else if (afail == 1) {
         if (!wz) passes[np++] = {0, 0, false, cmask, 0};
@@ -2274,13 +2465,13 @@ void draw_batch() {
     }
 
     if (g_opt.stats) [[unlikely]] {
-        // which blends the game uses and how each is done: 0 none, 1 the card's, 2 twice with the destination's alpha, 3 in the shader, 4 in the shader in order (5: with the depth written)
-        const u32 how = !wfb ? 9u : rov ? (wz ? 5u : 4u) : need_dst ? 3u : two ? 2u : blending ? 1u : 0u;
+        // which blends the game uses and how each is done: 0 none, 1 the card's, 2 twice with the destination's alpha, 3 in the shader
+        const u32 how = !wfb ? 9u : need_dst ? 3u : two ? 2u : blending ? 1u : 0u;
         const u32 key = (abe ? ba | (bb << 2) | (bc << 4) | (bd << 6) : 0x100u) | (how << 12) | (framekind << 16) | ((mask & 0xFFFFFFu ? 1u : 0u) << 20) | ((mask >> 24 ? 1u : 0u) << 21) |
                         ((bc == 2 && abe ? fix : 0u) << 24);
         auto &e = g_blend_use[key];
         e.first++, e.second += g_bprims;
-        if (need_dst && !rov) {
+        if (need_dst) {
             auto &w = g_sw_where[(fbp << 8) | fbw | (g_bprims <= g_opt.sw_prims ? 0x80000000u : 0u)];
             w.first++, w.second += static_cast<u64>(x1 - x0) * static_cast<u64>(y1 - y0);
         }
@@ -2298,36 +2489,6 @@ void draw_batch() {
         ID3D11DepthStencilState *ds = tz ? depth_state(static_cast<int>(ztst), ps.zwrite) : g_ds_off;
         ID3D11RenderTargetView *rtv = tc ? tc->rtv : nullptr;
         ID3D11DepthStencilView *dsv = tz ? tz->dsv : nullptr;
-        if (rov) {
-            pc.blend = 5;
-            pc.fbmask = mask | ~bits_used;
-            if (rov_depth) {
-                const u32 zw = tz->w * tz->s, zh = tz->h * tz->s;
-                if (!g_zrov || g_zrov_w != zw || g_zrov_h != zh) {
-                    release(g_zrov_uav), release(g_zrov);
-                    g_zrov = make_texture(zw, zh, DXGI_FORMAT_R32_TYPELESS, D3D11_BIND_UNORDERED_ACCESS);
-                    if (!g_zrov) return;
-                    D3D11_UNORDERED_ACCESS_VIEW_DESC uv{};
-                    uv.Format = DXGI_FORMAT_R32_FLOAT, uv.ViewDimension = D3D11_UAV_DIMENSION_TEXTURE2D;
-                    g_dev->CreateUnorderedAccessView(g_zrov, &uv, &g_zrov_uav);
-                    g_zrov_w = zw, g_zrov_h = zh;
-                }
-                pc.ztst = ztst, pc.zwrite = ps.zwrite, pc.afail = afail;
-                set_ps_const(pc);
-                for_copy()->CopyResource(g_zrov, tz->tex);
-                bind_draw(nullptr, nullptr, size_of->w, size_of->h, sc, tex.srv, nullptr, g_blend_off, g_ds_off, tc->uav, 4294967296.0f, g_zrov_uav);
-                g_ctx->Draw(count, 0);
-                bind_draw(tc->rtv, nullptr, size_of->w, size_of->h, sc, nullptr, nullptr, g_blend_off, g_ds_off);  // (lets go of the copy)
-                for_copy()->CopyResource(tz->tex, g_zrov);
-                g_n.draws++;
-                continue;
-            }
-            set_ps_const(pc);
-            bind_draw(nullptr, dsv, size_of->w, size_of->h, sc, tex.srv, nullptr, g_blend_off, ds, tc->uav, pc.zmax);
-            g_ctx->Draw(count, 0);
-            g_n.draws++;
-            continue;
-        }
         if (need_dst && ps.cmask) {
             // the shader reads the destination from a copy and puts out the finished pixel
             pc.blend = 5;
@@ -3108,6 +3269,7 @@ void present() {
     const Shown s = shown();
     static const bool test = !os::env("PS2_NATIVE_PRESENT_TEST").empty();  // a magenta window where the picture does not reach, and what is shown, once
     const float clear[4] = {test ? 1.0f : 0.0f, 0, test ? 1.0f : 0.0f, 1};
+    flush_group();
     g_ctx->ClearRenderTargetView(g_back, clear);
     if (test && g_presented == 100)
         std::fprintf(stderr, "[native] present: ok %d fb %X bw %u psm %02X at %u,%u %ux%u halved %d window %ux%u target %p\n", s.ok, s.fbp, s.fbw, s.psm, s.dbx, s.dby, s.w, s.h, s.halved, g_win_w,
@@ -3216,7 +3378,6 @@ void print_stats(const char *when) {
     const double fr = static_cast<double>(std::max<u64>(g_frame, 1));
     std::fprintf(stderr, " (batches hold the read backs, loads and textures they start) | GIF data %.2f, downloads %.2f, vertical blank %.2f, picture %.2f, card after the frame %.2f | a frame: %.0f primitives in %.0f batches\n", g_busy_part[0] / fr, g_busy_part[1] / fr, g_busy_part[2] / fr, g_busy_part[3] / fr, g_xsync_ms / fr, static_cast<double>(g_seen_prims) / fr, static_cast<double>(g_seen_batches) / fr);
     std::fprintf(stderr, "[native]   the card, by its own clock: %.2f ms a frame (%llu frames)\n", g_card_ms / static_cast<double>(std::max<u64>(g_card_frames, 1)), u(g_card_frames));
-    if (g_ps_rov) std::fprintf(stderr, "[native]   blended in order in the shader: %llu batches (%llu with the depth too), %llu not\n", u(n.rov_batches), u(n.rov_depth), u(n.rov_not));
     if (std::strcmp(when, "at")) {
         {
             int said = 0;
@@ -3322,6 +3483,7 @@ void b_reset(bool power_on) {
 void b_vsync(const PrivRegs &regs) {
     Busy busy(2);
     flush_batch();
+    flush_group();
     g_regs = regs, g_have_regs = true;
     present();
     uav_overlap(false);
@@ -3428,7 +3590,7 @@ u32 b_set_scale(u32 scale) {
 void b_set_widescreen(bool wide) { g_wide = wide; }
 void b_wait_idle() {
     flush_batch();
-    if (g_ctx) g_ctx->Flush();
+    if (g_ctx) flush_group(), g_ctx->Flush();
 }
 
 void b_load(const State &state, const u8 *mem, const Extras &extras) {

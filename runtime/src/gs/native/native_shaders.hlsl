@@ -1,9 +1,10 @@
 // Splashdown 2's Direct3D 11 renderer (native_backend.cpp): the GS pixel pipeline in whole numbers, as runtime/src/gs/raster.cpp does it.
 
 cbuffer VSC : register(b0) {
-    float4 vs_scale;  // 2 / width, 2 / height of the target in GS pixels; half a pixel of the card's in GS pixels; the largest depth (ps_rov cannot cut it itself)
+    float4 vs_scale;  // 2 / width, 2 / height of the target in GS pixels; half a pixel of the card's in GS pixels; the largest depth (ordered path: the first vertex, as an integer)
 };
 
+#ifndef ORDERED
 #ifndef PSC_AT
 #define PSC_AT b0  // vs_main has it at b1
 #endif
@@ -12,7 +13,7 @@ cbuffer PSC : register(PSC_AT) {
     uint f_tfx;
     uint f_atst;   // 0 no test; else the test (1 never .. 8 not equal: ATST + 1)
     uint f_aref;
-    uint f_pass;   // 0 failures are dropped, 1 only the pixels that pass the alpha test, 2 only those that fail, 3 all (ps_rov: those that fail keep the buffer's alpha)
+    uint f_pass;   // 0 failures are dropped, 1 only the pixels that pass the alpha test, 2 only those that fail, 3 all (ps_ordered sorts them out itself)
     uint f_blend;  // what goes out (kBlend*)
     uint f_fix;
     uint f_fbmask;
@@ -38,17 +39,55 @@ cbuffer PSC : register(PSC_AT) {
     int f_levels;      // mip levels the bound texture has
     int f_scale;       // the card's pixels to a GS pixel, each way
     int f_texscale;    // the same for the bound texture when it is a buffer, else 1
-    uint f_ztst;       // ps_rov_depth: the depth test (1 always, 2 not below, 3 above), whether the depth is written, AFAIL
+    uint f_ztst;       // ps_ordered only: the depth test (1 always, 2 not below, 3 above), whether the depth is written, AFAIL
     uint f_zwrite;
     uint f_afail;
     uint f_first;      // the batch's first vertex in Verts
     uint f_rect;       // 1: sprites, points and lines (two triangles each, a straight run from corner to corner); 0: triangles
     uint3 f_pad;
 };
+#else
+// The ordered path (ps_ordered): many batches in one draw, each with its settings in this list; a triangle's third vertex names its batch.
+// The names are those of the block above, so that everything below serves both. Packed as native_backend.cpp's BatchConst says.
+struct Batch {
+    uint4 a, b, c;
+};
+StructuredBuffer<Batch> Batches : register(t3);
+ByteAddressBuffer Heap : register(t4);  // every texture that was taken from graphics memory, as RGBA in rows, a level after the other
+static uint f_flags, f_tfx, f_atst, f_aref, f_afail, f_pass, f_fbmask, f_abcd, f_csel, f_fix, f_framekind, f_texkind, f_ztst, f_zwrite, f_zformat, f_rect, f_fogcol, f_ta0, f_ta1, f_wms, f_wmt, f_heap;
+static int f_tw, f_th, f_mxl, f_mmin, f_mmag, f_lodl, f_lodk16, f_levels, f_scale, f_texscale, f_texw, f_texh;
+static int4 f_region;
+static uint2 g_dimx;
+void load_batch(uint k) {
+    Batch q = Batches[k];
+    f_flags = q.a.x & 0x7FFF, f_tfx = (q.a.x >> 15) & 3, f_atst = (q.a.x >> 17) & 15, f_aref = (q.a.x >> 21) & 255, f_afail = (q.a.x >> 29) & 3;
+    f_pass = 3;
+    f_fbmask = q.a.y;
+    f_abcd = (q.a.z & 256) != 0 ? 0xFFFFFFFFu : q.a.z & 255, f_csel = (q.a.z >> 4) & 3, f_fix = (q.a.z >> 9) & 255, f_framekind = (q.a.z >> 17) & 3, f_texkind = (q.a.z >> 19) & 7;
+    f_ztst = (q.a.z >> 22) & 3, f_zwrite = (q.a.z >> 24) & 1, f_zformat = (q.a.z >> 25) & 3, f_rect = (q.a.z >> 27) & 1;
+    f_heap = q.a.w;
+    f_fogcol = q.b.x & 0xFFFFFF, f_ta0 = q.b.x >> 24;
+    f_ta1 = q.b.y & 255, f_tw = (q.b.y >> 8) & 15, f_th = (q.b.y >> 12) & 15, f_wms = (q.b.y >> 16) & 3, f_wmt = (q.b.y >> 18) & 3, f_mxl = (q.b.y >> 20) & 7, f_mmin = (q.b.y >> 23) & 7;
+    f_mmag = (q.b.y >> 26) & 1, f_lodl = (q.b.y >> 27) & 3, f_scale = q.b.y >> 29;
+    f_texw = q.b.z & 0xFFF, f_texh = (q.b.z >> 12) & 0xFFF, f_levels = (q.b.z >> 24) & 7, f_texscale = q.b.z >> 27;
+    f_lodk16 = asint(q.b.w);
+    f_region = int4(q.c.x & 0xFFFF, q.c.x >> 16, q.c.y & 0xFFFF, q.c.y >> 16);
+    g_dimx = q.c.zw;
+}
+#endif
+int dither_of(int2 gp) {
+#ifdef ORDERED
+    int k = ((gp.y & 3) * 4 + (gp.x & 3)) * 4;
+    int v = int(((k < 32 ? g_dimx.x >> k : g_dimx.y >> (k - 32))) & 7);
+    return v >= 4 ? v - 8 : v;
+#else
+    return f_dimx[gp.y & 3][gp.x & 3];
+#endif
+}
 
 // A batch's vertices are read here and not by the card's input stage: the pixel shader needs all three of a triangle's (attributes below).
 ByteAddressBuffer Verts : register(t2);  // x, y (float), z, s, t, q (float), rgba, fog in the low byte; the upper half of the last word of a
-                                         // triangle's first and second vertex: the two halves of 1 / its doubled area
+                                         // triangle's first and second vertex: the two halves of 1 / its doubled area; of its third: its batch
 
 struct VSOut {
     float4 pos : SV_Position;
@@ -60,11 +99,19 @@ struct VSOut {
     nointerpolation uint3 rgba : RGBA;
     nointerpolation uint3 zz : ZZZ;
     nointerpolation uint3 fog : FOG;
+#ifdef ORDERED
+    nointerpolation uint batch : BATCH;
+#endif
 };
 
 VSOut vs_main(uint id : SV_VertexID) {
     VSOut o;
-    uint k = id % 3, at = (f_first + id - k) * 32;
+#ifdef ORDERED
+    uint first = asuint(vs_scale.w);
+#else
+    uint first = f_first;
+#endif
+    uint k = id % 3, at = (first + id - k) * 32;
     uint4 a0 = Verts.Load4(at), a1 = Verts.Load4(at + 16), b0 = Verts.Load4(at + 32), b1 = Verts.Load4(at + 48), c0 = Verts.Load4(at + 64), c1 = Verts.Load4(at + 80);
     o.p01 = asfloat(uint4(a0.xy, b0.xy));
     o.p2i = float3(asfloat(c0.xy), asfloat((a1.w >> 16) | (b1.w & 0xFFFF0000u)));
@@ -75,7 +122,14 @@ VSOut vs_main(uint id : SV_VertexID) {
     float2 pos = k == 0 ? o.p01.xy : k == 1 ? o.p01.zw : o.p2i.xy;
     // a GS pixel centre is a whole number, Direct3D's is half a pixel further. At a larger scale a GS pixel is a block of the card's
     // pixels and the first of them stands at the GS pixel's place: what covered a GS pixel covers its whole block.
-    o.pos = float4((pos.x + vs_scale.z) * vs_scale.x - 1.0, 1.0 - (pos.y + vs_scale.z) * vs_scale.y, min(float(o.zz[k]) * (1.0 / 4294967296.0), vs_scale.w), 1.0);
+#ifdef ORDERED
+    float z = 0.0;  // the shader works the depth out itself
+    o.batch = c1.w >> 16;
+#else
+    uint zk = k == 0 ? a0.z : k == 1 ? b0.z : c0.z;
+    float z = min(float(zk) * (1.0 / 4294967296.0), vs_scale.w);
+#endif
+    o.pos = float4((pos.x + vs_scale.z) * vs_scale.x - 1.0, 1.0 - (pos.y + vs_scale.z) * vs_scale.y, z, 1.0);
     return o;
 }
 
@@ -105,7 +159,17 @@ precise float2 div_exact(float2 a, float b) {
     precise float2 o = q + left / b;
     return o;
 }
-Attr attributes(VSOut i, float2 p) {
+// how much of each corner a pixel has
+float3 weights(VSOut i, float2 p) {
+    float2 a = i.p01.xy, b = i.p01.zw, c = i.p2i.xy;
+    precise float e0 = (b.x - p.x) * (c.y - p.y) - (c.x - p.x) * (b.y - p.y);
+    precise float e1 = (c.x - p.x) * (a.y - p.y) - (a.x - p.x) * (c.y - p.y);
+    precise float w0 = e0 * i.p2i.z;
+    precise float w1 = e1 * i.p2i.z;
+    precise float w2 = 1.0 - w0 - w1;
+    return float3(w0, w1, w2);
+}
+Attr attributes(VSOut i, float2 p, float3 w) {
     Attr o;
     if (f_rect != 0) {
         // the first corner is (left, bottom), the second (right, top) of the two the sprite was given by
@@ -120,12 +184,7 @@ Attr attributes(VSOut i, float2 p) {
         o.fog = int(i.fog.x);
         return o;
     }
-    float2 a = i.p01.xy, b = i.p01.zw, c = i.p2i.xy;
-    precise float e0 = (b.x - p.x) * (c.y - p.y) - (c.x - p.x) * (b.y - p.y);
-    precise float e1 = (c.x - p.x) * (a.y - p.y) - (a.x - p.x) * (c.y - p.y);
-    precise float w0 = e0 * i.p2i.z;
-    precise float w1 = e1 * i.p2i.z;
-    precise float w2 = 1.0 - w0 - w1;
+    float w0 = w.x, w1 = w.y, w2 = w.z;
     precise float3 stq = i.st0 * w0 + i.st1 * w1 + i.st2 * w2;
     float4 ca = float4(bytes(i.rgba.x)), cb = float4(bytes(i.rgba.y)), cc = float4(bytes(i.rgba.z));
     precise float4 col = ca + (cb - ca) * w1 + (cc - ca) * w2;
@@ -137,10 +196,57 @@ Attr attributes(VSOut i, float2 p) {
     return o;
 }
 
+// The depth at a pixel as the whole number the GS keeps: z0 + (z1 - z0) * w1 + (z2 - z0) * w2 with the fraction cut off, as raster.cpp has it in
+// doubles. The differences go in as two halves of 16 bits, every product with its rounding error.
+uint depth_at(VSOut i, float3 w) {
+    uint z0 = i.zz.x;
+    if (f_rect != 0 || (i.zz.y == z0 && i.zz.z == z0)) return z0;
+    bool2 below = bool2(i.zz.y < z0, i.zz.z < z0);
+    uint2 d = uint2(below.x ? z0 - i.zz.y : i.zz.y - z0, below.y ? z0 - i.zz.z : i.zz.z - z0);
+    float2 sign = float2(below.x ? -1.0 : 1.0, below.y ? -1.0 : 1.0);
+    float4 v = float4(float2(d >> 16) * sign, float2(d & 0xFFFF) * sign), ww = w.yzyz;
+    precise float4 pr = v * ww;
+    precise float4 c = ww * 4097.0;
+    precise float4 wh = c - (c - ww);
+    precise float4 wl = ww - wh;
+    float4 vh = trunc(v / 256.0) * 256.0, vl = v - vh;
+    precise float4 er = ((vh * wh - pr) + vh * wl + vl * wh) + vl * wl;
+    const float4 up = float4(65536.0, 65536.0, 1.0, 1.0);
+    precise float4 pu = pr * up;
+    precise float4 eu = er * up;
+    precise float4 whole = trunc(pu);  // (not floor: what is left must be exact, and 1 - a very little is not)
+    precise float4 rest = pu - whole;
+    // the eight small parts added up without loss: the rounding errors of the sum are kept beside it
+    float t[8] = {rest.x, rest.y, rest.z, rest.w, eu.x, eu.y, eu.z, eu.w};
+    precise float total = t[0];
+    precise float lost = 0.0;
+    [unroll] for (int k = 1; k < 8; ++k) {
+        precise float sum2 = total + t[k];
+        precise float part = sum2 - total;
+        precise float err = (total - (sum2 - part)) + (t[k] - part);
+        lost = lost + err;
+        total = sum2;
+    }
+    float below1 = floor(total);
+    precise float left = (total - below1) + lost;
+    left = left + 1.0 / 1073741824.0;  // where a double beside a 24-bit depth rounds up to the whole number
+    float4 high = floor(whole / 65536.0);
+    int4 lo = int4(whole - high * 65536.0), hi = int4(high);
+    uint sum = (uint(hi.x + hi.y + hi.z + hi.w) << 16) + uint(lo.x + lo.y + lo.z + lo.w);
+    uint z = z0 + sum + uint(int(below1) + int(floor(left)));
+    // a hair outside the corners' range must not go round past 0 or the top
+    float about = float(z0) + float(d.x) * sign.x * w.y + float(d.y) * sign.y * w.z;
+    if (about < 65536.0 && z > 0x80000000u) z = 0;
+    else if (about > 4294900000.0 && z < 0x80000000u) z = 0xFFFFFFFFu;
+    return z;
+}
+
 struct PSOut {
     float4 c0 : SV_Target0;
     float4 c1 : SV_Target1;
+#ifndef CARDS_DEPTH
     float depth : SV_Depth;
+#endif
 };
 
 int wrap_coord(int v, int size, uint mode, int lo, int hi) {
@@ -163,6 +269,20 @@ uint4 texel(int2 p, int level) {
     p.y = wrap_coord(p.y, 1 << th, f_wmt, f_region.z >> level, f_region.w >> level);
     p = p * f_texscale + sub;
     bool aem = (f_flags & 512) != 0;
+#ifdef ORDERED
+    if (f_texkind == 0) {
+        int w = f_texw >> level, h = f_texh >> level;
+        if (p.x < 0 || p.y < 0 || p.x >= w || p.y >= h) return uint4(0, 0, 0, 0);
+        uint at = f_heap;
+        if (level > 0) {
+            // the levels before it: size * (1 + 1/4 + ...) = (size - size / 4^level) * 4 / 3, a whole number (only 2^n by 2^m textures have levels)
+            uint size = uint(f_texw) * uint(f_texh);
+            at += (size - (size >> (2 * level))) * 0xAAAAAAABu * 4;
+        }
+        uint v = Heap.Load((at + uint(p.y) * uint(w) + uint(p.x)) * 4);
+        return uint4(v & 255, (v >> 8) & 255, (v >> 16) & 255, v >> 24);
+    }
+#else
     if (f_texkind >= 4) {
         // a depth buffer read as a texture: its number, byte by byte
         uint z = uint(min(Tex.Load(int3(p, 0)).r * 4294967296.0, 4294967040.0));
@@ -170,6 +290,7 @@ uint4 texel(int2 p, int level) {
         if (f_texkind == 5) zc.a = (aem && (z & 0xFFFFFF) == 0) ? 0 : f_ta0;
         return zc;
     }
+#endif
     uint4 c = uint4(Tex.Load(int3(p, level)) * 255.0 + 0.5);
     if (f_texkind == 2) c.a = (aem && c.r == 0 && c.g == 0 && c.b == 0) ? 0 : f_ta0;
     else if (f_texkind == 3) c.a = c.a >= 128 ? f_ta1 : ((aem && c.r == 0 && c.g == 0 && c.b == 0) ? 0 : f_ta0);
@@ -265,11 +386,11 @@ uint4 sample_tex(float2 uv, float q) {
 
 // The pixel before the blend: texture, fog, the alpha test (a pixel that is not to be drawn in this pass is discarded). passed: the test's
 // answer, for the passes that draw either way.
-int4 shade(VSOut i, out int2 gp, out bool passed) {
+int4 shade(VSOut i, float2 at_px, float3 w, out int2 gp, out bool passed) {
     int2 ip = int2(i.pos.xy);
     gp = ip;  // the GS pixel
     passed = true;
-    Attr at = attributes(i, f_scale > 1 ? float2(ip) / float(f_scale) : float2(ip));
+    Attr at = attributes(i, at_px, w);
     float q = at.stq.z != 0.0 ? at.stq.z : 1.0;
     float2 uv = div_exact(at.stq.xy, q);
     if (f_scale > 1) {
@@ -342,7 +463,7 @@ uint blend_exact(int4 c, uint4 drawu, int2 gp, uint m) {
     if (f_framekind == 2) {
         // at a larger scale a 16-bit buffer keeps all eight bits on the card (no dither pattern in blocks, no banding); memory gets five
         if (f_scale == 1) {
-            if (f_flags & 32) rgb = clamp(rgb + f_dimx[gp.y & 3][gp.x & 3], 0, 255);
+            if (f_flags & 32) rgb = clamp(rgb + dither_of(gp), 0, 255);
             rgb &= 0xF8;
         }
         oa &= 128;
@@ -352,49 +473,61 @@ uint blend_exact(int4 c, uint4 drawu, int2 gp, uint m) {
     return (src & ~m) | (old & m);
 }
 
-#ifdef WITH_ROV
-// Every blend that reads the buffer, where the card can order the pixel shaders that touch one pixel (rasterizer ordered views): the shader
-// reads the buffer, does the GS's sum and writes it back, primitive after primitive, however they lie over each other. The depth test comes
-// before the shader (a pixel that fails it must not write), so what a draw puts in the depth buffer is the depth as the card walks it.
+#ifdef ORDERED
+// Where the card can order the pixel shaders that touch one pixel (rasterizer ordered views), everything is done here: the shader reads the
+// colour and the depth buffer, tests, blends and writes them back, primitive after primitive, however they lie over each other. Both buffers
+// are 32-bit whole numbers.
 RasterizerOrderedTexture2D<uint> Rov : register(u0);
-[earlydepthstencil]
-void ps_rov(VSOut i) {
+RasterizerOrderedTexture2D<uint> RovZ : register(u1);
+void ps_ordered(VSOut i) {
+    load_batch(i.batch);
+    int2 ip = int2(i.pos.xy);
+    float2 at_px = f_scale > 1 ? float2(ip) / float(f_scale) : float2(ip);
+    float3 w = f_rect != 0 ? float3(1, 0, 0) : weights(i, at_px);
+    uint z = 0, old = 0;
+    bool z_used = f_ztst >= 2 || f_zwrite != 0;
+    if (z_used) z = min(depth_at(i, w), f_zformat == 1 ? 0xFFFFFFu : f_zformat == 2 ? 0xFFFFu : 0xFFFFFFFFu);
+#ifdef TEST_FIRST
+    if (z_used) {
+        old = RovZ[ip];
+        uint was = f_zformat == 1 ? old & 0xFFFFFF : old;
+        if (f_ztst == 2 ? z < was : f_ztst == 3 ? z <= was : false) discard;
+    }
+#endif
     int2 gp;
     bool passed;
-    int4 c = shade(i, gp, passed);
-    uint m = f_fbmask;
-    if (f_pass == 3 && !passed) m |= 0xFF000000u;  // the alpha test's RGB_ONLY
-    int2 ip = int2(i.pos.xy);
-    uint v = Rov[ip];
-    Rov[ip] = blend_exact(c, uint4(v & 255, (v >> 8) & 255, (v >> 16) & 255, v >> 24), gp, m);
-}
-
-// The same where a pixel that fails the alpha or the destination test must leave the depth alone: the depth test and the depth's write are
-// done here too, on a copy of the depth buffer that goes back when the batch is drawn.
-RasterizerOrderedTexture2D<float> RovZ : register(u1);
-void ps_rov_depth(VSOut i) {
-    int2 gp;
-    bool passed;
-    int4 c = shade(i, gp, passed);
-    int2 ip = int2(i.pos.xy);
-    float z = min(floor(i.pos.z * 4294967296.0), f_zmax) / 4294967296.0;
-    float old = RovZ[ip];
-    if (f_ztst == 2 ? z < old : f_ztst == 3 ? z <= old : false) discard;
-    uint v = Rov[ip];
+    int4 c = shade(i, at_px, w, gp, passed);
+    if (!passed && f_afail == 0) discard;
+#ifndef TEST_FIRST
+    if (z_used) {
+        old = RovZ[ip];
+        uint was = f_zformat == 1 ? old & 0xFFFFFF : old;
+        if (f_ztst == 2 ? z < was : f_ztst == 3 ? z <= was : false) discard;
+    }
+#endif
     uint m = f_fbmask;
     if (!passed && f_afail == 3) m |= 0xFF000000u;
-    uint o = blend_exact(c, uint4(v & 255, (v >> 8) & 255, (v >> 16) & 255, v >> 24), gp, m);
-    if (passed || (f_afail & 1) != 0) Rov[ip] = o;               // FB_ONLY, RGB_ONLY
-    if (f_zwrite != 0 && (passed || f_afail == 2)) RovZ[ip] = z;  // ZB_ONLY
+    if (m != 0xFFFFFFFFu || (f_flags & 128) != 0) {
+        uint v = Rov[ip];
+        uint o = blend_exact(c, uint4(v & 255, (v >> 8) & 255, (v >> 16) & 255, v >> 24), gp, m);
+        if (passed || (f_afail & 1) != 0) Rov[ip] = o;                                                              // FB_ONLY, RGB_ONLY
+    }
+    if (f_zwrite != 0 && (passed || f_afail == 2)) RovZ[ip] = f_zformat == 1 ? (old & 0xFF000000u) | z : z;  // ZB_ONLY
 }
 #endif
 
+#ifndef ORDERED
 PSOut ps_main(VSOut i) {
     PSOut o;
     int2 ip = int2(i.pos.xy);
     int2 gp;
     bool passed;
-    int4 c = shade(i, gp, passed);
+    float2 at_px = f_scale > 1 ? float2(ip) / float(f_scale) : float2(ip);
+    float3 w = f_rect != 0 ? float3(1, 0, 0) : weights(i, at_px);
+#ifndef CARDS_DEPTH  // set for AMD's cards: their driver (32.0.13018) loses the depth of some draws, all of it, when the shader puts one out
+    float depth = float(min(depth_at(i, w), uint(f_zmax))) / 4294967296.0;
+#endif
+    int4 c = shade(i, at_px, w, gp, passed);
     int factor = f_csel == 0 ? c.a : int(f_fix);
     if ((f_flags & 8192) != 0 && factor > 128) discard;
     if ((f_flags & 16384) != 0 && factor <= 128) discard;
@@ -410,8 +543,9 @@ PSOut ps_main(VSOut i) {
         uint v = blend_exact(c, uint4(Dst.Load(int3(ip, 0)) * 255.0 + 0.5), gp, f_fbmask);
         o.c0 = float4(float(v & 255), float((v >> 8) & 255), float((v >> 16) & 255), float(v >> 24)) / 255.0;
         o.c1 = float4(0, 0, 0, 0);
-        float zs = min(floor(i.pos.z * 4294967296.0), f_zmax);
-        o.depth = zs / 4294967296.0;
+#ifndef CARDS_DEPTH
+        o.depth = depth;
+#endif
         return o;
     }
     int oa = c.a & 255;
@@ -419,7 +553,7 @@ PSOut ps_main(VSOut i) {
     if (f_framekind == 2) {
         // at a larger scale a 16-bit buffer keeps all eight bits on the card (no dither pattern in blocks, no banding); memory gets five
         if (f_scale == 1) {
-            if (f_flags & 32) rgb = clamp(rgb + f_dimx[gp.y & 3][gp.x & 3], 0, 255);
+            if (f_flags & 32) rgb = clamp(rgb + dither_of(gp), 0, 255);
             rgb &= 0xF8;
         }
         oa &= 128;
@@ -432,8 +566,9 @@ PSOut ps_main(VSOut i) {
         float g = float(factor - 128) / 128.0;
         o.c1 = float4(g, g, g, g);
     }
-    float z = min(floor(i.pos.z * 4294967296.0), f_zmax);
-    o.depth = z / 4294967296.0;
+#ifndef CARDS_DEPTH
+    o.depth = depth;
+#endif
     return o;
 }
 
@@ -481,6 +616,7 @@ QuadOut vs_quad(uint id : SV_VertexID) {
 Texture2D<float> DepthTex : register(t0);
 Texture2D<uint> UintTex : register(t0);
 SamplerState LinearSampler : register(s0);
+Texture2D<uint2> Lut : register(t1);
 
 // depth of a target as the whole number the GS keeps
 // q_uv.x: the card's pixels to a GS pixel in the depth target; the output is one to one
@@ -488,6 +624,20 @@ uint ps_depth_out(QuadOut i) : SV_Target0 {
     int sc = max(int(q_uv.x), 1);
     float d = DepthTex.Load(int3(int2(i.pos.xy) * sc + sc / 2, 0));
     return uint(min(d * 4294967296.0, 4294967040.0));
+}
+
+// The same for a depth buffer of the ordered path, which is a 32-bit whole number in a colour buffer's format.
+float4 ps_point_down(QuadOut i) : SV_Target0 {
+    int sc = max(int(q_uv.x), 1);
+    return Tex.Load(int3(int2(i.pos.xy) * sc + sc / 2, 0));
+}
+float4 ps_number_as_colour(QuadOut i) : SV_Target0 {  // ps_depth_as_colour for it
+    int sc = max(int(q_uv.z), 1), from = max(int(q_uv.w), 1);
+    int2 cp = int2(i.pos.xy);
+    int2 p = cp / sc;
+    uint2 at = Lut.Load(int3(p.x & 63, p.y & 31, 0));
+    int2 sub = from == sc ? cp - p * sc : int2(from / 2, from / 2);
+    return Tex.Load(int3((int2(q_uv.xy) + int2(at)) * from + sub, 0));
 }
 
 // and back: a whole number from graphics memory into a depth target
@@ -510,7 +660,6 @@ float4 ps_overlay(QuadOut i) : SV_Target0 {
 
 // A page of a depth buffer as the colours the same bytes are in a 32-bit colour buffer (the two layouts order a page's blocks differently).
 // Lut: for a pixel of the colour page, the pixel of the depth page at the same bytes. q_uv.xy: the depth page's corner.
-Texture2D<uint2> Lut : register(t1);
 float4 ps_depth_as_colour(QuadOut i) : SV_Target0 {
     int sc = max(int(q_uv.z), 1), from = max(int(q_uv.w), 1);  // the card's pixels to a GS pixel in the colour buffer and in the depth buffer
     int2 cp = int2(i.pos.xy);
@@ -533,3 +682,4 @@ float4 ps_down(QuadOut i) : SV_Target0 {
 float4 ps_up(QuadOut i) : SV_Target0 {
     return Tex.Load(int3(int2(i.uv), 0));
 }
+#endif
