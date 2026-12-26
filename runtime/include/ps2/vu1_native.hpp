@@ -14,6 +14,8 @@
 //   <name>             that module on              -<name> | <name>=0  that module off
 //   <name>=verify      the handler runs on a copy, then the program itself runs, and data memory, `tpc` and the registers the module
 //                      names are compared (differences are counted and the first ones logged)
+//   <name>=strict      the same, and before the program runs every register the module does not name is overwritten: what the module
+//                      says lives across a resume is then all there is
 //   <name>=shadow      as verify, but the handler's packets are the ones that go out and the program's are dropped: the picture is
 //                      the handler's while the timing of the run stays the program's (to compare pictures with the module off)
 //   <name>=<mode>      any other word is the module's own (see the module), e.g. `=shader`
@@ -43,7 +45,8 @@ struct Module {
     bool (*run)(Call &);
     bool on_by_default;
     std::uint32_t vf_checked;  // verify: the VF registers that must come out equal (bit n = vf n); data memory and tpc always are
-    const char *live = nullptr;  // verify: single lanes and integer registers that must come out equal too, as "vf2.xyz vf6.z vi3"
+    const char *live = nullptr;  // verify: single lanes and integer registers that must come out equal too, as "vf2.xyz vf6.z vi3";
+                                // after "@2BF8" only where the program stops there
 };
 
 struct Register {

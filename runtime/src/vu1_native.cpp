@@ -16,13 +16,32 @@ namespace {
 
 struct Entry {
     Module module;
-    bool on = false, verify = false, shadow = false, present = false;
+    bool on = false, verify = false, shadow = false, strict = false, present = false;
     std::string mode;
-    std::uint32_t lanes[32] = {};  // verify: the lanes of each VF register to compare (bit n = lane n), from Module::vf_checked and ::live
-    std::uint32_t integers = 0;    // and the integer registers
+    // verify: what must come out equal, from Module::vf_checked and ::live. The first set counts wherever the program stops, the others
+    // (for one place each) on top of it.
+    struct Live {
+        std::uint32_t pc = ~0u;
+        std::uint32_t lanes[32] = {};  // of each VF register (bit n = lane n)
+        std::uint32_t integers = 0;
+    };
+    std::vector<Live> live;
+    std::uint32_t lanes(std::uint32_t pc, unsigned reg) const {
+        std::uint32_t bits = live[0].lanes[reg];
+        for (const Live &l : live)
+            if (l.pc == pc) bits |= l.lanes[reg];
+        return bits;
+    }
+    std::uint32_t integers(std::uint32_t pc) const {
+        std::uint32_t bits = live[0].integers;
+        for (const Live &l : live)
+            if (l.pc == pc) bits |= l.integers;
+        return bits;
+    }
     // verify and shadow, where one of the two sides sends nothing: the time of the handler (verify) and of the program (shadow) alone
     unsigned long long native_ticks = 0, program_ticks = 0;
     unsigned long long calls = 0, handled = 0, refused = 0, compared = 0, differed = 0;
+    std::map<std::uint32_t, unsigned long long> compared_at;  // by the place the program was started at
 };
 
 std::vector<Entry> &entries() {
@@ -43,7 +62,7 @@ bool g_program_dry = false;  // shadow: the handler's packets went out, the prog
 Entry *g_pending = nullptr;
 Vu0Regs g_before, g_native;
 std::vector<std::uint8_t> g_before_mem, g_native_mem;
-std::uint32_t g_pending_pc = 0;
+std::uint32_t g_pending_pc = 0, g_pending_top = 0;
 
 unsigned long long g_program_start = 0, g_kick_ticks = 0;
 unsigned long long ticks() {
@@ -70,9 +89,10 @@ std::uint64_t fnv(const std::uint8_t *p, std::size_t n) {
 void report() {
     for (const Entry &e : entries()) {
         if (!e.on && !e.calls) continue;
-        std::fprintf(stderr, "[vu1-native] %s%s%s: %llu calls, %llu handled, %llu refused", e.module.name, e.verify ? " (verify)" : "", e.mode.empty() ? "" : (" (" + e.mode + ")").c_str(),
+        std::fprintf(stderr, "[vu1-native] %s%s%s: %llu calls, %llu handled, %llu refused", e.module.name, e.strict ? " (strict)" : e.verify ? " (verify)" : "", e.mode.empty() ? "" : (" (" + e.mode + ")").c_str(),
                      e.calls, e.handled, e.refused);
         if (e.verify) std::fprintf(stderr, ", %llu compared, %llu differed", e.compared, e.differed);
+        for (const auto &[pc, count] : e.compared_at) std::fprintf(stderr, " %s%04X: %llu%s", pc == e.compared_at.begin()->first ? "(" : "", pc, count, pc == e.compared_at.rbegin()->first ? ")" : ",");
         if (!e.shadow && e.handled) std::fprintf(stderr, ", the handler %.0f ticks a call without its kicks", static_cast<double>(e.native_ticks) / static_cast<double>(e.handled));
         if (e.shadow && e.compared) std::fprintf(stderr, ", the program %.0f ticks a call", static_cast<double>(e.program_ticks) / static_cast<double>(e.compared));
         std::fprintf(stderr, "\n");
@@ -112,7 +132,8 @@ void setup() {
             } else {
                 e.on = true;
                 e.shadow = mode == "shadow";
-                e.verify = mode == "verify" || e.shadow;
+                e.strict = mode == "strict";
+                e.verify = mode == "verify" || e.shadow || e.strict;
                 e.mode = e.verify || mode == "1" || mode == "on" ? "" : mode;
             }
         }
@@ -134,20 +155,28 @@ void setup() {
 Register::Register(const Module &module) {
     Entry e;
     e.module = module;
-    for (unsigned i = 0; i < 32; ++i) e.lanes[i] = module.vf_checked >> i & 1u ? 15u : 0u;
+    e.live.emplace_back();
+    for (unsigned i = 0; i < 32; ++i) e.live[0].lanes[i] = module.vf_checked >> i & 1u ? 15u : 0u;
     for (const char *p = module.live; p && *p;) {
         while (*p == ' ') ++p;
+        char *end = nullptr;
+        if (p[0] == '@') {
+            e.live.emplace_back();
+            e.live.back().pc = static_cast<std::uint32_t>(std::strtoul(p + 1, &end, 16));
+            p = end;
+            continue;
+        }
         if (p[0] != 'v') break;
         const bool vector = p[1] == 'f';
-        char *end = nullptr;
         const unsigned long n = std::strtoul(p + 2, &end, 10) & 31u;
         p = end;
+        Entry::Live &to = e.live.back();
         if (!vector) {
-            e.integers |= 1u << n;
+            to.integers |= 1u << n;
         } else if (*p == '.') {
-            for (++p; *p && *p != ' '; ++p) e.lanes[n] |= 1u << (*p == 'w' ? 3 : *p - 'x');
+            for (++p; *p && *p != ' '; ++p) to.lanes[n] |= 1u << (*p == 'w' ? 3 : *p - 'x');
         } else {
-            e.lanes[n] = 15u;
+            to.lanes[n] = 15u;
         }
     }
     entries().push_back(e);
@@ -202,6 +231,16 @@ bool verifying() { return g_pending != nullptr; }
 bool program_dry() { return g_program_dry; }
 
 namespace {
+void write_state(const std::string &name, const Vu0Regs &r, const std::uint8_t *mem, const std::uint32_t (&tail)[3]) {
+    std::FILE *const f = std::fopen(name.c_str(), "wb");
+    if (!f) return;
+    std::fwrite(mem, 1, kQwords * 16, f);
+    std::fwrite(r.vf, 1, sizeof r.vf, f);
+    std::fwrite(r.vi, 1, sizeof r.vi, f);
+    std::fwrite(tail, 1, sizeof tail, f);
+    std::fclose(f);
+}
+
 void dump(const Vu0Regs &r, const std::uint8_t *mem, const std::uint8_t *code, std::uint32_t pc, std::uint32_t top, std::uint32_t itop) {
     static std::map<std::pair<std::uint64_t, std::uint32_t>, unsigned> seen;
     const std::uint64_t key = fnv(code + 0x1580, 64);
@@ -209,14 +248,8 @@ void dump(const Vu0Regs &r, const std::uint8_t *mem, const std::uint8_t *code, s
     if (n >= g_dump_n) return;
     char name[64];
     std::snprintf(name, sizeof name, "/%016llX_%04X_%u.bin", static_cast<unsigned long long>(key), pc, n++);
-    if (std::FILE *f = std::fopen((g_dump + name).c_str(), "wb")) {
-        std::fwrite(mem, 1, kQwords * 16, f);
-        std::fwrite(r.vf, 1, sizeof r.vf, f);
-        std::fwrite(r.vi, 1, sizeof r.vi, f);
-        const std::uint32_t tail[3] = {pc, top, itop};
-        std::fwrite(tail, 1, sizeof tail, f);
-        std::fclose(f);
-    }
+    const std::uint32_t tail[3] = {pc, top, itop};
+    write_state(g_dump + name, r, mem, tail);
 }
 }
 
@@ -255,12 +288,20 @@ bool dispatch(Vu0Regs &r, std::uint8_t *mem, const std::uint8_t *code, std::uint
             g_native = r;
             g_native_mem.assign(mem, mem + kQwords * 16);
             g_pending = &e;
-            g_pending_pc = pc;
+            g_pending_pc = pc, g_pending_top = top;
         } else {
             ++e.refused;
         }
         r = g_before;
         std::memcpy(mem, g_before_mem.data(), kQwords * 16);
+        if (e.strict && done) {
+            // what the module does not name as living across the resume is spoiled: if it mattered, the program goes wrong
+            for (unsigned i = 1; i < 32; ++i)
+                for (unsigned k = 0; k < 4; ++k)
+                    if (!(e.lanes(pc, i) >> k & 1u)) r.vf[i].w[k] = 0xC2F6E979u;
+            for (unsigned i = 1; i < 16; ++i)
+                if (!(e.integers(pc) >> i & 1u)) r.vi[i] = 0x1235u;
+        }
         g_program_start = ticks();
         return false;
     }
@@ -272,15 +313,15 @@ void compare(Vu0Regs &r, std::uint8_t *mem) {
     e.program_ticks += ticks() - g_program_start;
     g_pending = nullptr;
     g_program_dry = false;
-    ++e.compared;
+    ++e.compared, ++e.compared_at[g_pending_pc];
     const bool same_mem = std::memcmp(mem, g_native_mem.data(), kQwords * 16) == 0;
     std::uint32_t vf = 0;
     for (unsigned i = 0; i < 32; ++i)
         for (unsigned k = 0; k < 4; ++k)
-            if ((e.lanes[i] >> k & 1u) && r.vf[i].w[k] != g_native.vf[i].w[k]) vf |= 1u << i;
+            if ((e.lanes(r.tpc, i) >> k & 1u) && r.vf[i].w[k] != g_native.vf[i].w[k]) vf |= 1u << i;
     std::uint32_t vi = 0;
     for (unsigned i = 0; i < 16; ++i)
-        if ((e.integers >> i & 1u) && r.vi[i] != g_native.vi[i]) vi |= 1u << i;
+        if ((e.integers(r.tpc) >> i & 1u) && r.vi[i] != g_native.vi[i]) vi |= 1u << i;
     if (same_mem && !vf && !vi && r.tpc == g_native.tpc) return;
     if (++e.differed > 8) return;
     std::fprintf(stderr, "[vu1-native] %s differs from the program started at 0x%04X: tpc 0x%04X (program) 0x%04X (native), vf mask %08X, vi mask %04X", e.module.name, g_pending_pc, r.tpc, g_native.tpc, vf, vi);
@@ -295,6 +336,12 @@ void compare(Vu0Regs &r, std::uint8_t *mem) {
             std::fprintf(stderr, "\n    qword 0x%03X: program %08X %08X %08X %08X, native %08X %08X %08X %08X", q, a[0], a[1], a[2], a[3], b[0], b[1], b[2], b[3]);
         }
         std::fprintf(stderr, "\n    %u quadwords of data memory differ", total);
+        if (!g_dump.empty()) {
+            const std::string name = g_dump + "/differs_" + e.module.name + "_" + std::to_string(e.differed);
+            const std::uint32_t tail[3] = {g_pending_pc, g_pending_top, 0};
+            write_state(name + ".bin", g_before, g_before_mem.data(), tail);
+            write_state(name + "_program.bin", r, mem, tail);
+        }
     }
     std::fprintf(stderr, "\n");
 }
