@@ -269,7 +269,7 @@ bool open_device() {
             d.OutputWindow = g_hwnd;
             d.SampleDesc.Count = 1;
             d.Windowed = TRUE;
-            d.SwapEffect = DXGI_SWAP_EFFECT_DISCARD;
+            d.SwapEffect = static_cast<DXGI_SWAP_EFFECT>(4);  // DXGI_SWAP_EFFECT_FLIP_DISCARD: the old copying kind showed nothing in this window
             if (FAILED(factory->CreateSwapChain(g_dev, &d, &g_swap))) std::fprintf(stderr, "[native] no swap chain for the window\n");
             else factory->MakeWindowAssociation(g_hwnd, DXGI_MWA_NO_ALT_ENTER);
         }
@@ -2213,8 +2213,12 @@ void present() {
     if (!g_swap || !g_back) return;
     Timed timed(kTimePresent);
     const Shown s = shown();
-    const float clear[4] = {0, 0, 0, 1};
+    static const bool test = !os::env("PS2_NATIVE_PRESENT_TEST").empty();  // a magenta window where the picture does not reach, and what is shown, once
+    const float clear[4] = {test ? 1.0f : 0.0f, 0, test ? 1.0f : 0.0f, 1};
     g_ctx->ClearRenderTargetView(g_back, clear);
+    if (test && g_presented == 100)
+        std::fprintf(stderr, "[native] present: ok %d fb %X bw %u psm %02X at %u,%u %ux%u halved %d window %ux%u target %p\n", s.ok, s.fbp, s.fbw, s.psm, s.dbx, s.dby, s.w, s.h, s.halved, g_win_w,
+                     g_win_h, static_cast<void *>(find_target(false, s.fbp, s.fbw, color_layout(s.psm))));
     if (s.ok) {
         ID3D11ShaderResourceView *srv = nullptr;
         float u0 = 0, v0 = 0, u1 = 0, v1 = 0;
@@ -2259,7 +2263,13 @@ void present() {
                            {0, 0, static_cast<float>(g_overlay_w), static_cast<float>(g_overlay_h)}};
         quad_pass(g_back, nullptr, g_win_w, g_win_h, g_ps_overlay, g_overlay_srv, qc, g_blend_over, g_ds_off);
     }
-    g_swap->Present(0, 0);
+    const HRESULT hr = g_swap->Present(0, 0);
+    if (FAILED(hr) || (test && g_presented == 100)) {
+        static int said = 0;
+        RECT rc{};
+        GetClientRect(g_hwnd, &rc);
+        if (said++ < 4) std::fprintf(stderr, "[native] Present gave %08lX (device %08lX), window client %ldx%ld, visible %d\n", static_cast<unsigned long>(hr), static_cast<unsigned long>(g_dev->GetDeviceRemovedReason()), rc.right, rc.bottom, IsWindowVisible(g_hwnd));
+    }
     ++g_presented;
 }
 
