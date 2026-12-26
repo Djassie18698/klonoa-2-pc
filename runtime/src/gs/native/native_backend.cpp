@@ -63,6 +63,10 @@ struct Options {
     // PS2_NATIVE_ROV=0: blends that read the buffer are not done in the shader in primitive order (rasterizer ordered views), but with the
     // card's own blending, which rounds where the GS cuts off and takes some batches all at once. That is also what a card without them gets.
     bool rov = true;
+    // PS2_NATIVE_MERGE: what the display's first read circuit adds to the second's picture. 0: nothing. 1: another picture is laid over it
+    // as PMODE says. 2: also the same picture moved by a pixel and a line, half and half: the game's filter against the flicker of a
+    // television's interlaced lines, which it turns on when its options set the screen to 480i. In a window that is only a blur.
+    int merge = 1;
     bool over3 = true;       // PS2_NATIVE_OVER3=0: a blend factor over 1 is done from a copy of the buffer, not in three steps on the card
     bool pages = true;       // PS2_NATIVE_PAGES=0: a row another buffer takes a part of is written back whole, not kept page by page
     bool stats = false;      // PS2_NATIVE_STATS=1: the counters every 600 frames and at the end
@@ -86,6 +90,7 @@ void read_options() {
     g_opt.moves = flag("PS2_NATIVE_MOVES", true);
     g_opt.shuffle = flag("PS2_NATIVE_SHUFFLE", true);
     g_opt.pages = flag("PS2_NATIVE_PAGES", true);
+    if (const std::string v = os::env("PS2_NATIVE_MERGE"); !v.empty()) g_opt.merge = std::atoi(v.c_str());
     g_opt.rov = flag("PS2_NATIVE_ROV", true);
     g_opt.over3 = flag("PS2_NATIVE_OVER3", true);
     g_opt.overlap = flag("PS2_NATIVE_OVERLAP", false);
@@ -443,7 +448,7 @@ bool open_device() {
 
 // a helper pass: a rectangle with one of the small pixel shaders. Leaves nothing bound that a batch relies on.
 void quad_pass(ID3D11RenderTargetView *rtv, ID3D11DepthStencilView *dsv, u32 tw, u32 th, ID3D11PixelShader *ps, ID3D11ShaderResourceView *srv, const QuadConst &qc, ID3D11BlendState *blend,
-               ID3D11DepthStencilState *ds, ID3D11ShaderResourceView *srv1 = nullptr, const PsConst *pc = nullptr) {
+               ID3D11DepthStencilState *ds, ID3D11ShaderResourceView *srv1 = nullptr, const PsConst *pc = nullptr, float factor = 1.0f) {
     g_bound.valid = false;
     uav_overlap(false);
     ID3D11ShaderResourceView *none[2] = {nullptr, nullptr};
@@ -452,7 +457,8 @@ void quad_pass(ID3D11RenderTargetView *rtv, ID3D11DepthStencilView *dsv, u32 tw,
     const D3D11_VIEWPORT vp{0, 0, static_cast<float>(tw), static_cast<float>(th), 0, 1};
     g_ctx->RSSetViewports(1, &vp);
     g_ctx->RSSetState(g_rs_plain);
-    g_ctx->OMSetBlendState(blend, nullptr, 0xFFFFFFFF);
+    const float factors[4] = {factor, factor, factor, factor};
+    g_ctx->OMSetBlendState(blend, factors, 0xFFFFFFFF);
     g_ctx->OMSetDepthStencilState(ds, 0);
     D3D11_MAPPED_SUBRESOURCE m{};
     if (SUCCEEDED(g_ctx->Map(g_cb_quad, 0, D3D11_MAP_WRITE_DISCARD, 0, &m))) {
@@ -2870,7 +2876,29 @@ struct Shown {
     bool ok = false;
     u32 fbp = 0, fbw = 0, psm = 0, dbx = 0, dby = 0, w = 0, h = 0;
     bool halved = false;
+    s32 x = 0, y = 0;  // circuit 1: where its rectangle starts in the picture
+    u32 alpha = 0;     // and how much of it is seen, of 255 (0: not at all)
 };
+// The first read circuit as PMODE (both on, MMOD: the fixed ALP, SLBG clear: over circuit 2) lays it over the second.
+Shown shown_over() {
+    Shown o;
+    const PrivRegs &r = g_regs;
+    if (!g_opt.merge || !g_have_regs || (r.pmode & 3u) != 3u || !(r.pmode & 0x20u) || (r.pmode & 0x80u) || (r.dispfb1 == r.dispfb2 && r.display1 == r.display2)) return o;
+    const u32 magh1 = (static_cast<u32>(r.display1 >> 23) & 0xFu) + 1, magh2 = (static_cast<u32>(r.display2 >> 23) & 0xFu) + 1;
+    const u32 magv1 = (static_cast<u32>(r.display1 >> 27) & 3u) + 1, magv2 = (static_cast<u32>(r.display2 >> 27) & 3u) + 1;
+    if (magh1 != magh2 || magv1 != magv2) return o;  // (not seen in this game)
+    o.x = (static_cast<s32>(r.display1 & 0xFFFu) - static_cast<s32>(r.display2 & 0xFFFu)) / static_cast<s32>(magh2);
+    o.y = (static_cast<s32>((r.display1 >> 12) & 0x7FFu) - static_cast<s32>((r.display2 >> 12) & 0x7FFu)) / static_cast<s32>(magv2);
+    if (g_opt.merge < 2 && r.dispfb1 == r.dispfb2 && std::abs(o.x) <= 1 && std::abs(o.y) <= 1) return o;
+    const u64 fb = r.dispfb1;
+    o.fbp = (static_cast<u32>(fb) & 0x1FFu) * 32, o.fbw = static_cast<u32>(fb >> 9) & 0x3Fu, o.psm = static_cast<u32>(fb >> 15) & 0x1Fu;
+    o.dbx = static_cast<u32>(fb >> 32) & 0x7FFu, o.dby = static_cast<u32>(fb >> 43) & 0x7FFu;
+    o.w = ((static_cast<u32>(r.display1 >> 32) & 0xFFFu) + 1) / magh1, o.h = picture_lines(r.display1 & ~(0x7FFull << 12), r.smode2);
+    o.halved = (r.smode2 & 3u) == 3u;
+    o.alpha = static_cast<u32>(r.pmode >> 8) & 0xFFu;
+    o.ok = o.alpha && o.w && o.h && o.w <= 2048 && o.h <= 2048;
+    return o;
+}
 Shown shown() {
     Shown s;
     const PrivRegs &r = g_regs;
@@ -2888,11 +2916,8 @@ Shown shown() {
     return s;
 }
 
-// As gs.cpp's display(), from graphics memory. The second read circuit's rectangle over the first (DisplayOverlay) is not merged.
-bool picture(std::vector<u32> &rgba, u32 &width, u32 &height) {
-    flush_batch();
-    const Shown s = shown();
-    if (!s.ok) return false;
+// One read circuit's rectangle: from the card at its scale, or from graphics memory as gs.cpp's display() reads it.
+bool circuit_picture(const Shown &s, std::vector<u32> &rgba, u32 &width, u32 &height) {
     const u32 rows = s.halved ? (s.h + 1) / 2 : s.h;
     if (g_s > 1 && g_opt.direct && scale_for(s.fbp, s.fbw) > 1) {
         // at a larger scale: the buffer's own pixels, straight from the card
@@ -2938,6 +2963,42 @@ bool picture(std::vector<u32> &rgba, u32 &width, u32 &height) {
     return true;
 }
 
+bool picture(std::vector<u32> &rgba, u32 &width, u32 &height) {
+    flush_batch();
+    const Shown s = shown();
+    if (!s.ok || !circuit_picture(s, rgba, width, height)) return false;
+    const Shown o = shown_over();
+    static std::vector<u32> over;
+    u32 ow = 0, oh = 0;
+    if (!o.ok || !circuit_picture(o, over, ow, oh)) return true;
+    const s32 k = static_cast<s32>(height / s.h), ok = static_cast<s32>(oh / o.h);
+    const s32 x0 = std::max(o.x * k, 0), x1 = std::min((o.x + static_cast<s32>(o.w)) * k, static_cast<s32>(width));
+    const s32 y0 = std::max(o.y * k, 0), y1 = std::min((o.y + static_cast<s32>(o.h)) * k, static_cast<s32>(height));
+    for (s32 y = y0; y < y1; ++y) {
+        u32 *d = rgba.data() + static_cast<std::size_t>(y) * width;
+        const u32 *from = over.data() + static_cast<std::size_t>((y - o.y * k) * ok / k) * ow;
+        for (s32 x = x0; x < x1; ++x) {
+            const u32 a = from[(x - o.x * k) * ok / k], b = d[x];
+            u32 c = 0xFF000000u;
+            for (int sh = 0; sh < 24; sh += 8) c |= ((((a >> sh) & 0xFFu) * o.alpha + ((b >> sh) & 0xFFu) * (255u - o.alpha) + 127u) / 255u) << sh;
+            d[x] = c;
+        }
+    }
+    return true;
+}
+
+// Is a read circuit's rectangle on the card? Its rows are brought there; uv: the rectangle in the buffer's own pixels.
+ID3D11ShaderResourceView *circuit_on_card(const Shown &s, float (&uv)[4]) {
+    Target *t = g_opt.direct ? find_target(false, s.fbp, s.fbw, color_layout(s.psm)) : nullptr;
+    if (!t) return nullptr;
+    const u32 src_rows = s.halved ? (s.h + 1) / 2 : s.h;
+    const s32 rh = static_cast<s32>(t->row_height());
+    load_rows(*t, row_mask(static_cast<s32>(s.dby) / rh, static_cast<s32>(s.dby + src_rows - 1) / rh) & row_mask(0, static_cast<s32>(t->rows()) - 1));
+    const float k = static_cast<float>(t->s);
+    uv[0] = static_cast<float>(s.dbx) * k, uv[1] = static_cast<float>(s.dby) * k, uv[2] = uv[0] + static_cast<float>(s.w) * k, uv[3] = uv[1] + static_cast<float>(src_rows) * k;
+    return t->srv;
+}
+
 void present() {
     if (!g_swap || !g_back) return;
     Timed timed(kTimePresent);
@@ -2949,19 +3010,14 @@ void present() {
         std::fprintf(stderr, "[native] present: ok %d fb %X bw %u psm %02X at %u,%u %ux%u halved %d window %ux%u target %p\n", s.ok, s.fbp, s.fbw, s.psm, s.dbx, s.dby, s.w, s.h, s.halved, g_win_w,
                      g_win_h, static_cast<void *>(find_target(false, s.fbp, s.fbw, color_layout(s.psm))));
     if (s.ok) {
-        ID3D11ShaderResourceView *srv = nullptr;
-        float u0 = 0, v0 = 0, u1 = 0, v1 = 0;
-        const int layout = color_layout(s.psm);
-        Target *t = g_opt.direct ? find_target(false, s.fbp, s.fbw, layout) : nullptr;
-        const u32 src_rows = s.halved ? (s.h + 1) / 2 : s.h;
-        if (t) {
-            const s32 rh = static_cast<s32>(t->row_height());
-            const u64 rows = row_mask(static_cast<s32>(s.dby) / rh, static_cast<s32>(s.dby + src_rows - 1) / rh) & row_mask(0, static_cast<s32>(t->rows()) - 1);
-            load_rows(*t, rows);
-            srv = t->srv;
-            const float k = static_cast<float>(t->s);
-            u0 = static_cast<float>(s.dbx) * k, v0 = static_cast<float>(s.dby) * k, u1 = u0 + static_cast<float>(s.w) * k, v1 = v0 + static_cast<float>(src_rows) * k;
-        } else {
+        float uv[4] = {};
+        const Shown o = shown_over();
+        float ouv[4] = {};
+        ID3D11ShaderResourceView *over = o.ok ? circuit_on_card(o, ouv) : nullptr;
+        ID3D11ShaderResourceView *srv = !o.ok || over ? circuit_on_card(s, uv) : nullptr;
+        if (!srv) {
+            // (the two circuits are merged in it)
+            over = nullptr;
             static std::vector<u32> pixels;
             u32 w = 0, h = 0;
             if (picture(pixels, w, h)) {
@@ -2973,7 +3029,7 @@ void present() {
                 }
                 if (g_pic_tex) for_copy()->UpdateSubresource(g_pic_tex, 0, nullptr, pixels.data(), w * 4, 0);
                 srv = g_pic_srv;
-                u1 = static_cast<float>(w), v1 = static_cast<float>(h);
+                uv[0] = uv[1] = 0, uv[2] = static_cast<float>(w), uv[3] = static_cast<float>(h);
             }
         }
         if (srv) {
@@ -2983,8 +3039,20 @@ void present() {
             const float win = static_cast<float>(g_win_w) / static_cast<float>(std::max(g_win_h, 1u));
             if (win > aspect) sx = aspect / win;
             else sy = win / aspect;
-            const QuadConst qc{{-sx, sy, sx, -sy}, {u0, v0, u1, v1}};
+            const QuadConst qc{{-sx, sy, sx, -sy}, {uv[0], uv[1], uv[2], uv[3]}};
             quad_pass(g_back, nullptr, g_win_w, g_win_h, g_ps_show, srv, qc, g_blend_off, g_ds_off);
+            if (over) {
+                // circuit 1's rectangle over it, cut to the picture
+                const float x0 = static_cast<float>(std::max(o.x, 0)), y0 = static_cast<float>(std::max(o.y, 0));
+                const float x1 = static_cast<float>(std::min<s32>(o.x + static_cast<s32>(o.w), static_cast<s32>(s.w))), y1 = static_cast<float>(std::min<s32>(o.y + static_cast<s32>(o.h), static_cast<s32>(s.h)));
+                const float fx = 2.0f * sx / static_cast<float>(s.w), fy = 2.0f * sy / static_cast<float>(s.h);
+                const float ku = (ouv[2] - ouv[0]) / static_cast<float>(o.w), kv = (ouv[3] - ouv[1]) / static_cast<float>(o.h);
+                const QuadConst oc{{-sx + x0 * fx, sy - y0 * fy, -sx + x1 * fx, sy - y1 * fy},
+                                   {ouv[0] + (x0 - static_cast<float>(o.x)) * ku, ouv[1] + (y0 - static_cast<float>(o.y)) * kv, ouv[0] + (x1 - static_cast<float>(o.x)) * ku, ouv[1] + (y1 - static_cast<float>(o.y)) * kv}};
+                static ID3D11BlendState *mix = nullptr;
+                if (!mix) mix = make_blend(true, D3D11_BLEND_BLEND_FACTOR, D3D11_BLEND_INV_BLEND_FACTOR, D3D11_BLEND_OP_ADD, 7);
+                if (x0 < x1 && y0 < y1) quad_pass(g_back, nullptr, g_win_w, g_win_h, g_ps_show, over, oc, mix, g_ds_off, nullptr, nullptr, static_cast<float>(o.alpha) / 255.0f);
+            }
         }
     }
     if (g_overlay_srv) {
@@ -3053,7 +3121,7 @@ void print_stats(const char *when) {
                 if (said++ < 8)
                     std::fprintf(stderr, "[native]   read circuits: PMODE %04llX DISPFB1 %llX DISPFB2 %llX DISPLAY1 %llX DISPLAY2 %llX: %llu times%s\n", static_cast<unsigned long long>(k[0]), static_cast<unsigned long long>(k[1]),
                                  static_cast<unsigned long long>(k[2]), static_cast<unsigned long long>(k[3]), static_cast<unsigned long long>(k[4]), static_cast<unsigned long long>(n),
-                                 (k[0] & 3u) == 3u && (k[1] != k[2] || k[3] != k[4]) ? " (both on and not the same: only the second is shown)" : "");
+                                 (k[0] & 3u) == 3u && (k[1] != k[2] || k[3] != k[4]) ? " (both on and not the same: see PS2_NATIVE_MERGE)" : "");
         }
         {
             int said = 0;
