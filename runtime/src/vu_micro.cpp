@@ -105,7 +105,7 @@ void read_q(const Unit &u, vuops::FlagPipe &pipe, Vu0Regs &r, std::uint32_t pc, 
         // a pair the start cannot reach (after a jump through a register) is left to the cycle counter
         d.value = q_read_kind(u.code, u.code_mask, reach.pcs, u.start, pc);
     }
-    if (d.value == kQNew) pipe.flush_q(r);
+    if (d.value == kQNew) pipe.flush_q(r), pipe.flush_p(r);
     else if (d.value == kQDynamic) pipe.sync_q(r);
 }
 
@@ -817,7 +817,10 @@ void lower(Unit &u, std::uint32_t w, std::uint32_t pc, std::uint32_t &npc, bool 
         case 0x41: if (ft) for (int i = 0; i < 4; ++i) if (dest & (8u >> i)) r.vf[ft].w[i] = (r.r & 0x7FFFFFu) | fp::kOne; break;
         case 0x42: r.r = r.vf[fs].w[fsf] & 0x7FFFFFu; break;
         case 0x43: r.r = (r.r ^ r.vf[fs].w[fsf]) & 0x7FFFFFu; break;
-        case 0x64: if (ft) for (int i = 0; i < 4; ++i) if (dest & (8u >> i)) r.vf[ft].w[i] = r.p; break;
+        case 0x64:
+            if (u.pipe) u.pipe->sync_p(r);
+            if (ft) for (int i = 0; i < 4; ++i) if (dest & (8u >> i)) r.vf[ft].w[i] = r.p;
+            break;
         // g_top and g_itop are VU1's, set by the VIF1 on the thread that runs VU1; VU0 (run from the EE thread) has no TOP and its own
         // ITOP in the VIF0. Sharing them lost VU1 its TOP whenever the VIF0 started a program, and gave VU0 whatever VU1 had latched.
         case 0x68: store_vi(r, it, u.code == g_vu1_code ? g_top : 0u); break;
@@ -828,8 +831,12 @@ void lower(Unit &u, std::uint32_t w, std::uint32_t pc, std::uint32_t &npc, bool 
             u.kick = {r.vi[is], u.pipe->t, u.start};
             break;
         case 0x70: case 0x71: case 0x72: case 0x73: case 0x74: case 0x75: case 0x76: case 0x78: case 0x79: case 0x7A: case 0x7C: case 0x7D: case 0x7E:
+        {
+            const std::uint32_t before = u.pipe ? u.pipe->begin_p(r) : r.p;
             vuops::efu(r, index, fs, fsf);
+            if (u.pipe) u.pipe->end_p(r, before, p_unit_latency(w, 0));
             break;
+        }
         case 0x7B: break;
         default:
             if (g_reported++ < 32) std::fprintf(stderr, "[vu] lower special 0x%X (0x%08X) at 0x%04X\n", index, w, pc);
@@ -2316,7 +2323,7 @@ void run_fast(int n, std::uint32_t address, const vuops::FlagPipe *initial_pipe,
             && !view.old_value_at(u.code + pc)) {
             hand_back = false;
             if (lookup(pc)) {
-                pipe.flush_q(r);
+                pipe.flush_q(r), pipe.flush_p(r);
                 if (n == 1) {
                     g_vu1_entry.cycle = pipe.t;
                     g_vu1_entry.packet = u.kick;
@@ -2388,7 +2395,7 @@ void run_fast(int n, std::uint32_t address, const vuops::FlagPipe *initial_pipe,
         if (ending) {
             if (u.kick.active()) xgkick(u, u.kick);
             if (n == 1) g_vu1_entry.packet.clear();
-            pipe.flush_q(r);
+            pipe.flush_q(r), pipe.flush_p(r);
             r.tpc = pc;
             return;
         }
@@ -2517,7 +2524,7 @@ void run_reference(int n, std::uint32_t address) {
                         const std::uint32_t loop_pc = target;
                         const unsigned mask = vu0_poll_mask(u.code, loop_pc);
                         if (mask) {
-                            pipe.flush_q(r);
+                            pipe.flush_q(r), pipe.flush_p(r);
                             r.tpc = loop_pc;
                             vu0_wait_mask = mask;
                             return;
@@ -2549,7 +2556,7 @@ void run_reference(int n, std::uint32_t address) {
         if (ending) {
             if (u.kick.active()) xgkick(u, u.kick);
             if (log_calls && n == 0) log_state("vu0ret");
-            pipe.flush_q(r);
+            pipe.flush_q(r), pipe.flush_p(r);
             r.tpc = pc;
             return;
         }
