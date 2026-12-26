@@ -6,7 +6,10 @@
 // everything the game does with them is the game's own. It lets go when the player has finished, and presses nothing
 // when no event with a course is running. PS2_AUTOPILOT=both drives the second player too. PS2_AUTOPILOT=win also takes the
 // throttle from the game's own riders (that does change the game), to see what comes after a race that was won, and
-// PS2_AUTOPILOT_LAPS=<n> makes an event that short.
+// PS2_AUTOPILOT_LAPS=<n> makes an event that short. PS2_AUTOPILOT_MENU=<n> also presses X every n frames wherever nothing is
+// being driven, which takes a career from one race to the next; PS2_AUTOPILOT_KEYS=<letters> are the buttons to press there
+// in turn instead: u d l r the arrows, x o t s for cross, circle, triangle, START, anything else a pause.
+// PS2_AUTOPILOT_LOG=<file> writes a line for every frame ridden: frame, lap, x, height, z, speed, steering, way left, place, stunts, performance.
 //
 // Where things are (read off the running program):
 //   0x003B5C50 -> +0x300 the event: +0x1B8 the riders' craft (pointers), +0x3C4 the course, +0x3D0 how many laps
@@ -37,13 +40,26 @@ using namespace ps2;
 
 constexpr std::uint32_t kGame = 0x003B5C50u;
 
+// The driver keeps its own place on the course. The game's is not enough: on some stretches the disc's course data has an
+// empty height window (Dino Dominion after its first junction), and there the game only finds the craft again further on.
+struct Place {
+    std::uint32_t segment = 0, point = 0;
+    float t = 0;
+};
+
 struct Driver {
+    Place place;
+    std::uint32_t known = 0;  // the point the game last had the craft at
     std::uint32_t craft = 0;
     std::uint64_t frame = 0, still_since = 0, told = 0, reset_until = 0, gain_since = 0, moved = 0;
     float x = 0, z = 0, dx = 0, dz = 0, turning = 0;
     int steer = 0;
-    float left = 0;  // the shortest way to the finish so far
-    bool finished = false;
+    float left = 0;  // the shortest way to the end of this lap so far
+    std::uint32_t lap = 0;
+    float height = 0, up[8] = {};
+    int falling = 0, stunts = 0;
+    std::uint64_t stunt_from = 0, stunt_until = 0;
+    bool finished = false, started = false;
 } g_driver[2];
 
 bool pointer(std::uint32_t a) { return a >= 0x00100000u && a < 0x02000000u - 0x2000u && !(a & 3u); }
@@ -63,49 +79,139 @@ std::uint32_t craft_of(int player, std::uint32_t &event) {
     return 0;
 }
 
-// The place on the middle of the course `ahead` units in front of the craft's own.
-bool target(std::uint32_t craft, float ahead, float &x, float &z) {
-    std::uint32_t segment = ld32(craft + 0x1004u), point = ld32(craft + 0x1008u);
-    if (!pointer(segment) || !pointer(point)) return false;
-    float t = f32(craft + 0x100Cu);
-    for (int steps = 0; steps < 200; ++steps) {
-        const std::uint32_t next = ld32(point + 0x90u);
+// The way on from the end of `segment`: the shortest that is open to everyone on this lap, as the game's own riders choose.
+// The ways only people can take (0x40, 0x100) are its short cuts and need a trick, so they are for want of another.
+std::uint32_t way_on(std::uint32_t segment, std::uint32_t lap) {
+    const std::uint32_t count = ld32(segment + 0x24u), list = ld32(segment + 0x30u), closed = lap == 0 ? 0x400u : lap == 1 ? 0x800u : 0x2000u;
+    if (!pointer(list) || !count || count > 16u) return 0;
+    for (const std::uint32_t shut : {closed | 0x340u, closed | 0x200u, 0u}) {
+        std::uint32_t best = 0;
+        for (std::uint32_t i = 0; i < count; ++i) {
+            const std::uint32_t s = ld32(list + 4u * i);
+            if (pointer(s) && pointer(ld32(s + 0x1Cu)) && !(ld32(s) & shut) && (!best || f32(s + 0x14u) < f32(best + 0x14u))) best = s;
+        }
+        if (best) return best;
+    }
+    return 0;
+}
+
+struct Gate {  // the course at one place: the middle, the left and the right edge
+    float x, z, lx, lz, rx, rz, at;
+};
+
+// Moves `place` on to where the course, up to `reach` units further, comes nearest to the craft.
+float follow(Place &place, std::uint32_t lap, float x, float y, float z, float reach) {
+    Place at = place, best = place;
+    float nearest = 1e30f, gone = 0;
+    for (int steps = 0; steps < 100 && gone < reach; ++steps) {
+        const std::uint32_t next = ld32(at.point + 0x90u);
         if (!pointer(next)) {
-            const std::uint32_t count = ld32(segment + 0x24u), list = ld32(segment + 0x30u);
-            if (!pointer(list) || !count || count > 16u) break;
-            // the first way on that is open to everyone on this lap
-            const std::uint32_t lap = ld32(craft + 0x994u), closed = lap == 0 ? 0x400u : lap == 1 ? 0x800u : 0x2000u;
-            std::uint32_t way = 0;
-            for (std::uint32_t i = 0; i < count && !way; ++i) {
-                const std::uint32_t s = ld32(list + 4u * i);
-                if (pointer(s) && !(ld32(s) & (closed | 0x200u))) way = s;
-            }
-            if (!way) way = ld32(list);
-            if (!pointer(way) || !pointer(ld32(way + 0x1Cu))) break;
-            segment = way;
-            point = ld32(way + 0x1Cu);
-            t = 0;
+            const std::uint32_t way = way_on(at.segment, lap);
+            if (!way) break;
+            at = {way, ld32(way + 0x1Cu), 0};
             continue;
         }
-        const float length = f32(point + 0x60u), rest = length * (1.0f - t);
-        if (ahead < rest && length > 0) {
-            t += ahead / length;
-            x = f32(point + 0x10u) + (f32(next + 0x10u) - f32(point + 0x10u)) * t;
-            z = f32(point + 0x18u) + (f32(next + 0x18u) - f32(point + 0x18u)) * t;
-            return true;
+        const float ax = f32(at.point + 0x10u), ay = f32(at.point + 0x14u), az = f32(at.point + 0x18u);
+        const float dx = f32(next + 0x10u) - ax, dy = f32(next + 0x14u) - ay, dz = f32(next + 0x18u) - az, square = dx * dx + dz * dz;
+        float t = square > 0 ? ((x - ax) * dx + (z - az) * dz) / square : 0;
+        t = t < at.t ? at.t : t > 1 ? 1 : t;
+        const float ox = ax + dx * t - x, oz = az + dz * t - z, oy = (ay + dy * t - y) * 0.5f, off = std::sqrt(ox * ox + oy * oy + oz * oz);
+        if (off < nearest) {
+            nearest = off;
+            best = {at.segment, at.point, t};
         }
-        ahead -= rest;
-        point = next;
-        t = 0;
+        gone += f32(at.point + 0x60u) * (1 - at.t);
+        at = {at.segment, next, 0};
     }
-    x = f32(point + 0x10u);
-    z = f32(point + 0x18u);
+    place = best;
+    return nearest;
+}
+
+// The course in front of `place`: the places `ahead` units on, where the course has a point.
+int course_ahead(Place at, std::uint32_t lap, float ahead, Gate *gates, int room) {
+    int n = 0;
+    float gone = 0;
+    for (int steps = 0; steps < 100 && n < room && gone < ahead; ++steps) {
+        const std::uint32_t next = ld32(at.point + 0x90u);
+        if (!pointer(next)) {
+            const std::uint32_t way = way_on(at.segment, lap);
+            if (!way) break;
+            at = {way, ld32(way + 0x1Cu), 0};
+            continue;
+        }
+        const float length = f32(at.point + 0x60u);
+        // a place every 10 units, so that a long straight has some as well
+        for (float along = length * at.t; along < length && n < room && gone < ahead; along += 10) {
+            const float t = along / length;
+            const auto mix = [&](std::uint32_t o) { return f32(at.point + o) + (f32(next + o) - f32(at.point + o)) * t; };
+            gates[n++] = {mix(0x10u), mix(0x18u), mix(0x20u), mix(0x28u), mix(0x30u), mix(0x38u), gone};
+            gone += length - along < 10 ? length - along : 10;
+        }
+        at = {at.segment, next, 0};
+    }
+    return n;
+}
+
+// The buoys (event +0x38C, the next at +0xAC) have to be passed on one side, or the craft stalls: +0x34 1 it counts, +0x40 where
+// it is, +0x50 the way it is passed, +0x60 the side to pass on, 100 units long. The course is narrowed to that side there.
+void narrow_at_buoys(std::uint32_t event, Gate *gates, int n) {
+    if (!(ld32(event + 0x374u) & 0x40u)) return;
+    int left = 100;
+    for (std::uint32_t buoy = ld32(event + 0x38Cu); pointer(buoy) && left--; buoy = ld32(buoy + 0xACu)) {
+        if (!(ld32(buoy + 0x34u) & 1u)) continue;
+        const float x = f32(buoy + 0x40u), z = f32(buoy + 0x48u), sx = f32(buoy + 0x60u) / 100, sz = f32(buoy + 0x68u) / 100;
+        int at = -1;
+        float nearest = 60;
+        for (int i = 0; i < n; ++i)
+            if (const float off = std::hypot(gates[i].x - x, gates[i].z - z); off < nearest) nearest = off, at = i;
+        if (at < 0) continue;
+        const Gate &from = gates[at > 0 ? at - 1 : at], &to = gates[at + 1 < n ? at + 1 : at];
+        if ((to.x - from.x) * f32(buoy + 0x50u) + (to.z - from.z) * f32(buoy + 0x58u) <= 0) continue;  // another part of the course
+        gates[at] = {x + sx * 16, z + sz * 16, x + sx * 2, z + sz * 2, x + sx * 46, z + sz * 46, gates[at].at};
+    }
+}
+
+// Where to steer for: as far along the course as can be reached in a straight line inside its edges.
+bool target(std::uint32_t event, const Place &place, std::uint32_t lap, float x, float z, float nearest, float farthest, float &tx, float &tz) {
+    static Gate gates[64];
+    const int n = course_ahead(place, lap, farthest, gates, 64);
+    if (n == 0) return false;
+    narrow_at_buoys(event, gates, n);
+    int far = n - 1;
+    while (far > 0 && gates[far].at > nearest) {
+        const float dx = gates[far].x - x, dz = gates[far].z - z;
+        bool clear = true;
+        for (int i = 0; i < far && clear; ++i) {
+            const Gate &g = gates[i];
+            if (g.at < 12) continue;
+            // where the line crosses the course there, 0 the left edge, 1 the right one
+            const float ex = g.rx - g.lx, ez = g.rz - g.lz, cross = ex * dz - ez * dx;
+            if (std::fabs(cross) < 1e-3f) continue;
+            const float u = ((x - g.lx) * dz - (z - g.lz) * dx) / cross;
+            clear = u > 0.2f && u < 0.8f;
+        }
+        if (clear) break;
+        --far;
+    }
+    tx = gates[far].x;
+    tz = gates[far].z;
     return true;
 }
 
 }
 
 void autopilot(int player, native::Pad &pad) {
+    static const std::uint64_t every = std::strtoul(os::env("PS2_AUTOPILOT_MENU").c_str(), nullptr, 10);
+    const auto menu = [&] {
+        if (!every || player != 0 || frames_run() % every >= 4) return;
+        static const std::string keys = os::env("PS2_AUTOPILOT_KEYS").empty() ? "x" : os::env("PS2_AUTOPILOT_KEYS");
+        static const std::string names = "udlrxots";
+        static constexpr int bits[] = {4, 6, 7, 5, 14, 13, 12, 3};
+        const std::size_t which = names.find(keys[frames_run() / every % keys.size()]);
+        if (which == std::string::npos) return;  // any other letter: a pause
+        pad.buttons = static_cast<std::uint16_t>(pad.buttons | 1u << bits[which]);
+        pad.pressure[bits[which]] = 0xFF;
+    };
     static const std::string setting = os::env("PS2_AUTOPILOT");
     if (setting.empty() || setting == "0" || player < 0 || player > 1 || (player == 1 && setting != "both")) return;
     Driver &d = g_driver[player];
@@ -113,6 +219,7 @@ void autopilot(int player, native::Pad &pad) {
     const std::uint32_t craft = craft_of(player, event);
     if (!craft) {
         d = Driver{};
+        menu();
         return;
     }
     const std::uint64_t now = frames_run();
@@ -120,11 +227,13 @@ void autopilot(int player, native::Pad &pad) {
         d = Driver{};
         d.craft = craft;
         d.still_since = d.told = now;
-        std::fprintf(stderr, "[autopilot] player %d: driving from frame %llu, %u laps\n", player + 1, static_cast<unsigned long long>(now), ld32(event + 0x3D0u));
+        std::fprintf(stderr, "[autopilot] player %d: driving from frame %llu, %u laps, event type %u, course %u\n", player + 1, static_cast<unsigned long long>(now), ld32(event + 0x3D0u),
+                     ld32(ld32(ld32(kGame) + 0x30Cu) + 0x30u), ld32(ld32(ld32(kGame) + 0x30Cu) + 0x40u));
     }
     if (ld32(craft + 0x30u)) {
         if (!d.finished) std::fprintf(stderr, "[autopilot] player %d: finished at frame %llu, place %u\n", player + 1, static_cast<unsigned long long>(now), ld32(craft + 0x990u) + 1u);
         d.finished = true;
+        menu();
         return;
     }
     d.finished = false;
@@ -143,8 +252,14 @@ void autopilot(int player, native::Pad &pad) {
             d.dx = d.dx * 0.6f + (x - d.x) * 0.4f;
             d.dz = d.dz * 0.6f + (z - d.z) * 0.4f;
         }
-        if (step >= 20.0f) d.dx = d.dz = d.turning = 0;  // put somewhere else
+        // put somewhere else, or the game knows a new place: start from the game's place again
+        const std::uint32_t point = ld32(craft + 0x1008u);
+        if (step >= 20.0f) d.dx = d.dz = d.turning = 0;
+        if ((step >= 20.0f || point != d.known) && pointer(point) && pointer(ld32(craft + 0x1004u))) d.place = {ld32(craft + 0x1004u), point, f32(craft + 0x100Cu)}, d.known = point;
+        const std::uint32_t lap = ld32(craft + 0x994u);
+        if (d.place.point) follow(d.place, lap, x, f32(craft + 0x844u), z, 120.0f);
         if (step > 0.3f) d.still_since = now;
+        if (step > 0.8f && step < 20.0f) d.started = true;
         if (step > 0) d.moved = now;
         d.x = x;
         d.z = z;
@@ -152,22 +267,40 @@ void autopilot(int player, native::Pad &pad) {
         const float speed = std::hypot(d.dx, d.dz);
         float tx = 0, tz = 0;
         d.steer = 0;
-        if (speed > 0.05f && target(craft, 35.0f + speed * 30.0f, tx, tz)) {
+        if (speed > 0.05f && d.place.point && target(event, d.place, lap, x, z, 20 + speed * 20, 260, tx, tz)) {
             const float wx = tx - x, wz = tz - z;
             const float angle = std::atan2(d.dx * wz - d.dz * wx, d.dx * wx + d.dz * wz);
             // how fast the craft is turning already, so that it does not swing past the direction it should take
             const float turning = std::atan2(was_x * d.dz - was_z * d.dx, was_x * d.dx + was_z * d.dz);
             d.turning = d.turning * 0.8f + turning * 0.2f;
-            const float amount = angle * 2.0f - d.turning * 25.0f;
+            const float hard = speed < 0.6f ? 0.6f : speed;  // it turns slower the faster it is, and swings from side to side when slow
+            const float amount = (angle * 2 - d.turning * 20) * hard;
             d.steer = static_cast<int>(127.0f * (amount > 1 ? 1 : amount < -1 ? -1 : amount));
         }
+        // In the air (up fast, and slower every frame by what the game's gravity takes): a stunt, or two on a high jump, let go of
+        // before the water. They fill the performance meter, which makes the craft faster.
+        const float height = f32(craft + 0x844u), up = height - d.height, slower = (d.up[now % 8] - up) / 8;
+        d.falling = step < 20.0f && slower > 0.01f && slower < 0.035f ? d.falling + 1 : 0;
+        d.height = height;
+        d.up[now % 8] = up;
+        if (now >= d.stunt_until && d.falling >= 4 && up > 0.35f) {
+            d.stunt_from = now;
+            d.stunt_until = now + (up > 0.7f ? 56 : 26);
+            ++d.stunts;
+        }
+        static std::FILE *const log = os::env("PS2_AUTOPILOT_LOG").empty() ? nullptr : os::open(os::env("PS2_AUTOPILOT_LOG"), "w");
+        if (log && player == 0)
+            std::fprintf(log, "%llu,%u,%.2f,%.2f,%.2f,%.3f,%d,%.0f,%u,%d,%.3f\n", static_cast<unsigned long long>(now), lap + 1u, static_cast<double>(x), static_cast<double>(f32(craft + 0x844u)),
+                         static_cast<double>(z), static_cast<double>(speed), d.steer, static_cast<double>(f32(craft + 0x980u)), ld32(craft + 0x990u) + 1u,
+                         d.stunts, static_cast<double>(f32(craft + 0x618u)));
         const float left = f32(craft + 0x980u);
-        if (d.gain_since == 0 || left < d.left - 15.0f) {
+        if (d.gain_since == 0 || lap != d.lap || left < d.left - 15.0f) {  // the way left is counted anew every lap
+            d.lap = lap;
             d.left = left;
             d.gain_since = now;
         }
         // stuck, or going round without getting on: SELECT puts the craft back on the course
-        if (now - d.still_since > 240 || now - d.gain_since > 480) {
+        if (now - d.still_since > (d.started ? 75u : 600u) || now - d.gain_since > 480) {
             d.reset_until = now + 10;
             d.still_since = d.gain_since = now;
         }
@@ -186,6 +319,13 @@ void autopilot(int player, native::Pad &pad) {
     pad.pressure[kCross] = 0xFF;
     if (now < d.reset_until) pad.buttons = static_cast<std::uint16_t>(pad.buttons | 1u << kSelect);
     pad.axes[2] = static_cast<std::uint8_t>(128 - d.steer);
+    if (const std::uint64_t at = now - d.stunt_from; now < d.stunt_until && at % 28 < 24) {
+        static constexpr int kButton[] = {10, 11, 9}, kArrow[] = {4, 5, 6, 7};  // L1 R1 R2, up right down left
+        const int which = d.stunts * 5 + static_cast<int>(at / 28);
+        pad.buttons = static_cast<std::uint16_t>(pad.buttons | 1u << kButton[which % 3] | 1u << kArrow[which % 4]);
+        pad.pressure[kButton[which % 3]] = pad.pressure[kArrow[which % 4]] = 0xFF;
+        pad.axes[2] = 128;
+    }
 }
 
 }
