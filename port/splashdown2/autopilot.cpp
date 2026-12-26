@@ -5,7 +5,8 @@
 // the game keeps in memory for its own riders. It only presses buttons (what the game reads from the controller), so
 // everything the game does with them is the game's own. It lets go when the player has finished, and presses nothing
 // when no event with a course is running. PS2_AUTOPILOT=both drives the second player too. PS2_AUTOPILOT=win also takes the
-// throttle from the game's own riders (that does change the game), to see what comes after a race that was won.
+// throttle from the game's own riders (that does change the game), to see what comes after a race that was won, and
+// PS2_AUTOPILOT_LAPS=<n> makes an event that short.
 //
 // Where things are (read off the running program):
 //   0x003B5C50 -> +0x300 the event: +0x1B8 the riders' craft (pointers), +0x3C4 the course, +0x3D0 how many laps
@@ -26,6 +27,7 @@
 #include <bit>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <string>
 
 namespace sd2 {
@@ -126,6 +128,8 @@ void autopilot(int player, native::Pad &pad) {
         return;
     }
     d.finished = false;
+    static const std::uint32_t laps = static_cast<std::uint32_t>(std::strtoul(os::env("PS2_AUTOPILOT_LAPS").c_str(), nullptr, 10));
+    if (laps && ld32(event + 0x3D0u) > laps) st32(event + 0x3D0u, laps);
     if (setting == "win")
         for (std::uint32_t i = 0; i < 8u; ++i) {
             const std::uint32_t other = ld32(event + 0x1B8u + 4u * i);
