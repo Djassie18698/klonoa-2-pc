@@ -119,6 +119,7 @@ struct CheckPacket {
 };
 // PS2_VU_CHECK / check_jit: full reassembled PATH1 packets handed to the GIF (null otherwise).
 std::vector<CheckPacket> *g_check_packets = nullptr;
+bool g_note_packets = false;  // a native module is compared with its program: the packets go to it too (vu1native::Hook::program_packet)
 
 Unit unit_of(int n) {
     if (n == 0) return Unit{&g_cpu.vu0, g_vu0_code, g_vu0_mem, 4095u, 256u, g_cpu.vu0.tpc};
@@ -638,6 +639,7 @@ void xgkick(Unit &u, Kick &k, std::uint32_t limit = kVu1Qwords) {
                 dst.insert(dst.end(), u.data, u.data + (count - head) * 16);
             }
         }
+        if (g_note_packets) [[unlikely]] g_vu1_native->program_packet(u.data, first, start, count, !k.sent);
         if (!g_reference_dry) {
             if (start + count <= qwords) gif::transfer(1, u.data + start * 16, count);
             else xgkick_wrapped(u, start, count);
@@ -1854,7 +1856,9 @@ void interpret(int unit, std::uint32_t pc) {
             if (native->verifying()) {
                 const bool dry = g_reference_dry;
                 if (native->program_dry()) g_reference_dry = true;
+                g_note_packets = true;
                 run_chain(pc);
+                g_note_packets = false;
                 g_reference_dry = dry;
                 native->compare(g_vu1, g_vu1_mem);
                 return;

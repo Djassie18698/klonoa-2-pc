@@ -26,7 +26,7 @@ using namespace sd2vu;
 
 constexpr unsigned kMost = 96;  // vertices of a batch (the format allows 70), a multiple of 8
 constexpr std::uint32_t kFlagClipCut = 1, kFlagFog = 2, kFlagClip = 4, kFlagCull = 0x20;
-constexpr std::uint32_t kEye = 58, kClipMatrix = 59, kScale = 43, kOffset = 44, kQuant = 42, kFlags = 41, kPass = 39, kBones = 37, kHistory = 75, kBone = 147;
+constexpr std::uint32_t kEye = 58, kClipMatrix = 59, kScale = 43, kOffset = 44, kQuant = 42, kFlags = 41, kPass = 39, kBones = 37, kHistory = 75, kBone = 147, kTint = 69;
 constexpr float kInteger = 8388608.0f;   // 2^23: added to a colour, its low mantissa bits are the integer
 constexpr float kFog = 524288.0f;        // 2^19: the same with four bits of fraction, for the fog
 
@@ -61,11 +61,55 @@ inline void columns4(const std::uint8_t *p, I8 &x, I8 &y, I8 &z, I8 &w) {
     x = _mm256_unpacklo_epi64(ab, cd), y = _mm256_unpackhi_epi64(ab, cd), z = _mm256_unpacklo_epi64(ab2, cd2), w = _mm256_unpackhi_epi64(ab2, cd2);
 }
 
-enum class Colour { given, lit };                          // a colour per vertex, or the light on the normal
-enum class Texture { given, transformed, sphere, none };   // coordinates per vertex, through a 2x2 matrix and an offset, or from the normal
+// How a module makes the colour of a vertex.
+enum class Colour {
+    given,             // the packet's
+    scaled,            // the packet's times a register
+    constant,          // a register
+    lit,               // the lights on the normal
+    specular,          // lit, and the highlights in alpha
+    specular_given,    // the packet's times the light, and the highlights in alpha
+    chameleon,         // lit, between two colours by the angle to the eye, and the highlights in alpha
+    chameleon_given,
+};
+// And its texture coordinates.
+enum class Texture {
+    given,        // the packet's
+    transformed,  // the packet's through a 2x2 matrix and an offset
+    sphere,       // from the normal
+    projected,    // from the position, through a matrix
+    reflect_xy,   // from the eye's reflection
+    reflect_xz,
+    reflect_up,   // the same with y turned over
+    reflect_down,
+    shade_light,  // a table's coordinates: the light and the highlight
+    shade_eye,    // the angle to the eye and the highlight
+    refract,      // the screen, moved by the refraction
+};
+
+// What the loops of one module have in common. A loop that runs on one vertex too far writes parts of it behind the packet (nobody
+// reads them): `behind`, a digit per loop in the order of Family::path, 1 STQ, 2 RGBAQ, 4 the word next to the position.
+struct Shape {
+    Colour colour;
+    Texture texture = Texture::given;
+    bool floats = false;         // positions, normals and coordinates are floats, not integers
+    bool least = false;          // the skinned loops cut a colour below zero too
+    bool ahead = false;          // the loops that do not clip take a length out of the EFU one vertex late: the fog of a vertex is the
+                                 // next one's, and the second vertex sees the eye as the first does
+    bool one_set = false;        // it does not know a packet with a second set of coordinates
+    bool late = false;           // the fogged loop that clips divides the coordinates by the length instead of the depth, one vertex late
+    unsigned colour_at = 7;      // the register of Colour::constant and ::scaled
+    std::uint32_t behind = 0;
+};
+constexpr bool lights(Colour c) { return c != Colour::given && c != Colour::scaled && c != Colour::constant; }
+constexpr bool highlights(Colour c) { return lights(c) && c != Colour::lit; }
+constexpr bool has_colours(Colour c) { return c == Colour::given || c == Colour::scaled || c == Colour::specular_given || c == Colour::chameleon_given; }
+constexpr bool shades(Texture t) { return t == Texture::shade_light || t == Texture::shade_eye; }
+constexpr bool sees(const Shape &s) { return highlights(s.colour) || s.texture >= Texture::reflect_xy; }
+constexpr bool has_normals(const Shape &s) { return lights(s.colour) || s.texture == Texture::sphere || s.texture >= Texture::reflect_xy; }
 
 struct Batch {
-    std::uint32_t n = 0, groups = 0, flags = 0, first = 0, out = 0;  // first: the quadword of the first position
+    std::uint32_t n = 0, groups = 0, flags = 0, first = 0, out = 0;  // first: the quadword of the first position; groups: for n + 1
     Row clip[4], colour[4], st[2], normal[3];
     IntRow xyz[3], adc;
 };
@@ -150,7 +194,7 @@ void cull(Batch &b, std::uint32_t bit) {
 }
 
 // the tag and STQ, RGBAQ, XYZF2 of every vertex
-inline void write(Call &c, Batch &b, std::uint32_t out, Row *st, Row *colour, const F8 q_one, Row &q) {
+inline void write(Call &c, Batch &b, std::uint32_t out, Row *st, Row *colour, const F8 q_one, Row &q, std::uint32_t behind = 0) {
     std::memcpy(at(c, out), at(c, b.first - 1), 16);
     std::uint8_t *p = at(c, out + 1);
     for (unsigned g = 0; g < b.groups; ++g) {
@@ -164,6 +208,11 @@ inline void write(Call &c, Batch &b, std::uint32_t out, Row *st, Row *colour, co
             _mm_storeu_ps(reinterpret_cast<float *>(p + 16), k[i]);
             _mm_storeu_ps(reinterpret_cast<float *>(p + 32), v[i]);
         }
+        if (behind && left < 8) [[unlikely]] {
+            if (behind & 1u) _mm_storeu_ps(reinterpret_cast<float *>(p), a[left]);
+            if (behind & 2u) _mm_storeu_ps(reinterpret_cast<float *>(p + 16), k[left]);
+            if (behind & 4u) store_u32(p + 44, b.adc.v[b.n]);
+        }
     }
 }
 
@@ -173,10 +222,10 @@ bool open_batch(Call &c, Batch &b, std::uint32_t arrays, std::uint32_t to, std::
     if (c.top >= kQwords) return false;
     b.n = word(c, c.top, 0) & 0x7FFFu;
     if (b.n < 3 || b.n > kMost - 8) return false;
-    b.groups = (b.n + 7) / 8;
+    b.groups = b.n / 8 + 1;
     b.flags = word(c, kFlags, 0) & 0xFFFFu;
     b.out = c.top + to;
-    if (1 + b.n * arrays > to || b.out + 1 + b.n * 3 + packets > kQwords || b.first + b.n * arrays + 8 > kQwords) return false;
+    if (2 + b.n * arrays > to || b.out + 1 + b.n * 3 + packets > kQwords || b.first + b.n * arrays + 8 > kQwords) return false;
     return true;
 }
 
@@ -204,70 +253,98 @@ inline __attribute__((always_inline)) void transform(Call &c, Batch &b, Row *pos
             b.clip[k][g] = add(add(add(mul(m[0][k], pos[0][g]), mul(m[1][k], pos[1][g])), mul(m[2][k], pos[2][g])), m[3][k]);
 }
 
+// 1 / sqrt(x*x + y*y + z*z) as the EFU makes it (ERLENG)
+inline void inverse_lengths(const Row *v, Row &out, unsigned count) {
+    for (unsigned i = 0; i < count; ++i) {
+        ps2::Reg128 r{};
+        for (unsigned k = 0; k < 3; ++k) r.w[k] = as_bits(v[k].v[i]);
+        out.v[i] = as_float(ps2::vuops::efu_known<ps2::vuops::efu_inverse_root>(ps2::vuops::efu_squares(r)));
+    }
+    for (unsigned i = count; i & 7u; ++i) out.v[i] = 0.0f;
+    for (unsigned g = 0; g * 8 < count; ++g) out[g] = clamp(out[g]);
+}
+
 // One batch of a loop. Everything is worked out before anything is written.
-template <bool kSkinned, bool kClips, bool kFogged, Colour kColour, Texture kTexture>
+template <Shape S, bool kSkinned, bool kClips, bool kFogged>
 __attribute__((noinline)) bool strip(Call &c, Batch &b) {
+    constexpr bool kLight = lights(S.colour) || shades(S.texture), kEyes = sees(S), kNormals = has_normals(S);
+    constexpr bool kAhead = S.ahead && kFogged && !kClips;
+    constexpr bool kColumns = kSkinned && (highlights(S.colour) || shades(S.texture));
+    constexpr std::uint32_t kBehind = S.behind >> ((kSkinned * 4 + kFogged * 2 + kClips) * 4) & 7u;
     Vu0Regs &r = c.r;
     const std::uint32_t n = b.n, first = b.first;
-    const bool second_set = word(c, kPass, 0) & 1u;
+    const bool second_set = !S.one_set && (word(c, kPass, 0) & 1u);
     const std::uint32_t normals = first + n, coordinates = first + n * (second_set ? 4 : 2), colours = first + n * 3;
-    const F8 one = splat(1.0f), zero = _mm256_setzero_ps();
+    const F8 one = splat(1.0f), zero = _mm256_setzero_ps(), half = splat(0.5f);
+    const auto number = [](I8 v) { return S.floats ? clamp(_mm256_castsi256_ps(v)) : to_float(v); };
     Row pos[3], q, length;
     for (unsigned g = 0; g < b.groups; ++g) {
         I8 x, y, z, w;
         columns4(at(c, first + g * 8), x, y, z, w);
-        pos[0][g] = to_float(x), pos[1][g] = to_float(y), pos[2][g] = to_float(z), b.adc[g] = w;
+        pos[0][g] = number(x), pos[1][g] = number(y), pos[2][g] = number(z), b.adc[g] = w;
     }
-    if constexpr (kColour == Colour::lit)
+    if constexpr (kNormals)
         for (unsigned g = 0; g < b.groups; ++g) {
             I8 x, y, z;
             columns3(at(c, normals + g * 8), x, y, z);
-            b.normal[0][g] = to_float(x), b.normal[1][g] = to_float(y), b.normal[2][g] = to_float(z);
+            b.normal[0][g] = number(x), b.normal[1][g] = number(y), b.normal[2][g] = number(z);
         }
-    Row light[3], sphere[2];
+    Row light[3], sphere[2], to_eye[3], column[3][3];  // column[j][k]: row j of the light matrix, lane k
     if constexpr (kSkinned) {
-        // each vertex has a matrix of its own
-        for (unsigned i = 0; i < n; i += 8) {
-            __m128 p[8], l[8], s[8];
+        // each vertex has a matrix of its own (these fogged loops take the eye from that of the vertex two before)
+        const auto eye_of = [&](unsigned v) { return kBone + (b.adc.v[!kFogged || (!kClips && !S.ahead) ? v : v < 2 ? 0 : v - 2] & 0x7FFFu); };
+        for (unsigned i = 0; i <= n; i += 8) {
+            __m128 p[8], l[8], s[8], e[8], w[3][8];
             for (unsigned k = 0; k < 8; ++k) {
-                const unsigned v = i + k < n ? i + k : n - 1;
+                const unsigned v = i + k <= n ? i + k : n;
                 const std::uint32_t m = kBone + (b.adc.v[v] & 0x7FFFu);
                 p[k] = _mm_add_ps(turned(c, m, pos, v), quad(c, m + 3));
-                l[k] = turned(c, m + 8, b.normal, v);
-                if constexpr (kTexture == Texture::sphere) s[k] = turned(c, m + 4, b.normal, v);
+                if constexpr (kLight) l[k] = turned(c, m + 8, b.normal, v);
+                if constexpr (S.texture == Texture::sphere) s[k] = turned(c, m + 4, b.normal, v);
+                if constexpr (kEyes || kFogged) e[k] = _mm_sub_ps(quad(c, eye_of(v) + 11), _mm_setr_ps(pos[0].v[v], pos[1].v[v], pos[2].v[v], 0.0f));
+                if constexpr (kColumns)
+                    for (unsigned j = 0; j < 3; ++j) w[j][k] = quad(c, m + 8 + j);
             }
-            rows(p, i / 8, b.clip, 4), rows(l, i / 8, light, 3);
-            if constexpr (kTexture == Texture::sphere) rows(s, i / 8, sphere, 2);
+            rows(p, i / 8, b.clip, 4);
+            if constexpr (kLight) rows(l, i / 8, light, 3);
+            if constexpr (S.texture == Texture::sphere) rows(s, i / 8, sphere, 2);
+            if constexpr (kEyes || kFogged) rows(e, i / 8, to_eye, 3);
+            if constexpr (kColumns)
+                for (unsigned j = 0; j < 3; ++j) rows(w[j], i / 8, column[j], 3);
         }
     } else {
         transform(c, b, pos, kClips);
-        F8 lm[3][3];
-        if constexpr (kColour == Colour::lit) {
-            for (unsigned i = 0; i < 3; ++i)
-                for (unsigned k = 0; k < 3; ++k) lm[i][k] = splat(r.vf[5 + i].w[k]);
-            for (unsigned g = 0; g < b.groups; ++g)
-                for (unsigned k = 0; k < 3; ++k)
-                    light[k][g] = add(add(mul(lm[0][k], b.normal[0][g]), mul(lm[1][k], b.normal[1][g])), mul(lm[2][k], b.normal[2][g]));
-        }
+        if constexpr (kLight)
+            for (unsigned k = 0; k < 3; ++k) {
+                const F8 m0 = splat(r.vf[5].w[k]), m1 = splat(r.vf[6].w[k]), m2 = splat(r.vf[7].w[k]);
+                for (unsigned g = 0; g < b.groups; ++g) light[k][g] = add(add(mul(m0, b.normal[0][g]), mul(m1, b.normal[1][g])), mul(m2, b.normal[2][g]));
+            }
+        if constexpr (S.texture == Texture::sphere)
+            for (unsigned k = 0; k < 2; ++k) {
+                const F8 m0 = splat(r.vf[19].w[k]), m1 = splat(r.vf[20].w[k]), m2 = splat(r.vf[21].w[k]);
+                for (unsigned g = 0; g < b.groups; ++g) sphere[k][g] = add(add(mul(m0, b.normal[0][g]), mul(m1, b.normal[1][g])), mul(m2, b.normal[2][g]));
+            }
+        if constexpr (kEyes || kFogged)
+            for (unsigned k = 0; k < 3; ++k) {
+                const F8 eye = constant(c, kEye, k);
+                for (unsigned g = 0; g < b.groups; ++g) to_eye[k][g] = sub(eye, pos[k][g]);
+            }
     }
 
     // the word next to the position: the "no triangle" bit and the fog
-    std::uint32_t bit = kSkinned && !kClips ? 0x8001u : 0x8000u;
+    std::uint32_t bit = kSkinned && !kClips && !kFogged ? 0x8001u : 0x8000u;
     IntRow dropped;
     if constexpr (kFogged) {
-        Row d[3];
-        for (unsigned k = 0; k < 3; ++k) {
-            const F8 eye = constant(c, kEye, k);
-            for (unsigned g = 0; g < b.groups; ++g) d[k][g] = sub(eye, pos[k][g]);
-        }
         for (unsigned k = 0; k < 3; ++k)
-            for (unsigned i = n; i < b.groups * 8; ++i) d[k].v[i] = d[k].v[0];
-        lengths(&d[0][0], &d[1][0], &d[2][0], &length[0], b.groups * 8);
+            for (unsigned i = n + 1; i < b.groups * 8; ++i) to_eye[k].v[i] = to_eye[k].v[0];
+        lengths(&to_eye[0][0], &to_eye[1][0], &to_eye[2][0], &length[0], b.groups * 8);
         const F8 base = sub(splat(kFog), splat(r.vf[18].w[2])), scale = splat(r.vf[18].w[3]);
         for (unsigned g = 0; g < b.groups; ++g) {
-            const F8 f = _mm256_min_ps(_mm256_max_ps(add(base, mul(scale, length[g])), splat(kFog)), splat(kFog + 255.0f));
+            F8 far = kAhead ? _mm256_loadu_ps(length.v + g * 8 + 1) : length[g];
+            if (kAhead && !g) far = _mm256_blend_ps(far, length[0], 1);
+            const F8 f = _mm256_min_ps(_mm256_max_ps(add(base, mul(scale, far)), splat(kFog)), splat(kFog + 255.0f));
             const I8 bits = _mm256_and_si256(_mm256_castps_si256(f), _mm256_set1_epi32(0xFFFF)), high = _mm256_set1_epi32(0x8000);
-            b.adc[g] = _mm256_or_si256(_mm256_and_si256(b.adc[g], high), bits);
+            b.adc[g] = kSkinned ? _mm256_add_epi32(_mm256_and_si256(b.adc[g], high), bits) : _mm256_or_si256(_mm256_and_si256(b.adc[g], high), bits);
             dropped[g] = _mm256_and_si256(_mm256_add_epi32(high, bits), _mm256_set1_epi32(0xFFFF));
         }
     } else {
@@ -281,59 +358,159 @@ __attribute__((noinline)) bool strip(Call &c, Batch &b) {
     if constexpr (kClips)
         if (!clip_test(c, b, dropped.v)) return false;
 
-    const bool viewport = kClips || kSkinned;
-    constexpr bool kCutsZ = kSkinned || (kFogged && !kClips);
-    project(c, b, q, viewport, kCutsZ);
+    project(c, b, q, kClips || kSkinned, kSkinned ? !(kFogged && kClips) : kFogged && !kClips);
 
-    if constexpr (kColour == Colour::given) {
+    const F8 unit = constant(c, kQuant, 1), per_unit = splat(r.vf[7].w[3]);
+    Row eye[3], normal[3];  // unit vectors
+    if constexpr (kEyes) {
+        Row inverse;
+        if constexpr (kFogged) for (unsigned g = 0; g < b.groups; ++g) inverse[g] = reciprocal(length[g]);
+        else inverse_lengths(to_eye, inverse, n + 1);
+        if constexpr (kAhead) {
+            inverse.v[1] = inverse.v[0];
+            for (unsigned k = 0; k < 3; ++k) to_eye[k].v[1] = to_eye[k].v[0];
+        }
+        for (unsigned k = 0; k < 3; ++k)
+            for (unsigned g = 0; g < b.groups; ++g) eye[k][g] = mul(to_eye[k][g], inverse[g]), normal[k][g] = mul(b.normal[k][g], unit);
+    }
+    // the light's reflection on the way to the eye, for lane k of the light matrix
+    const auto shine = [&](unsigned k, unsigned g) {
+        const F8 twice = add(light[k][g], light[k][g]);
+        F8 sum = zero;
+        for (unsigned j = 0; j < 3; ++j) {
+            const F8 row = kColumns ? column[j][k][g] : splat(r.vf[5 + j].w[k]);
+            const F8 part = mul(sub(mul(normal[j][g], twice), mul(row, per_unit)), eye[j][g]);
+            sum = j ? add(sum, part) : part;
+        }
+        return sum;
+    };
+    const auto facing = [&](unsigned g) { return add(add(mul(normal[0][g], eye[0][g]), mul(normal[1][g], eye[1][g])), mul(normal[2][g], eye[2][g])); };
+
+    Row given[4];
+    if constexpr (has_colours(S.colour))
         for (unsigned g = 0; g < b.groups; ++g) {
             I8 k[4];
             columns4(at(c, colours + g * 8), k[0], k[1], k[2], k[3]);
-            for (unsigned i = 0; i < 4; ++i) b.colour[i][g] = _mm256_castsi256_ps(k[i]);
+            for (unsigned i = 0; i < 4; ++i) (S.colour == Colour::given ? b.colour : given)[i][g] = S.colour == Colour::given ? _mm256_castsi256_ps(k[i]) : to_float(k[i]);
         }
-    } else {
+    if constexpr (S.colour == Colour::scaled) {
         for (unsigned k = 0; k < 4; ++k) {
-            const F8 base = add(splat(r.vf[12].w[k]), splat(kInteger)), m0 = splat(r.vf[9].w[k]), m1 = splat(r.vf[10].w[k]), m2 = splat(r.vf[11].w[k]);
+            const F8 by = splat(r.vf[S.colour_at].w[k]);
+            for (unsigned g = 0; g < b.groups; ++g) b.colour[k][g] = _mm256_castsi256_ps(to_int(mul(given[k][g], by), 1.0f));
+        }
+    } else if constexpr (S.colour == Colour::constant) {
+        for (unsigned k = 0; k < 4; ++k)
+            for (unsigned g = 0; g < b.groups; ++g) b.colour[k][g] = _mm256_castsi256_ps(_mm256_set1_epi32(static_cast<int>(r.vf[S.colour_at].w[k])));
+    } else if constexpr (lights(S.colour)) {
+        constexpr bool kGiven = S.colour == Colour::specular_given || S.colour == Colour::chameleon_given;
+        constexpr bool kChameleon = S.colour == Colour::chameleon || S.colour == Colour::chameleon_given;
+        constexpr bool kLate = kGiven || kChameleon;  // the integer's 2^23 comes in at the end
+        const F8 most = splat(kInteger + 255.0f), least = splat(kInteger);
+        Row between;
+        if constexpr (kChameleon)
+            for (unsigned g = 0; g < b.groups; ++g) between[g] = _mm256_max_ps(facing(g), zero);
+        const auto tint = [&](unsigned k, unsigned g) {
+            return add(add(constant(c, kTint + 1, k), zero), mul(constant(c, kTint, k), between[g]));
+        };
+        for (unsigned k = 0; k < (highlights(S.colour) ? 3 : 4); ++k) {
+            const F8 base = add(splat(r.vf[12].w[k]), kLate ? zero : least), m0 = splat(r.vf[9].w[k]), m1 = splat(r.vf[10].w[k]), m2 = splat(r.vf[11].w[k]);
             for (unsigned g = 0; g < b.groups; ++g) {
                 const F8 x = _mm256_max_ps(light[0][g], zero), y = _mm256_max_ps(light[1][g], zero), z = _mm256_max_ps(light[2][g], zero);
-                F8 v = _mm256_min_ps(add(add(add(base, mul(m0, x)), mul(m1, y)), mul(m2, z)), splat(kInteger + 255.0f));
-                if (kSkinned && kTexture != Texture::sphere) v = _mm256_max_ps(v, splat(kInteger));
+                F8 v = add(add(add(base, mul(m0, x)), mul(m1, y)), mul(m2, z));
+                if constexpr (kGiven) v = mul(v, given[k][g]);
+                if constexpr (kChameleon) v = mul(v, tint(k, g));
+                if constexpr (kLate) v = add(least, v);
+                v = _mm256_min_ps(v, most);
+                if (kSkinned && S.least) v = _mm256_max_ps(v, least);
                 b.colour[k][g] = v;
             }
         }
+        if constexpr (highlights(S.colour))
+            for (unsigned g = 0; g < b.groups; ++g) {
+                F8 v = least;
+                for (unsigned k = 0; k < 3; ++k) {
+                    const F8 s = _mm256_max_ps(shine(k, g), zero), s2 = mul(s, s), s4 = mul(s2, s2), part = mul(splat(r.vf[9 + k].w[3]), mul(s4, s4));
+                    v = kLate && !k ? part : add(v, part);
+                }
+                if constexpr (kGiven) v = mul(v, given[3][g]);
+                if constexpr (kChameleon) v = mul(v, tint(3, g));
+                if constexpr (kLate) v = add(splat(kInteger + 1.0f), v);
+                b.colour[3][g] = _mm256_min_ps(v, most);
+            }
     }
 
-    if constexpr (kTexture == Texture::sphere) {
-        const F8 half = splat(0.5f);
+    if constexpr (S.late && kFogged && kClips && !kSkinned)
+        for (unsigned g = 0; g < b.groups; ++g) q[g] = reciprocal(_mm256_loadu_ps(length.v + g * 8 + 1));
+    if constexpr (S.texture == Texture::sphere) {
         for (unsigned k = 0; k < 2; ++k)
             for (unsigned g = 0; g < b.groups; ++g) b.st[k][g] = mul(add(mul(sphere[k][g], half), half), q[g]);
-    } else {
+    } else if constexpr (S.texture == Texture::projected) {
+        for (unsigned k = 0; k < 2; ++k) {
+            const F8 m0 = splat(r.vf[23].w[k]), m1 = splat(r.vf[24].w[k]), m2 = splat(r.vf[30].w[k]), m3 = splat(r.vf[31].w[k]);
+            for (unsigned g = 0; g < b.groups; ++g) b.st[k][g] = mul(add(add(add(mul(m0, pos[0][g]), mul(m1, pos[1][g])), mul(m2, pos[2][g])), m3), q[g]);
+        }
+    } else if constexpr (S.texture == Texture::given || S.texture == Texture::transformed) {
         const F8 size = constant(c, kQuant, 2);
         F8 m[3][2];
-        if constexpr (kTexture == Texture::transformed)
+        if constexpr (S.texture == Texture::transformed)
             for (unsigned k = 0; k < 2; ++k) m[0][k] = splat(r.vf[23].w[k]), m[1][k] = splat(r.vf[24].w[k]), m[2][k] = splat(r.vf[30].w[k]);
         for (unsigned g = 0; g < b.groups; ++g) {
             I8 u, v, unused;
             columns3(at(c, coordinates + g * 8), u, v, unused);
-            const F8 s = mul(to_float(u), size), t = mul(to_float(v), size);
-            if constexpr (kTexture == Texture::transformed) {
+            F8 s = number(u), t = number(v);
+            if constexpr (!S.floats) s = mul(s, size), t = mul(t, size);
+            if constexpr (S.texture == Texture::transformed) {
                 for (unsigned k = 0; k < 2; ++k) b.st[k][g] = mul(add(add(mul(m[0][k], s), mul(m[1][k], t)), m[2][k]), q[g]);
             } else {
                 b.st[0][g] = mul(s, q[g]), b.st[1][g] = mul(t, q[g]);
             }
         }
+    } else if constexpr (shades(S.texture)) {
+        for (unsigned g = 0; g < b.groups; ++g) {
+            b.st[0][g] = mul(S.texture == Texture::shade_eye ? facing(g) : light[0][g], q[g]);
+            b.st[1][g] = mul(shine(0, g), q[g]);
+        }
+    } else if constexpr (S.texture == Texture::refract) {
+        // where the vertex is on the screen, before the scale of the viewport
+        const F8 strength = per_unit;
+        for (unsigned k = 0; k < 2; ++k)
+            for (unsigned g = 0; g < b.groups; ++g) {
+                F8 at_screen = b.clip[k][g];
+                if constexpr (!kSkinned && !kClips)
+                    at_screen = add(add(add(mul(constant(c, kClipMatrix, k), pos[0][g]), mul(constant(c, kClipMatrix + 1, k), pos[1][g])), mul(constant(c, kClipMatrix + 2, k), pos[2][g])), constant(c, kClipMatrix + 3, k));
+                at_screen = mul(at_screen, q[g]);
+                if (k) at_screen = sub(zero, at_screen);
+                F8 v = mul(sub(zero, eye[k][g]), half);
+                for (unsigned j = 0; j < 3; ++j) v = sub(v, mul(normal[k][g], mul(sub(zero, eye[j][g]), normal[j][g])));
+                b.st[k][g] = add(mul(v, strength), add(half, mul(at_screen, half)));
+            }
+        for (unsigned g = 0; g < b.groups; ++g) q[g] = one;
+    } else {
+        for (unsigned k = 0; k < 2; ++k)
+            for (unsigned g = 0; g < b.groups; ++g) {
+                const unsigned lane = k && S.texture == Texture::reflect_xz ? 2 : k;
+                const F8 e = eye[lane][g], m = normal[lane][g];
+                F8 v;
+                if constexpr (S.texture == Texture::reflect_down) {
+                    const F8 to = k ? sub(zero, e) : e, by = k ? sub(zero, m) : m;
+                    v = add(half, mul(to, half));
+                    for (unsigned j = 0; j < 3; ++j) v = sub(v, mul(by, mul(normal[j][g], eye[j][g])));
+                } else {
+                    v = sub(half, mul(e, half));
+                    for (unsigned j = 0; j < 3; ++j) v = add(v, mul(m, mul(normal[j][g], eye[j][g])));
+                    if (k && S.texture == Texture::reflect_up) v = sub(one, v);
+                }
+                b.st[k][g] = mul(v, q[g]);
+            }
     }
-    if (b.flags & kFlagCull) cull(b, bit);
+    if (b.flags & kFlagCull) {
+        const std::uint32_t behind = b.adc.v[n];
+        cull(b, bit);
+        b.adc.v[n] = behind;
+    }
     if constexpr (kClips) clip_history(c, b);
-    write(c, b, b.out, b.st, b.colour, one, q);
-    if constexpr (kColour == Colour::given && !kFogged && !kClips) {  // this loop writes half a vertex more than there are
-        const std::uint32_t end = b.out + 1 + n * 3;
-        const std::uint32_t w = (word(c, first + n, 3) & 0xFFFFu) | 4080u;
-        std::memcpy(at(c, end + 1), at(c, colours + n), 16);
-        store_u32(at(c, end + 2) + 12, w);
-    }
-    if constexpr (kTexture == Texture::sphere && kSkinned && !kClips)  // this loop is one vertex ahead with the word next to the position
-        store_u32(at(c, b.out + 3 + n * 3) + 12, (word(c, first + n, 3) & bit) + 4080);
+    else if constexpr (kSkinned) store_u32(at(c, kHistory) + 12, 0), store_u32(at(c, kHistory + 2) + 12, 0);
+    write(c, b, b.out, b.st, b.colour, one, q, kBehind);
     return true;
 }
 
@@ -345,7 +522,89 @@ struct Path {
 struct Family {
     Path path[2][2][2];  // [skinned][fog][clip]
     std::uint32_t arrays;
+    void (*start)(Call &) = nullptr;  // what the start of the module puts into registers
+    bool any_flag_is_fog = false;     // the start tests the flags one instruction too early: any of them chooses the fog
 };
+
+// The start of a module (0x1580, reached through the stub at 0x1530 with an object's first batch): from the registers the prologue
+// left to those the loops read.
+enum Start : unsigned {
+    kFogAt5 = 1, kFogAt6 = 2,                          // the fog's limits in w of two registers, from this one on
+    kLitTo19 = 4, kLitTo22 = 8,                        // the limits of a lit colour: vf8.z, and vf19.z or vf22.z
+    kLightScaled = 0x10, kLightTinted = 0x20,          // the light's colours times the object's (and the shader's)
+    kLightSmall = 0x40,                                // the light's colours over 128
+    kHighlights = 0x80,                                // and their alpha times the highlight's strength
+    kColourAt7 = 0x100, kColourAt8 = 0x200,            // a constant colour
+    kAmbientAt7 = 0x400, kTintAt7 = 0x800,
+    kSphere = 0x1000, kScaledMatrix = 0x2000,          // the texture's matrix times the scale of what goes through it
+    kProjected = 0x40000,
+    kUnit = 0x4000, kUnitOnes = 0x8000,                // 1 / the scale of the normals
+    kRefract = 0x10000, kTwoColours = 0x20000,         // chameleon: one colour and the way to the other, kept in data memory
+};
+template <unsigned kWhat>
+__attribute__((noinline)) void start(Call &c) {
+    using ps2::Reg128;
+    auto &vf = c.r.vf;
+    const auto get = [](const Reg128 &v) { return clean(_mm_loadu_ps(reinterpret_cast<const float *>(&v))); };
+    const auto put = [](Reg128 &to, __m128 v) { _mm_storeu_ps(reinterpret_cast<float *>(&to), v); };
+    const auto lane = [](__m128 v, unsigned k) { alignas(16) float f[4]; _mm_store_ps(f, v); return as_bits(f[k]); };
+    const __m128 integer = _mm_set1_ps(kInteger);
+    if (kWhat & (kFogAt5 | kFogAt6)) {
+        const unsigned at5 = kWhat & kFogAt5 ? 5 : 6;
+        vf[at5].w[3] = as_bits(kFog), vf[at5 + 1].w[3] = as_bits(kFog + 255.0f);
+    }
+    if (kWhat & (kLitTo19 | kLitTo22)) vf[8].w[2] = as_bits(kInteger), vf[kWhat & kLitTo19 ? 19 : 22].w[2] = as_bits(kInteger + 255.0f);
+    if (kWhat & (kLightScaled | kLightTinted | kLightSmall)) {
+        __m128 by = kWhat & kLightSmall ? _mm_set1_ps(0.0078125f) : quad(c, 65);
+        if (kWhat & kLightScaled) by = _mm_mul_ps(by, quad(c, 63));
+        if (kWhat & kLightScaled && kWhat & kLightSmall) by = _mm_mul_ps(_mm_mul_ps(quad(c, 65), quad(c, 63)), _mm_set1_ps(0.0078125f));
+        const float strength = as_float(lane(quad(c, 66), 3));
+        for (unsigned i = 9; i <= 12; ++i) {
+            const __m128 v = _mm_mul_ps(get(vf[i]), by);
+            const __m128 all = kWhat & kTwoColours && kWhat & kLightScaled ? _mm_mul_ps(get(vf[i]), _mm_mul_ps(by, _mm_set1_ps(strength))) : _mm_mul_ps(v, _mm_set1_ps(strength));
+            const std::uint32_t w = lane(all, 3), old = vf[i].w[3];
+            put(vf[i], v);
+            if (kWhat & kHighlights) vf[i].w[3] = i < 12 ? w : old;
+        }
+    }
+    if (kWhat & kColourAt7) put(vf[7], _mm_add_ps(quad(c, 67), integer));
+    if (kWhat & kColourAt8) put(vf[8], _mm_add_ps(quad(c, 67), integer));
+    if (kWhat & kAmbientAt7) put(vf[7], _mm_add_ps(get(vf[12]), integer));
+    if (kWhat & kTintAt7) put(vf[7], _mm_mul_ps(quad(c, 65), quad(c, 63)));
+    if (kWhat & kTwoColours) {
+        const __m128 by = _mm_castsi128_ps(_mm_set1_epi32(0x3B808083)), one = clean(_mm_mul_ps(quad(c, 68), by)), other = clean(_mm_mul_ps(quad(c, 67), by));
+        _mm_storeu_ps(reinterpret_cast<float *>(at(c, kTint + 1)), one);
+        _mm_storeu_ps(reinterpret_cast<float *>(at(c, kTint)), _mm_sub_ps(other, one));
+    }
+    if (kWhat & kProjected && word(c, kFlags, 0) & 0x2000u) {
+        // the texture's matrix is for the world: with the object's own matrix (0 to 3) before it
+        const __m128 rows[4] = {get(vf[23]), get(vf[24]), get(vf[30]), get(vf[31])};
+        for (unsigned i = 0; i < 4; ++i) {
+            const __m128 m = quad(c, i);
+            __m128 v = _mm_mul_ps(rows[0], _mm_shuffle_ps(m, m, 0x00));
+            v = _mm_add_ps(v, _mm_mul_ps(rows[1], _mm_shuffle_ps(m, m, 0x55)));
+            v = _mm_add_ps(v, _mm_mul_ps(rows[2], _mm_shuffle_ps(m, m, 0xAA)));
+            v = _mm_add_ps(v, _mm_mul_ps(rows[3], _mm_shuffle_ps(m, m, 0xFF)));
+            Reg128 &to = vf[i == 0 ? 23 : i == 1 ? 24 : i == 2 ? 30 : 31];
+            to.w[0] = lane(v, 0), to.w[1] = lane(v, 1);
+        }
+    }
+    if (kWhat & (kSphere | kScaledMatrix)) {
+        const __m128 by = _mm_set1_ps(as_float(lane(quad(c, kQuant), kWhat & kSphere ? 1 : 0)));
+        for (const unsigned i : {kWhat & kSphere ? 19u : 23u, kWhat & kSphere ? 20u : 24u, kWhat & kSphere ? 21u : 30u}) {
+            const __m128 v = _mm_mul_ps(get(vf[i]), by);
+            vf[i].w[0] = lane(v, 0), vf[i].w[1] = lane(v, 1);
+        }
+    }
+    if (kWhat & kUnit) vf[7].w[3] = lane(clean(_mm_div_ps(_mm_set1_ps(1.0f), quad(c, kQuant))), 1);
+    if (kWhat & kUnitOnes) vf[18].w[0] = vf[18].w[1] = as_bits(1.0f);
+    if (kWhat & kRefract) {
+        vf[7].w[3] = lane(_mm_mul_ps(_mm_sub_ps(_mm_setzero_ps(), quad(c, 66)), _mm_set1_ps(0.5f)), 0);
+        for (unsigned k = 0; k < 4; ++k) vf[8].w[k] = as_bits(kInteger + (k == 3 ? 129.0f : 128.0f));
+    }
+}
+
+constexpr std::uint32_t kStub = 0x1530;  // where the prologue stops: the first batch goes from here to the module's start
 
 bool draw(Call &c, const Family &f, const Path &p, bool skinned) {
     Batch b;
@@ -353,7 +612,16 @@ bool draw(Call &c, const Family &f, const Path &p, bool skinned) {
     if (!p.resume || !open_batch(c, b, (word(c, kPass, 0) & 1u) ? f.arrays + 1 : f.arrays, to, 0)) return false;
     {
         const VuFloat mode;
-        if (!p.loop(c, b)) return false;
+        if (c.pc == kStub && f.start) {
+            const Vu0Regs before = c.r;
+            f.start(c);
+            if (!p.loop(c, b)) {
+                c.r = before;
+                return false;
+            }
+        } else if (!p.loop(c, b)) {
+            return false;
+        }
     }
     c.r.tpc = p.resume;
     ps2::vu1native::kick(c, b.out);
@@ -362,47 +630,73 @@ bool draw(Call &c, const Family &f, const Path &p, bool skinned) {
 const Path &chosen(Call &c, const Family &f, bool &skinned) {
     const std::uint32_t flags = word(c, kFlags, 0);
     skinned = static_cast<std::int16_t>(word(c, kBones, 3)) > 0;
-    return f.path[skinned][flags & kFlagFog ? 1 : 0][flags & kFlagClip ? 1 : 0];
+    return f.path[skinned][flags & (f.any_flag_is_fog ? 0xFFFFu : kFlagFog) ? 1 : 0][flags & kFlagClip ? 1 : 0];
 }
 
-// The first batch of an object goes through the start of the module (0x1530, 0x1580), which sets registers up: that one the program draws.
 bool run_family(Call &c, const Family &f) {
+    bool skinned;
+    if (c.pc == kStub) {
+        if (!f.start) return false;
+        const Path &now = chosen(c, f, skinned);
+        return draw(c, f, now, skinned);
+    }
     for (unsigned s = 0; s < 2; ++s)
         for (unsigned k = 0; k < 4; ++k) {
             const Path &p = f.path[s][k >> 1][k & 1];
             if (!p.resume || p.resume != c.pc) continue;
             if (!s) return draw(c, f, p, false);
-            bool skinned;  // these loops choose again every time
-            const Path &now = chosen(c, f, skinned);
+            const Path &now = chosen(c, f, skinned);  // these loops choose again every time
             return draw(c, f, now, skinned);
         }
     return false;
 }
 
-template <bool kSkinned, bool kClips, bool kFogged, Colour kColour, Texture kTexture = Texture::given>
-constexpr Loop loop = strip<kSkinned, kClips, kFogged, kColour, kTexture>;
+// The loops of a module, with the places where they wait for the next batch in the order of Family::path.
+template <Shape S, bool kBonesToo = true>
+constexpr Family family(const std::uint32_t (&at)[8], std::uint32_t arrays, void (*start_of_it)(Call &), bool any_flag_is_fog = false) {
+    Family f{{{{{at[0], strip<S, false, false, false>}, {at[1], strip<S, false, true, false>}}, {{at[2], strip<S, false, false, true>}, {at[3], strip<S, false, true, true>}}}, {}}, arrays, start_of_it, any_flag_is_fog};
+    if constexpr (kBonesToo) {
+        f.path[1][0][0] = {at[4], strip<S, true, false, false>}, f.path[1][0][1] = {at[5], strip<S, true, true, false>};
+        f.path[1][1][0] = {at[6], strip<S, true, false, true>}, f.path[1][1][1] = {at[7], strip<S, true, true, true>};
+    }
+    return f;
+}
 
-// ---- Vu1StripPrelit
-constexpr Family kPrelit{{{{{0x28D0, loop<false, false, false, Colour::given>}, {0x25E0, loop<false, true, false, Colour::given>}},
-                          {{0x1C20, loop<false, false, true, Colour::given>}, {0x1848, loop<false, true, true, Colour::given>}}},
-                         {}},
-                        4};
-bool run_prelit(Call &c) { return run_family(c, kPrelit); }
+// ---- The modules, by the engine's names for them (Vu1Strip...).
+constexpr Family kPrelit = family<Shape{.colour = Colour::given, .behind = 0x60006}>({0x28D0, 0x25E0, 0x1C20, 0x1848, 0x2DF0, 0x2B68, 0x2388, 0x1EE8}, 4, start<kFogAt5>);
+constexpr Family kPrelitUncompressed = family<Shape{.colour = Colour::given, .floats = true}, false>({0x21E0, 0x1EE8, 0x1C70, 0x1838, 0x0000, 0x0000, 0x0000, 0x0000}, 4, start<kFogAt5>);
+constexpr Family kPrelitScaled = family<Shape{.colour = Colour::scaled, .behind = 0x4}, false>({0x21F8, 0x1F00, 0x1C68, 0x1878, 0x0000, 0x0000, 0x0000, 0x0000}, 4, start<kFogAt5 | kTintAt7>);
+constexpr Family kPrelitTexTransform = family<Shape{Colour::given, Texture::transformed}>({0x29D8, 0x2698, 0x1CF8, 0x1860, 0x2F28, 0x2C80, 0x2448, 0x1FC8}, 4, start<kFogAt5>);
+constexpr Family kPrelitScaledTexTransform = family<Shape{.colour = Colour::scaled, .texture = Texture::transformed, .behind = 0x3000000}>({0x2B20, 0x27A0, 0x1D50, 0x1880, 0x3070, 0x2DD0, 0x2548, 0x2028}, 4, start<kFogAt5 | kTintAt7>);
+constexpr Family kPrelitReflXYEnvmap = family<Shape{.colour = Colour::given, .texture = Texture::reflect_xy, .ahead = true}, false>({0x22A0, 0x1F08, 0x1C50, 0x1850, 0x0000, 0x0000, 0x0000, 0x0000}, 4, start<kFogAt5>);
+constexpr Family kPrelitReflXZEnvmap = family<Shape{.colour = Colour::given, .texture = Texture::reflect_xz, .ahead = true}, false>({0x22A0, 0x1F20, 0x1C50, 0x1848, 0x0000, 0x0000, 0x0000, 0x0000}, 4, start<kFogAt5>);
+constexpr Family kAmbient = family<Shape{.colour = Colour::constant, .behind = 0x60000}>({0x2900, 0x2580, 0x1C20, 0x1858, 0x2E00, 0x2B88, 0x2340, 0x1EC8}, 3, start<kFogAt5 | kAmbientAt7>);
+constexpr Family kAmbientReflEnvmap = family<Shape{.colour = Colour::constant, .texture = Texture::reflect_up, .ahead = true}>({0x28E0, 0x24E0, 0x1C68, 0x1858, 0x2F20, 0x2B90, 0x2278, 0x1F30}, 2, start<kFogAt5 | kAmbientAt7>);
+constexpr Family kConstantColor = family<Shape{Colour::constant}>({0x26C8, 0x2400, 0x1BA0, 0x1860, 0x2B98, 0x2950, 0x21C0, 0x1E48}, 3, start<kFogAt5 | kColourAt7>);
+constexpr Family kConstantColorTexTransform = family<Shape{.colour = Colour::constant, .texture = Texture::transformed, .behind = 0x60000}>({0x2A28, 0x2690, 0x1D00, 0x1870, 0x2F38, 0x2CC0, 0x2440, 0x1FC0}, 3, start<kFogAt5 | kColourAt7>);
+constexpr Family kConstantColorTexTransformUncompressed = family<Shape{.colour = Colour::constant, .texture = Texture::transformed, .floats = true, .behind = 0x6}, false>({0x2200, 0x1EE8, 0x1C78, 0x1850, 0x0000, 0x0000, 0x0000, 0x0000}, 3, start<kFogAt5 | kColourAt7>);
+constexpr Family kConstantColorProjtex = family<Shape{.colour = Colour::constant, .texture = Texture::projected, .colour_at = 8}, false>({0x2248, 0x1F08, 0x1CE0, 0x18D8, 0x0000, 0x0000, 0x0000, 0x0000}, 1, start<kFogAt6 | kColourAt8 | kProjected | kScaledMatrix>);
+constexpr Family kConstantColorProjtexUncompressed = family<Shape{.colour = Colour::constant, .texture = Texture::projected, .floats = true, .colour_at = 8, .behind = 0x6}, false>({0x21B8, 0x1EE0, 0x1CB8, 0x18C0, 0x0000, 0x0000, 0x0000, 0x0000}, 1, start<kFogAt6 | kColourAt8 | kProjected>, true);
+constexpr Family kConstantColorReflEnvmap = family<Shape{.colour = Colour::constant, .texture = Texture::reflect_up, .ahead = true}>({0x28E8, 0x24E8, 0x1C70, 0x1860, 0x2F28, 0x2B98, 0x2280, 0x1F38}, 2, start<kFogAt5 | kColourAt7>);
+constexpr Family kConstantColorReflEnvmapUncompressed = family<Shape{.colour = Colour::constant, .texture = Texture::reflect_down, .ahead = true}>({0x2808, 0x24D0, 0x1B68, 0x1860, 0x2E20, 0x2AB0, 0x2258, 0x1E30}, 2, start<kFogAt5 | kColourAt7>);
+constexpr Family kDiffuse = family<Shape{.colour = Colour::lit, .least = true}>({0x2BF8, 0x2798, 0x1D18, 0x1888, 0x31B8, 0x2EC8, 0x2518, 0x2020}, 3, start<kFogAt5 | kLitTo19>);
+constexpr Family kDiffuseUncompressed = family<Shape{.colour = Colour::lit, .floats = true, .least = true}>({0x2B60, 0x2790, 0x1D68, 0x1880, 0x3108, 0x2E28, 0x2530, 0x2058}, 3, start<kFogAt5 | kLitTo19>);
+constexpr Family kDiffuseTexTransform = family<Shape{.colour = Colour::lit, .texture = Texture::transformed, .least = true}>({0x2A90, 0x2690, 0x1C90, 0x18B0, 0x3090, 0x2D70, 0x23F0, 0x1FB8}, 3, start<kFogAt5 | kLitTo19>);
+constexpr Family kDiffuseScaled = family<Shape{Colour::lit}>({0x2C00, 0x27A0, 0x1D38, 0x18A8, 0x31B8, 0x2ED0, 0x2520, 0x2040}, 3, start<kFogAt5 | kLitTo19 | kLightScaled>);
+constexpr Family kDiffuseScaledTexTransform = family<Shape{Colour::lit, Texture::transformed}>({0x2BA0, 0x27A0, 0x1CB0, 0x18D0, 0x3188, 0x2E80, 0x2500, 0x1FD8}, 3, start<kFogAt5 | kLitTo19 | kLightScaled>);
+constexpr Family kSpecularMap = family<Shape{.colour = Colour::lit, .texture = Texture::sphere, .behind = 0x40000}>({0x2A48, 0x2688, 0x1C38, 0x18A0, 0x3010, 0x2CF8, 0x2448, 0x1F30}, 2, start<kFogAt5 | kLitTo22 | kLightScaled | kSphere>);
+constexpr Family kBrdfShadingNL = family<Shape{.colour = Colour::lit, .texture = Texture::shade_light, .ahead = true}>({0x2C70, 0x2838, 0x1D60, 0x18F8, 0x3380, 0x2FA0, 0x2570, 0x20B8}, 2, start<kFogAt5 | kLitTo19 | kLightScaled | kUnit | kUnitOnes>);
+constexpr Family kBrdfShadingNE = family<Shape{.colour = Colour::lit, .texture = Texture::shade_eye, .ahead = true}>({0x2D88, 0x2888, 0x1D70, 0x1910, 0x34E8, 0x30E0, 0x25A8, 0x20E0}, 2, start<kFogAt5 | kLitTo19 | kLightScaled | kUnit | kUnitOnes>);
+constexpr Family kRefraction = family<Shape{.colour = Colour::constant, .texture = Texture::refract, .ahead = true, .colour_at = 8}>({0x2BD8, 0x26B8, 0x1CC8, 0x18A8, 0x3230, 0x2EB0, 0x2420, 0x1FD0}, 2, start<kFogAt5 | kRefract>);
+constexpr Family kSpecular = family<Shape{.colour = Colour::specular, .ahead = true}>({0x30D8, 0x2B00, 0x1EA8, 0x19A0, 0x3898, 0x3450, 0x2798, 0x2248}, 3, start<kFogAt5 | kLitTo19 | kLightScaled | kHighlights | kUnit>);
+constexpr Family kSpecularAndPrelitScaled = family<Shape{.colour = Colour::specular_given, .ahead = true, .late = true}>({0x3298, 0x2D50, 0x2088, 0x19B8, 0x3AA8, 0x3620, 0x29E0, 0x2440}, 4, start<kFogAt5 | kLitTo19 | kLightScaled | kLightSmall | kHighlights | kUnit>);
+constexpr Family kChameleon = family<Shape{.colour = Colour::chameleon, .ahead = true, .behind = 0x5}>({0x3260, 0x2C68, 0x1F48, 0x19E8, 0x3AC8, 0x3628, 0x28F0, 0x2330}, 3, start<kFogAt5 | kLitTo19 | kLightScaled | kHighlights | kUnit | kTwoColours>);
+constexpr Family kChameleonPrelit = family<Shape{.colour = Colour::chameleon_given, .ahead = true, .one_set = true}>({0x3298, 0x2C28, 0x1F20, 0x19B8, 0x3B28, 0x3658, 0x28C8, 0x2308}, 4, start<kFogAt5 | kLitTo19 | kLightSmall | kHighlights | kUnit | kTwoColours>);
 
-// ---- Vu1StripDiffuse
-constexpr Family kDiffuse{{{{{0x2BF8, loop<false, false, false, Colour::lit>}, {0x2798, loop<false, true, false, Colour::lit>}},
-                           {{0x1D18, loop<false, false, true, Colour::lit>}, {0x1888, loop<false, true, true, Colour::lit>}}},
-                          {{{0x31B8, loop<true, false, false, Colour::lit>}, {}}, {}}},
-                         3};
-bool run_diffuse(Call &c) { return run_family(c, kDiffuse); }
-
-// ---- Vu1StripDiffuseScaledTexTransform (three stadiums only use it in ways that are not written here: those calls go back to the program)
-constexpr Family kTransform{{{{{}, {}}, {{}, {0x18D0, loop<false, true, true, Colour::lit, Texture::transformed>}}}, {}}, 3};
-bool run_transform(Call &c) { return run_family(c, kTransform); }
-
-// ---- Vu1StripSpecularMap
-constexpr Family kSpecular{{{}, {{{0x3010, loop<true, false, false, Colour::lit, Texture::sphere>}, {}}, {}}}, 3};
-bool run_specular(Call &c) { return run_family(c, kSpecular); }
+template <const Family &kFamily>
+bool run(Call &c) {
+    return run_family(c, kFamily);
+}
 
 // ---- Vu1SkyUntextured: x and y of a flat grid, a colour per vertex; the place of the texture coordinates in the packet stays as it is.
 __attribute__((noinline)) bool sky(Call &c, Batch &b) {
@@ -570,14 +864,96 @@ bool run_kick(Call &c) {
     return true;
 }
 
-const ps2::vu1native::Register g_prelit({"strip-prelit", "SLUS-20686", 0x1580, 818 * 8, 0x72F8F6A2E48AC565ull, run_prelit, true, 0,
-                                         "@28D0 vf1 vf2 vf3 vf4 @25E0 @1C20 vf1 vf2 vf3 vf4 vf5.w vf6.w vf18.zw @1848 vf5.w vf6.w vf18.zw"});
-const ps2::vu1native::Register g_diffuse({"strip-diffuse", "SLUS-20686", 0x1580, 939 * 8, 0xD7C621EB3029EC99ull, run_diffuse, true, 0xFu << 9,
-                                          "vf8.z vf19.z @2BF8 vf1 vf2 vf3 vf4 vf5.xyz vf6.xyz vf7.xyz @2798 vf5.xyz vf6.xyz vf7.xyz "
-                                          "@1D18 vf1 vf2 vf3 vf4 vf5 vf6 vf7.xyz vf18.zw @1888 vf5 vf6 vf7.xyz vf18.zw"});
-const ps2::vu1native::Register g_transform({"strip-diffuse-transform", "SLUS-20686", 0x1580, 933 * 8, 0xCA73643C56A08035ull, run_transform, true, 0xFu << 9,
-                                            "vf5 vf6 vf7.xyz vf8.z vf18.zw vf19.z vf23.xy vf24.xy vf30.xy"});
-const ps2::vu1native::Register g_specular({"strip-specular", "SLUS-20686", 0x1580, 886 * 8, 0x786F489DC2DD6372ull, run_specular, true, 0xFu << 9, "vf8.z vf22.z"});
+using ps2::vu1native::Register;
+// What the prologue leaves for a module: all of this may be read by its start.
+#define kFromPrologue " @1530 vf1 vf2 vf3 vf4 vf5 vf6 vf7 vf9 vf10 vf11 vf12 vf17.xyz vf18.zw vf19 vf20 vf21 vf23 vf24 vf30 vf31 "
+const Register g_prelit({"strip-prelit", "SLUS-20686", 0x1580, 818 * 8, 0x72F8F6A2E48AC565ull, run<kPrelit>, true, 0,
+    kFromPrologue
+    "@28D0 vf1 vf2 vf3 vf4 @1C20 vf1 vf2 vf3 vf4 vf18.zw vf5.w vf6.w @1848 vf18.zw vf5.w vf6.w @2388 vf18.zw vf5.w vf6.w @1EE8 vf18.zw vf5.w vf6.w", kStub});
+const Register g_prelit_uncompressed({"strip-prelit-float", "SLUS-20686", 0x1580, 438 * 8, 0x93D097E01630CECAull, run<kPrelitUncompressed>, false, 0,
+    kFromPrologue
+    "@21E0 vf1 vf2 vf3 vf4 @1C70 vf1 vf2 vf3 vf4 vf18.zw vf5.w vf6.w @1838 vf18.zw vf5.w vf6.w", kStub});
+const Register g_prelit_scaled({"strip-prelit-scaled", "SLUS-20686", 0x1580, 441 * 8, 0x7D4BE047ED3F35B9ull, run<kPrelitScaled>, false, 0,
+    "vf7" kFromPrologue
+    "@21F8 vf1 vf2 vf3 vf4 @1C68 vf1 vf2 vf3 vf4 vf18.zw vf5.w vf6.w @1878 vf18.zw vf5.w vf6.w", kStub});
+const Register g_prelit_tex_transform({"strip-prelit-transform", "SLUS-20686", 0x1580, 857 * 8, 0xE8AAF0B415F70643ull, run<kPrelitTexTransform>, false, 0,
+    "vf23.xy vf24.xy vf30.xy" kFromPrologue
+    "@29D8 vf1 vf2 vf3 vf4 @1CF8 vf1 vf2 vf3 vf4 vf18.zw vf5.w vf6.w @1860 vf18.zw vf5.w vf6.w @2448 vf18.zw vf5.w vf6.w @1FC8 vf18.zw vf5.w vf6.w", kStub});
+const Register g_prelit_scaled_tex_transform({"strip-prelit-scaled-transform", "SLUS-20686", 0x1580, 898 * 8, 0x6E54D4831B81DE1Dull, run<kPrelitScaledTexTransform>, false, 0,
+    "vf7 vf23.xy vf24.xy vf30.xy" kFromPrologue
+    "@2B20 vf1 vf2 vf3 vf4 @1D50 vf1 vf2 vf3 vf4 vf18.zw vf5.w vf6.w @1880 vf18.zw vf5.w vf6.w @2548 vf18.zw vf5.w vf6.w @2028 vf18.zw vf5.w vf6.w", kStub});
+const Register g_prelit_refl_xyenvmap({"strip-prelit-reflect-xy", "SLUS-20686", 0x1580, 462 * 8, 0x4F069122920A1C5Bull, run<kPrelitReflXYEnvmap>, false, 0,
+    kFromPrologue
+    "@22A0 vf17.xyz vf1 vf2 vf3 vf4 @1C50 vf1 vf2 vf3 vf4 vf18.zw vf5.w vf6.w @1850 vf18.zw vf5.w vf6.w", kStub});
+const Register g_prelit_refl_xzenvmap({"strip-prelit-reflect-xz", "SLUS-20686", 0x1580, 462 * 8, 0x4F6A58FB45A21B90ull, run<kPrelitReflXZEnvmap>, false, 0,
+    kFromPrologue
+    "@22A0 vf17.xyz vf1 vf2 vf3 vf4 @1C50 vf1 vf2 vf3 vf4 vf18.zw vf5.w vf6.w @1848 vf18.zw vf5.w vf6.w", kStub});
+const Register g_ambient({"strip-ambient", "SLUS-20686", 0x1580, 820 * 8, 0x64FA295FBCD5AB12ull, run<kAmbient>, false, 0,
+    "vf7" kFromPrologue
+    "@2900 vf1 vf2 vf3 vf4 @1C20 vf1 vf2 vf3 vf4 vf18.zw vf5.w vf6.w @1858 vf18.zw vf5.w vf6.w @2340 vf18.zw vf5.w vf6.w @1EC8 vf18.zw vf5.w vf6.w", kStub});
+const Register g_ambient_refl_envmap({"strip-ambient-reflect", "SLUS-20686", 0x1580, 856 * 8, 0xBA96A2AC8ABC7A1Eull, run<kAmbientReflEnvmap>, false, 0,
+    "vf7" kFromPrologue
+    "@28E0 vf17.xyz vf1 vf2 vf3 vf4 @1C68 vf1 vf2 vf3 vf4 vf18.zw vf5.w vf6.w @1858 vf18.zw vf5.w vf6.w @2278 vf18.zw vf5.w vf6.w @1F30 vf18.zw vf5.w vf6.w", kStub});
+const Register g_constant_color({"strip-constant", "SLUS-20686", 0x1580, 749 * 8, 0x571D7544FFB2DE40ull, run<kConstantColor>, false, 0,
+    "vf7" kFromPrologue
+    "@26C8 vf1 vf2 vf3 vf4 @1BA0 vf1 vf2 vf3 vf4 vf18.zw vf5.w vf6.w @1860 vf18.zw vf5.w vf6.w @21C0 vf18.zw vf5.w vf6.w @1E48 vf18.zw vf5.w vf6.w", kStub});
+const Register g_constant_color_tex_transform({"strip-constant-transform", "SLUS-20686", 0x1580, 859 * 8, 0x92706C276D63B520ull, run<kConstantColorTexTransform>, false, 0,
+    "vf7 vf23.xy vf24.xy vf30.xy" kFromPrologue
+    "@2A28 vf1 vf2 vf3 vf4 @1D00 vf1 vf2 vf3 vf4 vf18.zw vf5.w vf6.w @1870 vf18.zw vf5.w vf6.w @2440 vf18.zw vf5.w vf6.w @1FC0 vf18.zw vf5.w vf6.w", kStub});
+const Register g_constant_color_tex_transform_uncompressed({"strip-constant-transform-float", "SLUS-20686", 0x1580, 442 * 8, 0x7B264CC5DE12181Eull, run<kConstantColorTexTransformUncompressed>, false, 0,
+    "vf7 vf23.xy vf24.xy vf30.xy" kFromPrologue
+    "@2200 vf1 vf2 vf3 vf4 @1C78 vf1 vf2 vf3 vf4 vf18.zw vf5.w vf6.w @1850 vf18.zw vf5.w vf6.w", kStub});
+const Register g_constant_color_projtex({"strip-constant-projected", "SLUS-20686", 0x1580, 451 * 8, 0x3DCB8DCC05744A38ull, run<kConstantColorProjtex>, false, 0,
+    "vf8 vf23.xy vf24.xy vf30.xy vf31.xy" kFromPrologue
+    "@2248 vf1 vf2 vf3 vf4 @1CE0 vf1 vf2 vf3 vf4 vf18.zw vf6.w vf7.w @18D8 vf18.zw vf6.w vf7.w", kStub});
+const Register g_constant_color_projtex_uncompressed({"strip-constant-projected-float", "SLUS-20686", 0x1580, 433 * 8, 0x5721F97583FDFACEull, run<kConstantColorProjtexUncompressed>, false, 0,
+    "vf8 vf23.xy vf24.xy vf30.xy vf31.xy" kFromPrologue
+    "@21B8 vf1 vf2 vf3 vf4 @1CB8 vf1 vf2 vf3 vf4 vf18.zw vf6.w vf7.w @18C0 vf18.zw vf6.w vf7.w", kStub});
+const Register g_constant_color_refl_envmap({"strip-constant-reflect", "SLUS-20686", 0x1580, 857 * 8, 0x2E02DEFB9E63B874ull, run<kConstantColorReflEnvmap>, false, 0,
+    "vf7" kFromPrologue
+    "@28E8 vf17.xyz vf1 vf2 vf3 vf4 @1C70 vf1 vf2 vf3 vf4 vf18.zw vf5.w vf6.w @1860 vf18.zw vf5.w vf6.w @2280 vf18.zw vf5.w vf6.w @1F38 vf18.zw vf5.w vf6.w", kStub});
+const Register g_constant_color_refl_envmap_uncompressed({"strip-constant-reflect-float", "SLUS-20686", 0x1580, 824 * 8, 0x8598E5631D15FC3Aull, run<kConstantColorReflEnvmapUncompressed>, false, 0,
+    "vf7" kFromPrologue
+    "@2808 vf17.xyz vf1 vf2 vf3 vf4 @1B68 vf1 vf2 vf3 vf4 vf18.zw vf5.w vf6.w @1860 vf18.zw vf5.w vf6.w @2258 vf18.zw vf5.w vf6.w @1E30 vf18.zw vf5.w vf6.w", kStub});
+const Register g_diffuse({"strip-diffuse", "SLUS-20686", 0x1580, 939 * 8, 0xD7C621EB3029EC99ull, run<kDiffuse>, true, 0,
+    "vf9 vf10 vf11 vf12 vf8.z vf19.z" kFromPrologue
+    "@2BF8 vf1 vf2 vf3 vf4 vf5.xyz vf6.xyz vf7.xyz @2798 vf5.xyz vf6.xyz vf7.xyz @1D18 vf1 vf2 vf3 vf4 vf5.xyz vf6.xyz vf7.xyz vf18.zw vf5.w vf6.w @1888 vf5.xyz vf6.xyz vf7.xyz vf18.zw vf5.w vf6.w @2518 vf18.zw vf5.w vf6.w @2020 vf18.zw vf5.w vf6.w", kStub});
+const Register g_diffuse_uncompressed({"strip-diffuse-float", "SLUS-20686", 0x1580, 917 * 8, 0x0952294BE7E39567ull, run<kDiffuseUncompressed>, false, 0,
+    "vf9 vf10 vf11 vf12 vf8.z vf19.z" kFromPrologue
+    "@2B60 vf1 vf2 vf3 vf4 vf5.xyz vf6.xyz vf7.xyz @2790 vf5.xyz vf6.xyz vf7.xyz @1D68 vf1 vf2 vf3 vf4 vf5.xyz vf6.xyz vf7.xyz vf18.zw vf5.w vf6.w @1880 vf5.xyz vf6.xyz vf7.xyz vf18.zw vf5.w vf6.w @2530 vf18.zw vf5.w vf6.w @2058 vf18.zw vf5.w vf6.w", kStub});
+const Register g_diffuse_tex_transform({"strip-diffuse-transform", "SLUS-20686", 0x1580, 902 * 8, 0xF5182C06621A1A21ull, run<kDiffuseTexTransform>, false, 0,
+    "vf9 vf10 vf11 vf12 vf8.z vf19.z vf23.xy vf24.xy vf30.xy" kFromPrologue
+    "@2A90 vf1 vf2 vf3 vf4 vf5.xyz vf6.xyz vf7.xyz @2690 vf5.xyz vf6.xyz vf7.xyz @1C90 vf1 vf2 vf3 vf4 vf5.xyz vf6.xyz vf7.xyz vf18.zw vf5.w vf6.w @18B0 vf5.xyz vf6.xyz vf7.xyz vf18.zw vf5.w vf6.w @23F0 vf18.zw vf5.w vf6.w @1FB8 vf18.zw vf5.w vf6.w", kStub});
+const Register g_diffuse_scaled({"strip-diffuse-scaled", "SLUS-20686", 0x1580, 939 * 8, 0xF9297AC8B6EA7549ull, run<kDiffuseScaled>, false, 0,
+    "vf9 vf10 vf11 vf12 vf8.z vf19.z" kFromPrologue
+    "@2C00 vf1 vf2 vf3 vf4 vf5.xyz vf6.xyz vf7.xyz @27A0 vf5.xyz vf6.xyz vf7.xyz @1D38 vf1 vf2 vf3 vf4 vf5.xyz vf6.xyz vf7.xyz vf18.zw vf5.w vf6.w @18A8 vf5.xyz vf6.xyz vf7.xyz vf18.zw vf5.w vf6.w @2520 vf18.zw vf5.w vf6.w @2040 vf18.zw vf5.w vf6.w", kStub});
+const Register g_diffuse_scaled_tex_transform({"strip-diffuse-scaled-transform", "SLUS-20686", 0x1580, 933 * 8, 0xCA73643C56A08035ull, run<kDiffuseScaledTexTransform>, true, 0,
+    "vf9 vf10 vf11 vf12 vf8.z vf19.z vf23.xy vf24.xy vf30.xy" kFromPrologue
+    "@2BA0 vf1 vf2 vf3 vf4 vf5.xyz vf6.xyz vf7.xyz @27A0 vf5.xyz vf6.xyz vf7.xyz @1CB0 vf1 vf2 vf3 vf4 vf5.xyz vf6.xyz vf7.xyz vf18.zw vf5.w vf6.w @18D0 vf5.xyz vf6.xyz vf7.xyz vf18.zw vf5.w vf6.w @2500 vf18.zw vf5.w vf6.w @1FD8 vf18.zw vf5.w vf6.w", kStub});
+const Register g_specular_map({"strip-specular-map", "SLUS-20686", 0x1580, 886 * 8, 0x786F489DC2DD6372ull, run<kSpecularMap>, true, 0,
+    "vf9 vf10 vf11 vf12 vf8.z vf22.z" kFromPrologue
+    "@2A48 vf1 vf2 vf3 vf4 vf5.xyz vf6.xyz vf7.xyz vf19.xy vf20.xy vf21.xy @2688 vf5.xyz vf6.xyz vf7.xyz vf19.xy vf20.xy vf21.xy @1C38 vf1 vf2 vf3 vf4 vf5.xyz vf6.xyz vf7.xyz vf19.xy vf20.xy vf21.xy vf18.zw vf5.w vf6.w @18A0 vf5.xyz vf6.xyz vf7.xyz vf19.xy vf20.xy vf21.xy vf18.zw vf5.w vf6.w @2448 vf18.zw vf5.w vf6.w @1F30 vf18.zw vf5.w vf6.w", kStub});
+const Register g_brdf_shading_nl({"strip-shade-light", "SLUS-20686", 0x1580, 996 * 8, 0x1E7A6E69E169D3AFull, run<kBrdfShadingNL>, false, 0,
+    "vf9 vf10 vf11 vf12 vf7.w vf8.z vf18.y vf19.z" kFromPrologue
+    "@2C70 vf17.xyz vf1 vf2 vf3 vf4 vf5.xyz vf6.xyz vf7.xyz @2838 vf5.xyz vf6.xyz vf7.xyz @1D60 vf1 vf2 vf3 vf4 vf5.xyz vf6.xyz vf7.xyz vf18.zw vf5.w vf6.w @18F8 vf5.xyz vf6.xyz vf7.xyz vf18.zw vf5.w vf6.w @2570 vf18.zw vf5.w vf6.w @20B8 vf18.zw vf5.w vf6.w", kStub});
+const Register g_brdf_shading_ne({"strip-shade-eye", "SLUS-20686", 0x1580, 1041 * 8, 0x70EF8D0BDF3D7E98ull, run<kBrdfShadingNE>, false, 0,
+    "vf9 vf10 vf11 vf12 vf7.w vf8.z vf18.xy vf19.z" kFromPrologue
+    "@2D88 vf17.xyz vf1 vf2 vf3 vf4 vf5.xyz vf6.xyz vf7.xyz @2888 vf5.xyz vf6.xyz vf7.xyz @1D70 vf1 vf2 vf3 vf4 vf5.xyz vf6.xyz vf7.xyz vf18.zw vf5.w vf6.w @1910 vf5.xyz vf6.xyz vf7.xyz vf18.zw vf5.w vf6.w @25A8 vf18.zw vf5.w vf6.w @20E0 vf18.zw vf5.w vf6.w", kStub});
+const Register g_refraction({"strip-refraction", "SLUS-20686", 0x1580, 954 * 8, 0x0BD00CF79B650B7Eull, run<kRefraction>, false, 0,
+    "vf7.w vf8" kFromPrologue
+    "@2BD8 vf17.xyz vf1 vf2 vf3 vf4 @1CC8 vf1 vf2 vf3 vf4 vf18.zw vf5.w vf6.w @18A8 vf18.zw vf5.w vf6.w @2420 vf18.zw vf5.w vf6.w @1FD0 vf18.zw vf5.w vf6.w", kStub});
+const Register g_specular({"strip-specular", "SLUS-20686", 0x1580, 1159 * 8, 0x93A1F2559BE20E59ull, run<kSpecular>, false, 0,
+    "vf9 vf10 vf11 vf12.xyz vf7.w vf8.z vf19.z" kFromPrologue
+    "@30D8 vf17.xyz vf1 vf2 vf3 vf4 vf5.xyz vf6.xyz vf7.xyz @2B00 vf5.xyz vf6.xyz vf7.xyz @1EA8 vf1 vf2 vf3 vf4 vf5.xyz vf6.xyz vf7.xyz vf18.zw vf5.w vf6.w @19A0 vf5.xyz vf6.xyz vf7.xyz vf18.zw vf5.w vf6.w @2798 vf18.zw vf5.w vf6.w @2248 vf18.zw vf5.w vf6.w", kStub});
+const Register g_specular_and_prelit_scaled({"strip-specular-prelit", "SLUS-20686", 0x1580, 1225 * 8, 0xC57ADC1163D14392ull, run<kSpecularAndPrelitScaled>, false, 0,
+    "vf9 vf10 vf11 vf12.xyz vf7.w vf8.z vf19.z" kFromPrologue
+    "@3298 vf17.xyz vf1 vf2 vf3 vf4 vf5.xyz vf6.xyz vf7.xyz @2D50 vf5.xyz vf6.xyz vf7.xyz @2088 vf1 vf2 vf3 vf4 vf5.xyz vf6.xyz vf7.xyz vf18.zw vf5.w vf6.w @19B8 vf5.xyz vf6.xyz vf7.xyz vf18.zw vf5.w vf6.w @29E0 vf18.zw vf5.w vf6.w @2440 vf18.zw vf5.w vf6.w", kStub});
+const Register g_chameleon({"strip-chameleon", "SLUS-20686", 0x1580, 1229 * 8, 0x4C8C180F7B2A82CDull, run<kChameleon>, false, 0,
+    "vf9 vf10 vf11 vf12.xyz vf7.w vf8.z vf19.z" kFromPrologue
+    "@3260 vf17.xyz vf1 vf2 vf3 vf4 vf5.xyz vf6.xyz vf7.xyz @2C68 vf5.xyz vf6.xyz vf7.xyz @1F48 vf1 vf2 vf3 vf4 vf5.xyz vf6.xyz vf7.xyz vf18.zw vf5.w vf6.w @19E8 vf5.xyz vf6.xyz vf7.xyz vf18.zw vf5.w vf6.w @28F0 vf18.zw vf5.w vf6.w @2330 vf18.zw vf5.w vf6.w", kStub});
+const Register g_chameleon_prelit({"strip-chameleon-prelit", "SLUS-20686", 0x1580, 1241 * 8, 0xA7134798E996CDF0ull, run<kChameleonPrelit>, false, 0,
+    "vf9 vf10 vf11 vf12.xyz vf7.w vf8.z vf19.z" kFromPrologue
+    "@3298 vf17.xyz vf1 vf2 vf3 vf4 vf5.xyz vf6.xyz vf7.xyz @2C28 vf5.xyz vf6.xyz vf7.xyz @1F20 vf1 vf2 vf3 vf4 vf5.xyz vf6.xyz vf7.xyz vf18.zw vf5.w vf6.w @19B8 vf5.xyz vf6.xyz vf7.xyz vf18.zw vf5.w vf6.w @28C8 vf18.zw vf5.w vf6.w @2308 vf18.zw vf5.w vf6.w", kStub});
 
 const ps2::vu1native::Register g_sky({"sky", "SLUS-20686", 0x1580, 152 * 8, 0x0763F6EBB29BB407ull, run_sky, true, 0, "@1A00 vf1 vf2 vf3 vf4"});
 const ps2::vu1native::Register g_wake({"wake", "SLUS-20686", 0x1580, 287 * 8, 0xC02866BF4290F133ull, run_wake, true, 0, "vf5.x vf6.y vf7.z vf8.w vf9.w"});
