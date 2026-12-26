@@ -377,7 +377,7 @@ void import_image(const std::string &image, bool asked) {
         if (fs::exists(target, error)) {
             if (std::find(before.begin(), before.end(), line) == before.end())
                 std::fprintf(stderr, "[card] import: %s has \"%s\", and so has the save folder (%s): the save folder's is kept, the image's is not taken\n", image.c_str(),
-                             e.name.c_str(), os::utf8(target).c_str());
+                             e.name.c_str(), (g_root + "/" + encode(e.name)).c_str());
             continue;
         }
         if (std::find(before.begin(), before.end(), line) != before.end()) continue;  // taken before and deleted since, in the game or by hand
@@ -405,7 +405,7 @@ void import_image(const std::string &image, bool asked) {
             continue;
         }
         std::fprintf(stderr, "[card] import: took \"%s\" from the card image %s into %s (%zu files, %zu bytes). The image is not changed.\n", e.name.c_str(), image.c_str(),
-                     os::utf8(target).c_str(), files, bytes);
+                     (g_root + "/" + encode(e.name)).c_str(), files, bytes);
         std::FILE *f = os::open(imported_list_file(), "ab");
         if (f) {
             std::fprintf(f, "%s\n", line.c_str());
