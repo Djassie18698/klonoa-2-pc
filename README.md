@@ -1,11 +1,11 @@
-# Splashdown: Rides Gone Wild, PC port (work in progress)
+# Splashdown: Rides Gone Wild, PC recompilation (work in progress)
 
-An unofficial native PC port of *Splashdown: Rides Gone Wild* (PS2, 2003, USA version SLUS-20686), built from your own
-copy of the game. The game's PS2 code is translated to C++ and compiled for x86-64, and the PS2 hardware around it is
-being replaced by PC code one layer at a time: renderer, sound, files, controller, saving. The game stays playable after
-every step.
+An unofficial static recompilation of *Splashdown: Rides Gone Wild* (PS2, 2003, USA version SLUS-20686) for Windows.
+**You give it the ISO of your own disc, and it builds the PC game from it**: the game's PS2 code is translated to C++
+and compiled for x86-64, and the PS2 hardware around it is replaced by PC code one layer at a time: renderer, sound,
+files, controller, saving.
 
-**This repository contains no game code and no game data.** You need your own disc. Nothing here runs without it.
+**This repository contains no game code and no game data.** Everything comes from your disc image, on your PC.
 
 ![Port progress](assets/sd2-progress.svg)
 
@@ -26,10 +26,9 @@ ones.
 | Sound | 95% | `██████████` | Own sound engine, matches the emulated chip in the compared scenes. The echo effect is not ported; menu music after quitting a race starts about 0.15 s late. |
 | Renderer | 85% | `████████░░` | Direct3D 11 renderer made for this game, 2x to 4x resolution, 60 fps. It still takes PS2-style draw commands. Some overlapping transparent shapes blend slightly wrong. |
 | Vertex programs (VU1) | 5% | `░░░░░░░░░░` | 2 of about 25 modules rewritten as PC code (off by default). The rest, the water among them, run as translated PS2 vector-unit code. |
-| Films | 0% | `░░░░░░░░░░` | Still played through the emulated PS2 film decoder. |
-| Runs without a disc image | 0% | `░░░░░░░░░░` | Films and streamed music are still read from the disc image. |
+| Films | 0% | `░░░░░░░░░░` | Still played through the emulated PS2 film decoder, read from your disc image. |
 | Played and checked | 5% | `░░░░░░░░░░` | Menus, films and arcade races on two tracks, mostly by scripted runs. Career, Versus and most tracks are not played yet. |
-| **Total** | **63%** | `██████░░░░` | Plain average of the rows above. |
+| **Total** | **69%** | `███████░░░` | Plain average of the rows above. |
 <!-- progress:end -->
 
 The numbers come from [`port/splashdown2/progress.json`](port/splashdown2/progress.json);
@@ -44,24 +43,34 @@ The numbers come from [`port/splashdown2/progress.json`](port/splashdown2/progre
 ## What does not
 
 - The vertex programs (the water above all) are still translated PS2 vector-unit code, not PC shaders.
-- Films go through the emulated PS2 film decoder, and films and music still need the disc image.
+- Films go through the emulated PS2 film decoder.
 - Most of the game has not been played on the port yet: Career, Versus and most tracks.
-- Windows only so far.
+- Windows only so far. Only the US disc (SLUS-20686) is supported.
 
-## Building it
+## Building it from your disc
 
-You need Windows 10 or 11, your own dump of the US disc as an ISO, and Git Bash. The tools are downloaded by the setup
-script.
+You need Windows 10 or 11, [Git for Windows](https://git-scm.com/download/win), about 6 GB of free space, and an ISO
+of your own US disc.
+
+1. Download this repository (green **Code** button, *Download ZIP*, and extract it; or `git clone`).
+2. Drag your ISO onto **`Build Splashdown.cmd`**.
+3. When it says *Done*, start **`Play Splashdown.cmd`**.
+
+The build downloads its compiler and tools the first time (about 1 GB, into the `tools` folder, nothing is installed
+on the PC), checks that the image is the right disc, translates the game, lets it play by itself without a window up to
+a race to find the code and vector programs a race uses, and compiles the result. Expect it to take a good while. From
+Git Bash it is one line:
 
 ```sh
-bash scripts/setup.sh --native-only
-bash scripts/port.sh splashdown2 /path/to/your/disc.iso --native-only --no-explore
+bash scripts/splashdown.sh /path/to/your/disc.iso
 ```
 
-Then start `build/native-splashdown2/ps2run.exe` as described in
-[README-ps2-native-recomp.md](README-ps2-native-recomp.md). The game-specific code is in
-[`port/splashdown2/`](port/splashdown2); the switch `PS2_NATIVE` turns the native parts on and off by group
-(`files`, `pad`, `sound`, `card`), `PS2_NATIVE_DISC` names the folder with the extracted disc.
+The game keeps reading films and music from your disc image, so keep the ISO where it is (or the copy in
+`games/splashdown2`). Saves are plain files in `games/splashdown2/saves`.
+
+The game-specific code is in [`port/splashdown2/`](port/splashdown2). The switch `PS2_NATIVE` turns the native parts
+on and off by group (`files`, `pad`, `sound`, `card`); `PS2_GS=pcsx2` picks the other renderer and `PS2_SCALE=2..4`
+the resolution. More about the tool underneath: [README-ps2-native-recomp.md](README-ps2-native-recomp.md).
 
 ## Credits and licence
 
