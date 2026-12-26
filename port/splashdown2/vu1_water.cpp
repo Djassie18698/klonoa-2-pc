@@ -34,6 +34,37 @@ struct Out {
 inline std::uint8_t *at(Call &c, std::uint32_t q) { return c.mem + q * 16; }
 inline std::uint32_t word(Call &c, std::uint32_t q, unsigned lane) { return load_u32(at(c, q) + lane * 4); }
 
+// The lengths of the normals (a - 127, y, b - 127) with a and b bytes and one y for the whole game: a grid of water has few different
+// ones, so they are kept. `key` is what an entry was made from, y included (0: empty; a real key has bit 16 set).
+struct NormalLengths {
+    static constexpr std::uint32_t kEntries = 4096;
+    std::uint32_t y = 0, key[kEntries] = {};
+    float length[kEntries];
+
+    // false: an entry is missing or a component is no byte, the lengths are to be worked out (and handed to put)
+    bool get(const std::uint32_t *a, const std::uint32_t *b, std::uint32_t with_y, float *out) {
+        if (with_y != y) {
+            std::memset(key, 0, sizeof key);
+            y = with_y;
+        }
+        bool all = true;
+        for (unsigned i = 0; i < kRow; ++i) {
+            const std::uint32_t k = 0x10000u | a[i] << 8 | b[i], slot = (k * 0x9E3779B1u) >> 20;
+            all &= key[slot] == k && (a[i] | b[i]) < 256u;
+            out[i] = length[slot];
+        }
+        return all;
+    }
+    void put(const std::uint32_t *a, const std::uint32_t *b, const float *from) {
+        for (unsigned i = 0; i < kRow; ++i) {
+            if ((a[i] | b[i]) >= 256u) continue;
+            const std::uint32_t k = 0x10000u | a[i] << 8 | b[i], slot = (k * 0x9E3779B1u) >> 20;
+            key[slot] = k, length[slot] = from[i];
+        }
+    }
+};
+NormalLengths g_normals;
+
 __attribute__((noinline)) void row(Call &c, const Out &out) {
     Vu0Regs &r = c.r;
     // the depths as floats, one per quadword
@@ -69,12 +100,14 @@ __attribute__((noinline)) void row(Call &c, const Out &out) {
     }
 
     constexpr unsigned kGroups = kLanes / 8;
-    // [0..2] the normals, [3..5] the directions from the eye: their lengths are taken together
+    // [0..2] the normals, [3..5] the directions from the eye
     F8 x[2 * kGroups], y[2 * kGroups], z[2 * kGroups], length[2 * kGroups], pos[3][kGroups];
+    alignas(32) std::uint32_t normal_a[kLanes], normal_b[kLanes];
     for (unsigned g = 0; g < kGroups; ++g) {
         I8 height, nx, nz, depth, unused1, unused2;
         columns3(at(c, kPoints + g * 8), height, nx, nz);
         columns3(at(c, kDepthFloats + g * 8), depth, unused1, unused2);
+        _mm256_store_si256(reinterpret_cast<I8 *>(normal_a + g * 8), nx), _mm256_store_si256(reinterpret_cast<I8 *>(normal_b + g * 8), nz);
         x[g] = _mm256_sub_ps(_mm256_cvtepi32_ps(nx), splat(127.0f));
         y[g] = normal_y;
         z[g] = _mm256_sub_ps(_mm256_cvtepi32_ps(nz), splat(127.0f));
@@ -90,8 +123,22 @@ __attribute__((noinline)) void row(Call &c, const Out &out) {
         y[kGroups + g] = _mm256_sub_ps(pos[1][g], eye[1]);
         z[kGroups + g] = _mm256_sub_ps(pos[2][g], eye[2]);
     }
-    lengths(x, y, z, length, 2 * kLanes);
-
+    // the lanes past what is stored must not cost time with whatever lies there
+    for (F8 *const v : {x + kGroups, y + kGroups, z + kGroups})
+        for (unsigned i = kStored; i < kLanes; ++i) std::memcpy(reinterpret_cast<float *>(v) + i, v, 4);
+    lengths(x + kGroups, y + kGroups, z + kGroups, length + kGroups, kLanes);
+    if (!g_normals.get(normal_a, normal_b, r.vf[3].w[1], reinterpret_cast<float *>(length))) {
+        lengths(x, y, z, length, kLanes);
+        g_normals.put(normal_a, normal_b, reinterpret_cast<const float *>(length));
+    } else {
+        // the point past the row: what lies there is no normal
+        float *const all = reinterpret_cast<float *>(length);
+        ps2::Reg128 v{};
+        std::memcpy(&v.w[0], reinterpret_cast<const float *>(x) + kRow, 4);
+        std::memcpy(&v.w[1], reinterpret_cast<const float *>(y) + kRow, 4);
+        std::memcpy(&v.w[2], reinterpret_cast<const float *>(z) + kRow, 4);
+        all[kRow] = as_float(ps2::vuops::efu_root(ps2::vuops::efu_squares(v)));
+    }
     for (unsigned g = 0; g < kGroups; ++g) {
         const F8 nq = reciprocal(length[g]), distance = length[kGroups + g], vq = reciprocal(distance);
         const F8 nx = _mm256_mul_ps(x[g], nq), ny = _mm256_mul_ps(y[g], nq), nz = _mm256_mul_ps(z[g], nq);

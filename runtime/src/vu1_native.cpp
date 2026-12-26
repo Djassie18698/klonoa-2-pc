@@ -20,6 +20,8 @@ struct Entry {
     std::string mode;
     std::uint32_t lanes[32] = {};  // verify: the lanes of each VF register to compare (bit n = lane n), from Module::vf_checked and ::live
     std::uint32_t integers = 0;    // and the integer registers
+    // verify and shadow, where one of the two sides sends nothing: the time of the handler (verify) and of the program (shadow) alone
+    unsigned long long native_ticks = 0, program_ticks = 0;
     unsigned long long calls = 0, handled = 0, refused = 0, compared = 0, differed = 0;
 };
 
@@ -43,6 +45,22 @@ Vu0Regs g_before, g_native;
 std::vector<std::uint8_t> g_before_mem, g_native_mem;
 std::uint32_t g_pending_pc = 0;
 
+unsigned long long g_program_start = 0, g_kick_ticks = 0;
+unsigned long long ticks() {
+#if defined(__x86_64__)
+    return __builtin_ia32_rdtsc();
+#else
+    return 0;
+#endif
+}
+
+struct KickTime {
+    unsigned long long start = g_stats ? ticks() : 0;
+    ~KickTime() {
+        if (g_stats) g_kick_ticks += ticks() - start;
+    }
+};
+
 std::uint64_t fnv(const std::uint8_t *p, std::size_t n) {
     std::uint64_t h = 0xCBF29CE484222325ull;
     for (std::size_t i = 0; i < n; ++i) h = (h ^ p[i]) * 0x100000001B3ull;
@@ -55,6 +73,8 @@ void report() {
         std::fprintf(stderr, "[vu1-native] %s%s%s: %llu calls, %llu handled, %llu refused", e.module.name, e.verify ? " (verify)" : "", e.mode.empty() ? "" : (" (" + e.mode + ")").c_str(),
                      e.calls, e.handled, e.refused);
         if (e.verify) std::fprintf(stderr, ", %llu compared, %llu differed", e.compared, e.differed);
+        if (!e.shadow && e.handled) std::fprintf(stderr, ", the handler %.0f ticks a call without its kicks", static_cast<double>(e.native_ticks) / static_cast<double>(e.handled));
+        if (e.shadow && e.compared) std::fprintf(stderr, ", the program %.0f ticks a call", static_cast<double>(e.program_ticks) / static_cast<double>(e.compared));
         std::fprintf(stderr, "\n");
     }
 }
@@ -142,6 +162,7 @@ bool any() {
 // is more than the memory holds ends it too, and a packet without an end is closed for the GIF.
 void kick(Call &c, std::uint32_t address) {
     if (g_dry) return;
+    const KickTime time;
     const std::uint32_t first = address & (kQwords - 1);
     std::uint32_t end = 0;
     bool eop = false;
@@ -173,6 +194,7 @@ void kick(Call &c, std::uint32_t address) {
 
 void send(Call &, const void *packet, std::uint32_t count) {
     if (g_dry || !count) return;
+    const KickTime time;
     gif::transfer(1, static_cast<const std::uint8_t *>(packet), count);
 }
 
@@ -210,8 +232,10 @@ bool dispatch(Vu0Regs &r, std::uint8_t *mem, const std::uint8_t *code, std::uint
         ++e.calls;
         Call call{r, mem, pc, top, itop, e.mode};
         if (!e.verify) {
+            const unsigned long long start = g_stats ? ticks() : 0, kicks = g_kick_ticks;
             if (e.module.run(call)) {
                 ++e.handled;
+                if (g_stats) e.native_ticks += ticks() - start - (g_kick_ticks - kicks);
                 return true;
             }
             ++e.refused;
@@ -220,7 +244,10 @@ bool dispatch(Vu0Regs &r, std::uint8_t *mem, const std::uint8_t *code, std::uint
         g_before = r;
         g_before_mem.assign(mem, mem + kQwords * 16);
         g_dry = !e.shadow;
+        const unsigned long long start = ticks();
         const bool done = e.module.run(call);
+        g_program_start = ticks();
+        if (done) e.native_ticks += g_program_start - start;
         g_dry = false;
         g_program_dry = e.shadow && done;
         if (done) {
@@ -234,6 +261,7 @@ bool dispatch(Vu0Regs &r, std::uint8_t *mem, const std::uint8_t *code, std::uint
         }
         r = g_before;
         std::memcpy(mem, g_before_mem.data(), kQwords * 16);
+        g_program_start = ticks();
         return false;
     }
     return false;
@@ -241,6 +269,7 @@ bool dispatch(Vu0Regs &r, std::uint8_t *mem, const std::uint8_t *code, std::uint
 
 void compare(Vu0Regs &r, std::uint8_t *mem) {
     Entry &e = *g_pending;
+    e.program_ticks += ticks() - g_program_start;
     g_pending = nullptr;
     g_program_dry = false;
     ++e.compared;
