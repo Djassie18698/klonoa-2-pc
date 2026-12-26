@@ -40,7 +40,7 @@
     {
       "name": "Vertex programs (VU1)",
       "percent": 45,
-      "state": "8 of the game's 53 modules run as PC code (C++ with AVX2), the water, sky, wake and foam among them, with 0 differences on three tracks. They cover most of the time: translated PS2 vector-unit code is down from about 8 ms to 0.65 ms a frame. The other modules, the clipper and per-object setup are still translated code, and none are GPU shaders."
+      "state": "9 of the game's 53 modules run as PC code (C++ with AVX2), the water, sky, wake and foam among them, with 0 differences in about 670 million compared calls over all courses. They cover most of the time: translated PS2 vector-unit code is down from about 8 ms to 0.65 ms a frame. The other modules, the clipper and per-object setup are still translated code, and none are GPU shaders."
     },
     {
       "name": "Films",
@@ -49,8 +49,8 @@
     },
     {
       "name": "Played and checked",
-      "percent": 10,
-      "state": "Menus, films, arcade races on four tracks and split-screen Versus, by scripted runs and picture comparisons. Nobody has played it through by hand; Career and most tracks are not played yet."
+      "percent": 40,
+      "state": "By scripted runs without a window: a full 3-lap race to the results, pause menu, all 47 Arcade choices, all 14 Training lessons, a Career win saved and resumed, Warehouse, Options, Versus, and 10 game minutes without a halt. Nobody has played it through by hand; later Career races, the ending and finishing other event types are not checked."
     }
   ]
 }
