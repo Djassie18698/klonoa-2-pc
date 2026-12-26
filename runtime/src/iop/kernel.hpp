@@ -72,6 +72,7 @@ enum JobKind : std::uint32_t {
     kJobSifReply,
     kJobUsbFrame,
     kJobUsbPortReset,
+    kJobHleComplete,  // a: the server whose held call is answered now (sif::complete_call_at)
     kJobCount
 };
 struct Job {

@@ -5,7 +5,8 @@
 // port/splashdown2/sound (sd2snd) takes the same calls and makes the same sound without the IOP and without the chip. This file puts
 // it into the game:
 //   - the two modules are not loaded (sif::set_module_filter), so none of their code runs and nobody touches the chip;
-//   - the three servers are HLE servers that hand each call to sd2snd::Driver::rpc and answer at once;
+//   - the three servers are HLE servers that hand each call to sd2snd::Driver::rpc. A single command is answered
+//     after the time the module took for it (answer_usec), so loading a menu or a course takes the same time either way;
 //   - the engine's mix takes the chip's place in the chip's own batch of 32 samples (spu2::set_source), so it goes the same way out:
 //     the host's sound queue, PS2_DUMP_AUDIO, PS2_AUDIO_DUMP, and it stays tied to emulated time;
 //   - film sound: the EE's film player copies PCM into an IOP buffer whose address command 27 gives it; that buffer is real IOP
@@ -113,6 +114,21 @@ void render(std::int16_t *out, std::size_t frames) {
     g_counts.peak = std::max(g_counts.peak, peak);
 }
 
+// How long the game's own driver took to answer a single command, measured with it in this runtime: it takes a command once in a pass of
+// its loop (1.1 ms), and a sound is read from the disc first (1.5 ms and 0.94 ms a sector; 83 loads from 1 to 55 sectors). The game waits
+// for the answer. PS2_NATIVE_SOUND_WAIT=0 answers at once.
+std::uint32_t answer_usec(std::uint32_t method, const std::uint8_t *sent, std::size_t size) {
+    static const bool wait = os::env("PS2_NATIVE_SOUND_WAIT") != "0";
+    if (!wait) return 0;
+    if (method == sd2snd::kInit) return 70000;            // it sets up the chip, its memory and its threads
+    if (method == sd2snd::kShowMemoryUsed) return 19900;  // it prints a table
+    std::uint32_t w[8] = {};
+    std::memcpy(w, sent, std::min(size, sizeof w));
+    const bool there = (w[1] & 0xFF) == 1;  // the sound is loaded already
+    if (method == sd2snd::kLoadSoundCD && !there && w[6] < 0x4000) return 1500 + 940 * w[6];
+    return 1100;
+}
+
 bool serve(std::uint32_t server, std::uint32_t method, std::uint32_t args, std::uint32_t args_size, std::uint32_t ret, std::uint32_t ret_size) {
     if (!g_driver) return true;
     // the bytes the EE sent, as they are in its memory now (a batch is sent without waiting: the EE may reuse the buffer after the call)
@@ -127,7 +143,11 @@ bool serve(std::uint32_t server, std::uint32_t method, std::uint32_t args, std::
         std::memcpy(g_ram + ret, reply, back);
         watch_span(ret, back, "sd2snd:reply");
     }
-    if (snapshot::speculating()) return true;
+    // the answer waits as long as the module's did; the calls that come meanwhile wait for it, as they did for the module's one thread
+    const std::uint32_t usec = server == sd2snd::kServerNormal ? answer_usec(method, sent.data(), sent.size()) : 0;
+    const bool answered = usec == 0;
+    if (!answered) sif::complete_call_at(iop::kernel::now() + iop::kernel::usec_to_cycles(usec), server);
+    if (snapshot::speculating()) return answered;
     if (server == sd2snd::kServerNormal) ++g_counts.normal;
     else ++g_counts.batches;
     if (g_trace) {
@@ -146,7 +166,7 @@ bool serve(std::uint32_t server, std::uint32_t method, std::uint32_t args, std::
                 std::fprintf(stderr, "[sd2snd]   batched command %u (%08X %08X %08X %08X %08X %08X %08X %08X %08X)\n", c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7], c[8], c[9]);
             }
     }
-    return true;
+    return answered;
 }
 
 // The engine takes the game's sound: its servers under the three ids, its mix in the chip's place. `fresh`: with an engine as after
