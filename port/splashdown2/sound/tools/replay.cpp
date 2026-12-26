@@ -166,6 +166,15 @@ struct Writes {
         value &= 0xFFFFu;
         std::deque<Write> &q = by_register[static_cast<std::uint32_t>(core) << 16 | offset];
         while (!q.empty() && q.front().batch < now) q.pop_front();
+        if (mask && offset < 0x1A8 && offset >= 0x1A0) {  // the recorded driver keys both sides of a stereo stream with one write
+            for (std::size_t i = 0; i < q.size() && q[i].batch <= now + kWindow; ++i)
+                if (value && (q[i].value & value) == value) {
+                    batch = q[i].batch;
+                    q[i].value &= ~value;
+                    return true;
+                }
+            return false;
+        }
         for (std::size_t i = 0; i < q.size() && q[i].batch <= now + kWindow; ++i)
             if (q[i].value == value) {
                 batch = q[i].batch;
@@ -300,7 +309,7 @@ int main(int argc, char **argv) {
                 ++writes.unmatched_at[offset < 0x180 ? offset & 0xFu : offset];
                 char text[96];
                 std::snprintf(text, sizeof text, "%.4f s core %d register 0x%X = 0x%X", now, core, offset, value);
-                if (writes.first.size() < 12) writes.first.push_back(text);
+                if (writes.first.size() < (verbose ? 100000u : 12u)) writes.first.push_back(text);
                 return false;
             }
             ++writes.matched;
@@ -328,12 +337,15 @@ int main(int argc, char **argv) {
         now = static_cast<double>(cycles) / 36864000.0;
     };
     const std::uint64_t last = end > 0 ? static_cast<std::uint64_t>(end * 36864000.0) : events.back().cycles + 36864000ull / 2;
+    bool pass_waits = false;
     for (std::size_t i = 0; i < events.size(); ++i) {
         const Event &e = events[i];
         if (e.cycles > last) break;
+        // A pass takes the waiting batch first and slews the volumes after it; its probe is at its start, before those of the batch's commands.
+        if (pass_waits && (e.command < 0 ? e.name != "*PrivateStopVoice" : !in_batch(e.command))) driver.service(), pass_waits = false;
         advance(e.cycles);
         if (e.command < 0) {
-            if (e.name == "*ServiceVoices" && passes_from_log) driver.service();
+            if (e.name == "*ServiceVoices" && passes_from_log) pass_waits = true;
             else if (e.name == "*PlayStream" && starts_from_log) driver.force_stream_start(e.w[0]);
             else if (e.name == "*PrivateStopVoice") recorded_stops.push_back({now, static_cast<std::int32_t>(e.w[0])});
             continue;

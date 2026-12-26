@@ -33,9 +33,19 @@ lines = open(src, errors='replace').read().split('\n')
 probe = re.compile(r'\[iop-probe\] 0x([0-9A-F]+) a0 ([0-9A-F]+) .* time (\d+)')
 kon = re.compile(r'\[spu2\] ([0-9.]+) s core (\d) reg 0x1A[02] = 0x([0-9A-F]+)')
 plays, kons, n = [], [], 0
+# The chip's batches can lag the IOP's clock by one or two (a slice of the IOP runs before the batch that is due). The log is in order, so a
+# command that comes before a register write of batch b was heard in batch b at the latest: its time is taken back to that.
+chip_t0, held, moved = None, [], 0
+def flush(batch=None):
+    global moved
+    for t, text in held:
+        if batch is not None and chip_t0 is not None and t > chip_t0 + batch * 24576: t = chip_t0 + batch * 24576; moved += 1
+        out.write('%12d %s\n' % (t, text))
+    held.clear()
 for i, l in enumerate(lines):
     if l.startswith('[spu2-w] '):
         writes.write(l[9:] + '\n')
+        flush(int(l.split()[1]))
         continue
     m = probe.match(l)
     if m:
@@ -49,12 +59,15 @@ for i, l in enumerate(lines):
             w = mem.split()
             mem = '%08X' % ((int(w[1], 16) - 0x15020) // 0x6000) if len(w) > 1 else ''
         elif name == 'PlaySound(8)' and mem.split()[1] == '00000000': plays.append(t)
-        out.write('%12d %-22s %s\n' % (t, name, mem)); n += 1
+        held.append((t, '%-22s %s' % (name, mem))); n += 1
         continue
-    if l.startswith('[spu2] first batch at IOP time '): print('chip-t0 %d (a command\'s register writes come about 2000 cycles after its probe: take 2000 off for replay)' % int(l.split()[-1]))
+    if l.startswith('[spu2] first batch at IOP time '):
+        chip_t0 = int(l.split()[-1])
+        print('chip-t0 %d (a command\'s register writes come about 2000 cycles after its probe: take 2000 off for replay)' % int(l.split()[-1]))
     m = kon.match(l)
     if m and int(m.group(3), 16): kons.append(float(m.group(1)))
-print('%d lines written to %s' % (n, dst))
+flush()
+print('%d lines written to %s, %d taken back to the batch that heard them' % (n, dst, moved))
 # the first sound started (PlaySound of a loaded sound) keys its voice on within the same pass
 if plays and kons:
     first = [k for k in kons if k > 0.001]

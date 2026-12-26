@@ -47,8 +47,11 @@ public:
     void key_off(int core, std::uint32_t mask);
     std::uint32_t ended(int core) const;  // ENDX
     void set_dry(int core, std::uint32_t mask) { cores_[core].dry = mask; }  // VMIXL and VMIXR
-    void set_wet(int core, std::uint32_t mask) { if (!tap || !tap(core, 0x18C, mask)) cores_[core].wet = mask; }  // VMIXEL and VMIXER
-    std::uint32_t wet(int core) const { return cores_[core].wet; }
+    void set_wet(int core, std::uint32_t mask) {  // VMIXEL and VMIXER
+        if (tap) tapped_wet_[core] = mask;
+        if (!tap || !tap(core, 0x18C, mask)) cores_[core].wet = mask;
+    }
+    std::uint32_t wet(int core) const { return tap ? tapped_wet_[core] : cores_[core].wet; }  // (the driver reads back what it wrote)
     // core registers
     void set_master_volume(int core, int side, std::uint16_t value);  // MVOLL / MVOLR
     void set_effect_volume(int core, std::int16_t value) { if (!tap || !tap(core, 0x1004, static_cast<std::uint16_t>(value))) cores_[core].evol = value; }  // EVOLL and EVOLR
@@ -121,6 +124,7 @@ private:
     void feed_input();
 
     Core cores_[kCores];
+    std::uint32_t tapped_wet_[kCores] = {0xFFFFFF, 0xFFFFFF};
     std::function<bool(std::uint8_t *)> pull_;
     std::int16_t input_[512][2] = {};
     unsigned input_read_ = 0, input_count_ = 0, since_feed_ = 0, input_phase_ = 0;

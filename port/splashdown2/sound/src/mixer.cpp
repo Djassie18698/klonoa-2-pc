@@ -126,7 +126,11 @@ void Mixer::start(Voice &v) {
 }
 
 void Mixer::key_on(int core, std::uint32_t mask) {
-    if (tap && tap(core, 0x1A0, mask)) return;
+    if (tap && tap(core, 0x1A0, mask)) {  // (replay: it is heard a batch or two later, but the driver must not find the last sound's end)
+        for (int i = 0; i < kVoices; ++i)
+            if (mask >> i & 1u) cores_[core].voices[i].end = false;
+        return;
+    }
     for (int i = 0; i < kVoices; ++i)
         if (mask >> i & 1u) start(cores_[core].voices[i]);
 }
