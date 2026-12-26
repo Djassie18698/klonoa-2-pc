@@ -13,6 +13,7 @@
 #include "gs/capture.hpp"
 #include "gs/gif.hpp"
 #include "gs/gs.hpp"
+#include "hw.hpp"
 #ifdef PS2_GS_NATIVE
 #include "gs/native/native_backend.hpp"
 #endif
@@ -272,6 +273,11 @@ int run(int argc, char **argv) {
             case gs::capture::kVsync: {
                 gs::PrivRegs regs;
                 std::memcpy(&regs, data, sizeof regs);
+                // A capture does not say which video mode SetGsCrt chose. Without interlacing a TV picture has at most 288 lines: a taller
+                // one is 480p, which gs.cpp must not cut to the TV's height.
+                const u64 disp = (regs.pmode & 2u) ? regs.display2 : regs.display1;
+                const u32 mode = !(regs.smode2 & 1u) && ((disp >> 44) & 0x7FFu) + 1 > 288 ? 0x50u : 0u;
+                if (mode != hw::crt_mode()) hw::gs_set_crt(static_cast<u32>(regs.smode2) & 1u, mode, static_cast<u32>(regs.smode2 >> 1) & 1u);
                 close_phase(index);
                 gs::capture::replay_vsync(regs);
                 ++frames;
