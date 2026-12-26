@@ -170,6 +170,38 @@ int main(int argc, char **argv) {
     check(r.call(kGetSoundDuration, {0x00030000, 1}) == 128001, "stream: GetSoundDuration is 128001 ms");
     r.ms(3000);
     check(r.level(1000, 0) > 100 && r.level(1000, 1) > 100, "stream: music on both sides");
+    // save states: with the music stream and a sound playing and a batch still waiting, the state goes into a second engine, and
+    // both then make the same samples; the first engine also takes its own state back in place (run-ahead does that every frame)
+    {
+        r.batch({{kPlaySound, 0x00050006, 0, 0x80, 0x82, 100, 60, 0, 0x759}});
+        r.ms(100);
+        r.batch({{kSettingsVoice, 0x00800082, 0, 0, 40, 90, 0, 0, 0, 0x600}});
+        std::vector<std::uint8_t> bytes;
+        Archive save(bytes, true);
+        check(r.driver.state(save) && !bytes.empty(), "state: saved");
+        Rig other;
+        other.disc.file = std::fopen(argv[1], "rb");
+        Archive load(bytes, false);
+        check(other.driver.state(load), "state: loaded into a new engine");
+        const std::size_t from = r.out.s.size();
+        r.ms(700);
+        other.ms(700);
+        check(other.out.s.size() == r.out.s.size() - from && std::memcmp(other.out.s.data(), r.out.s.data() + from, other.out.s.size() * 2) == 0,
+              "state: the new engine makes the same 700 ms, sample for sample");
+        check(other.call(kIsPlaying, {0x006F0000, 0, 0, 0, 0}) == 1 && other.call(kGetSoundDuration, {0x00050006, 0}) == 1385, "state: its voices and sounds are the driver's");
+        Archive back(bytes, false);
+        check(r.driver.state(back), "state: loaded back into the engine it came from");
+        const std::size_t again = r.out.s.size();
+        r.ms(700);
+        check(std::memcmp(r.out.s.data() + again, r.out.s.data() + from, (r.out.s.size() - again) * 2) == 0, "state: and it repeats the same 700 ms");
+        std::vector<std::uint8_t> cut(bytes.begin(), bytes.begin() + bytes.size() / 2);
+        Archive broken(cut, false);
+        Rig third;
+        check(!third.driver.state(broken) && !third.driver.initialised(), "state: half a state is refused and leaves an empty engine");
+        std::printf("      (a state is %zu bytes)\n", bytes.size());
+        r.batch({{kStopVoice, 0x00800000}});
+        r.ms(20);
+    }
     check(r.call(kStopVoice, {0x006F0000}) == 0, "stream: StopVoice");
     r.ms(50);
     check(r.level(20, 0) < 1 && r.call(kIsPlaying, {0x006F0000, 0, 0, 0, 0}) == 0, "stream: stopped by the stream thread, silent");
