@@ -111,6 +111,7 @@ void read_q(const Unit &u, vuops::FlagPipe &pipe, Vu0Regs &r, std::uint32_t pc, 
 
 std::uint64_t g_reported = 0;
 bool g_reference_dry = false;
+const vu1native::Hook *g_vu1_native = nullptr;  // the native VU1 modules, when vu1_native.cpp is linked in (set_hook at the end of this file)
 struct CheckPacket {
     std::uint32_t address = 0;
     std::vector<std::uint8_t> bytes;
@@ -1848,14 +1849,14 @@ void interpret(int unit, std::uint32_t pc) {
     else if (g_capture) *g_capture = pc;
     else {
         // a module of the game that has native code (ps2/vu1_native.hpp) takes the place of the program
-        if (vu1native::any()) {
-            if (vu1native::dispatch(g_vu1, g_vu1_mem, g_vu1_code, g_generation[1], pc, g_top, g_itop)) return;
-            if (vu1native::verifying()) {
+        if (const vu1native::Hook *native = g_vu1_native; native && native->any()) {
+            if (native->dispatch(g_vu1, g_vu1_mem, g_vu1_code, g_generation[1], pc, g_top, g_itop)) return;
+            if (native->verifying()) {
                 const bool dry = g_reference_dry;
-                if (vu1native::program_dry()) g_reference_dry = true;
+                if (native->program_dry()) g_reference_dry = true;
                 run_chain(pc);
                 g_reference_dry = dry;
-                vu1native::compare(g_vu1, g_vu1_mem);
+                native->compare(g_vu1, g_vu1_mem);
                 return;
             }
         }
@@ -2647,3 +2648,9 @@ void known_flush_miss(u32x4 x) {
 }
 }
 #endif
+
+// The table of ps2/vu1_native.hpp. A plain pointer with a constant start value, so it is set before any static object of
+// another file hands its table over.
+namespace ps2::vu1native {
+void set_hook(const Hook *hook) { ps2::vu::g_vu1_native = hook; }
+}

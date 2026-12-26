@@ -377,4 +377,9 @@ void compare(Vu0Regs &r, std::uint8_t *mem) {
     std::fprintf(stderr, "\n");
 }
 
+namespace {
+const Hook kHook{any, dispatch, verifying, program_dry, compare};
+const struct HookSetter { HookSetter() { set_hook(&kHook); } } g_hook_setter;
+}
+
 }

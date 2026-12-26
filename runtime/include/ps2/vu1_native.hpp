@@ -68,4 +68,15 @@ bool verifying();    // the last dispatch asked for a comparison after the progr
 bool program_dry();  // and the program's own packets must not go out (shadow)
 void compare(Vu0Regs &r, std::uint8_t *mem);
 
+// How the interpreter (vu_micro.cpp) reaches the functions above: through this table, which vu1_native.cpp hands over when it
+// is linked in. The tests that build vu_micro.cpp on its own have no table, and the interpreter then runs every program itself.
+struct Hook {
+    bool (*any)();
+    bool (*dispatch)(Vu0Regs &r, std::uint8_t *mem, const std::uint8_t *code, std::uint32_t generation, std::uint32_t pc, std::uint32_t top, std::uint32_t itop);
+    bool (*verifying)();
+    bool (*program_dry)();
+    void (*compare)(Vu0Regs &r, std::uint8_t *mem);
+};
+void set_hook(const Hook *hook);  // defined in vu_micro.cpp
+
 }
