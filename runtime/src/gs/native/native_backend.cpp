@@ -16,6 +16,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <array>
 #include <map>
 #include <memory>
 #include <string>
@@ -66,6 +67,7 @@ struct Options {
 
 int g_xskip = 0;  // experiments
 bool g_narrow_1x = true;
+std::map<std::array<u64, 2>, u64> g_read_what;  // PS2_NATIVE_STATS: what the game reads back, by buffer, format and size
 bool g_runs = true;  // PS2_NATIVE_RUNS=0: PACKED vertex runs go one quadword at a time (packed_triangles)
 void read_options() {
     const auto flag = [](const char *name, bool def) {
@@ -1478,6 +1480,7 @@ void read_image(u8 *data, u32 qwords) {
     const std::size_t bytes = static_cast<std::size_t>(qwords) * 16;
     std::memset(data, 0, bytes);
     g_n.downloads++;
+    if (g_opt.stats) [[unlikely]] g_read_what[{R.bitbltbuf & 0x3F3F3FFFull, R.trxreg}]++;
     if (!g_xfer.active || (R.trxdir & 3u) != 1) return;
     flush_batch();
     u32 bp, bw, psm, sx, sy, w, h;
@@ -1674,6 +1677,8 @@ struct Overlap {
     u64 batches = 0, with = 0, pairs = 0, px = 0, skipped = 0, skipped_prims = 0;
 } g_overlap[2];
 constexpr u32 kOverlapPrims = 600;
+// PS2_NATIVE_STATS: what the read circuits were set to each time the picture was asked for (PMODE, DISPFB1, DISPFB2, DISPLAY1, DISPLAY2)
+std::map<std::array<u64, 5>, u64> g_circuits;
 void count_overlap(int kind, u32 vpp, const s32 sc[4]);
 std::map<u32, std::pair<u64, u64>> g_sw_where;  // PS2_NATIVE_STATS: the batches blended from a copy, by buffer
 struct HwBlend {
@@ -2779,6 +2784,7 @@ Shown shown() {
     Shown s;
     const PrivRegs &r = g_regs;
     const int circuit = (r.pmode & 2u) ? 1 : (r.pmode & 1u) ? 0 : -1;
+    if (g_opt.stats && g_have_regs) [[unlikely]] g_circuits[{r.pmode & 0xFFFFu, r.dispfb1, r.dispfb2, r.display1, r.display2}]++;
     if (circuit < 0 || !g_have_regs) return s;
     const u64 fb = circuit ? r.dispfb2 : r.dispfb1, disp = circuit ? r.display2 : r.display1;
     s.fbp = (static_cast<u32>(fb) & 0x1FFu) * 32, s.fbw = static_cast<u32>(fb >> 9) & 0x3Fu, s.psm = static_cast<u32>(fb >> 15) & 0x1Fu;
@@ -2921,6 +2927,21 @@ void print_stats(const char *when) {
     const double fr = static_cast<double>(std::max<u64>(g_frame, 1));
     std::fprintf(stderr, " (batches hold the read backs, loads and textures they start) | GIF data %.2f, downloads %.2f, vertical blank %.2f, picture %.2f, card after the frame %.2f | a frame: %.0f primitives in %.0f batches\n", g_busy_part[0] / fr, g_busy_part[1] / fr, g_busy_part[2] / fr, g_busy_part[3] / fr, g_xsync_ms / fr, static_cast<double>(g_seen_prims) / fr, static_cast<double>(g_seen_batches) / fr);
     if (std::strcmp(when, "at")) {
+        {
+            int said = 0;
+            for (const auto &[k, n] : g_circuits)
+                if (said++ < 8)
+                    std::fprintf(stderr, "[native]   read circuits: PMODE %04llX DISPFB1 %llX DISPFB2 %llX DISPLAY1 %llX DISPLAY2 %llX: %llu times%s\n", static_cast<unsigned long long>(k[0]), static_cast<unsigned long long>(k[1]),
+                                 static_cast<unsigned long long>(k[2]), static_cast<unsigned long long>(k[3]), static_cast<unsigned long long>(k[4]), static_cast<unsigned long long>(n),
+                                 (k[0] & 3u) == 3u && (k[1] != k[2] || k[3] != k[4]) ? " (both on and not the same: only the second is shown)" : "");
+        }
+        {
+            int said = 0;
+            for (const auto &[k, n] : g_read_what)
+                if (said++ < 8)
+                    std::fprintf(stderr, "[native]   download: buffer %llX bw %llu psm %02llX, %llu x %llu: %llu times\n", static_cast<unsigned long long>(k[0] & 0x3FFFu), static_cast<unsigned long long>((k[0] >> 16) & 0x3Fu),
+                                 static_cast<unsigned long long>((k[0] >> 24) & 0x3Fu), static_cast<unsigned long long>(k[1] & 0xFFFu), static_cast<unsigned long long>((k[1] >> 32) & 0xFFFu), static_cast<unsigned long long>(n));
+        }
         if (g_opt.overlap)
             for (int k = 0; k < 2; ++k) {
                 const Overlap &o = g_overlap[k];
