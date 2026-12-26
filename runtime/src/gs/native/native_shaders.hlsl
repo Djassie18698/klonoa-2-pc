@@ -1,7 +1,7 @@
 // Splashdown 2's Direct3D 11 renderer (native_backend.cpp): the GS pixel pipeline in whole numbers, as runtime/src/gs/raster.cpp does it.
 
 cbuffer VSC : register(b0) {
-    float4 vs_scale;  // 2 / width, 2 / height of the target in GS pixels; half a pixel of the card's in GS pixels
+    float4 vs_scale;  // 2 / width, 2 / height of the target in GS pixels; half a pixel of the card's in GS pixels; the largest depth (ps_rov cannot cut it itself)
 };
 
 struct VSIn {
@@ -23,7 +23,7 @@ VSOut vs_main(VSIn i) {
     VSOut o;
     // a GS pixel centre is a whole number, Direct3D's is half a pixel further. At a larger scale a GS pixel is a block of the card's
     // pixels and the first of them stands at the GS pixel's place: what covered a GS pixel covers its whole block.
-    o.pos = float4((i.pos.x + vs_scale.z) * vs_scale.x - 1.0, 1.0 - (i.pos.y + vs_scale.z) * vs_scale.y, float(i.z) * (1.0 / 4294967296.0), 1.0);
+    o.pos = float4((i.pos.x + vs_scale.z) * vs_scale.x - 1.0, 1.0 - (i.pos.y + vs_scale.z) * vs_scale.y, min(float(i.z) * (1.0 / 4294967296.0), vs_scale.w), 1.0);
     o.stq = i.stq;
     o.col = i.col * 255.0;
     o.fog = i.fog.x * 255.0;
@@ -35,7 +35,7 @@ cbuffer PSC : register(b0) {
     uint f_tfx;
     uint f_atst;   // 0 no test; else the test (1 never .. 8 not equal: ATST + 1)
     uint f_aref;
-    uint f_pass;   // 0 failures are dropped, 1 only the pixels that pass the alpha test, 2 only those that fail
+    uint f_pass;   // 0 failures are dropped, 1 only the pixels that pass the alpha test, 2 only those that fail, 3 all (ps_rov: those that fail keep the buffer's alpha)
     uint f_blend;  // what goes out (kBlend*)
     uint f_fix;
     uint f_fbmask;
@@ -188,10 +188,12 @@ uint4 sample_tex(float3 stq) {
     return c;
 }
 
-PSOut ps_main(VSOut i) {
-    PSOut o;
+// The pixel before the blend: texture, fog, the alpha test (a pixel that is not to be drawn in this pass is discarded). passed: the test's
+// answer, for the passes that draw either way.
+int4 shade(VSOut i, out int2 gp, out bool passed) {
     int2 ip = int2(i.pos.xy);
-    int2 gp = ip;  // the GS pixel
+    gp = ip;  // the GS pixel
+    passed = true;
     if (f_scale > 1) {
         gp = ip / f_scale;
         int2 k = ip - gp * f_scale;
@@ -237,8 +239,67 @@ PSOut ps_main(VSOut i) {
         else if (f_atst == 6) ok = av >= f_aref;
         else if (f_atst == 7) ok = av > f_aref;
         else ok = av != f_aref;
-        if (f_pass == 2 ? ok : !ok) discard;
+        passed = ok;
+        if (f_pass != 3 && (f_pass == 2 ? ok : !ok)) discard;
     }
+    return c;
+}
+
+// The GS's own sum for a pixel over what the buffer holds (draw), as the 32 bits that go into the buffer. mask: the bits that stay.
+uint blend_exact(int4 c, uint4 drawu, int2 gp, uint m) {
+    int4 d = int4(drawu);
+    if (f_framekind == 1) d.a = 128;
+    if ((f_flags & 128) != 0 && ((d.a >= 128) != ((f_flags & 256) != 0))) discard;
+    int3 rgb = c.rgb;
+    uint abcd = f_abcd;
+    if (abcd != 0xFFFFFFFF && ((f_flags & 4096) == 0 || c.a >= 128)) {
+        int cc = f_csel == 0 ? c.a : f_csel == 1 ? d.a : int(f_fix);
+        uint sa = abcd & 3, sb = (abcd >> 2) & 3, sd = (abcd >> 6) & 3;
+        int3 av = sa == 0 ? c.rgb : sa == 1 ? d.rgb : int3(0, 0, 0);
+        int3 bv = sb == 0 ? c.rgb : sb == 1 ? d.rgb : int3(0, 0, 0);
+        int3 dv = sd == 0 ? c.rgb : sd == 1 ? d.rgb : int3(0, 0, 0);
+        rgb = (((av - bv) * cc) >> 7) + dv;
+        rgb = (f_flags & 64) ? clamp(rgb, 0, 255) : (rgb & 255);
+    }
+    int oa = c.a & 255;
+    if (f_flags & 16) oa |= 128;
+    if (f_framekind == 2) {
+        // at a larger scale a 16-bit buffer keeps all eight bits on the card (no dither pattern in blocks, no banding); memory gets five
+        if (f_scale == 1) {
+            if (f_flags & 32) rgb = clamp(rgb + f_dimx[gp.y & 3][gp.x & 3], 0, 255);
+            rgb &= 0xF8;
+        }
+        oa &= 128;
+    }
+    uint src = uint(rgb.r) | (uint(rgb.g) << 8) | (uint(rgb.b) << 16) | (uint(oa) << 24);
+    uint old = drawu.r | (drawu.g << 8) | (drawu.b << 16) | (drawu.a << 24);
+    return (src & ~m) | (old & m);
+}
+
+#ifdef WITH_ROV
+// Every blend that reads the buffer, where the card can order the pixel shaders that touch one pixel (rasterizer ordered views): the shader
+// reads the buffer, does the GS's sum and writes it back, primitive after primitive, however they lie over each other. The depth test comes
+// before the shader (a pixel that fails it must not write), so what a draw puts in the depth buffer is the depth as the card walks it.
+RasterizerOrderedTexture2D<uint> Rov : register(u0);
+[earlydepthstencil]
+void ps_rov(VSOut i) {
+    int2 gp;
+    bool passed;
+    int4 c = shade(i, gp, passed);
+    uint m = f_fbmask;
+    if (f_pass == 3 && !passed) m |= 0xFF000000u;  // the alpha test's RGB_ONLY
+    int2 ip = int2(i.pos.xy);
+    uint v = Rov[ip];
+    Rov[ip] = blend_exact(c, uint4(v & 255, (v >> 8) & 255, (v >> 16) & 255, v >> 24), gp, m);
+}
+#endif
+
+PSOut ps_main(VSOut i) {
+    PSOut o;
+    int2 ip = int2(i.pos.xy);
+    int2 gp;
+    bool passed;
+    int4 c = shade(i, gp, passed);
     int factor = f_csel == 0 ? c.a : int(f_fix);
     if ((f_flags & 8192) != 0 && factor > 128) discard;
     if ((f_flags & 16384) != 0 && factor <= 128) discard;
@@ -251,34 +312,7 @@ PSOut ps_main(VSOut i) {
     else if (f_blend == 8) rgb = max(((c.rgb * factor) >> 7) - 255, 0);     // and what is over it
     else if (f_blend == 5) {
         // the destination is read from a copy: the GS's own sum
-        int4 d = int4(Dst.Load(int3(ip, 0)) * 255.0 + 0.5);
-        int4 draw = d;
-        if (f_framekind == 1) d.a = 128;
-        if ((f_flags & 128) != 0 && ((d.a >= 128) != ((f_flags & 256) != 0))) discard;
-        uint abcd = f_abcd;
-        if (abcd != 0xFFFFFFFF && ((f_flags & 4096) == 0 || c.a >= 128)) {
-            int cc = f_csel == 0 ? c.a : f_csel == 1 ? d.a : int(f_fix);
-            uint sa = abcd & 3, sb = (abcd >> 2) & 3, sd = (abcd >> 6) & 3;
-            int3 av = sa == 0 ? c.rgb : sa == 1 ? d.rgb : int3(0, 0, 0);
-            int3 bv = sb == 0 ? c.rgb : sb == 1 ? d.rgb : int3(0, 0, 0);
-            int3 dv = sd == 0 ? c.rgb : sd == 1 ? d.rgb : int3(0, 0, 0);
-            rgb = (((av - bv) * cc) >> 7) + dv;
-            rgb = (f_flags & 64) ? clamp(rgb, 0, 255) : (rgb & 255);
-        }
-        int oa = c.a & 255;
-        if (f_flags & 16) oa |= 128;
-        if (f_framekind == 2) {
-            // at a larger scale a 16-bit buffer keeps all eight bits on the card (no dither pattern in blocks, no banding); memory gets five
-            if (f_scale == 1) {
-                if (f_flags & 32) rgb = clamp(rgb + f_dimx[gp.y & 3][gp.x & 3], 0, 255);
-                rgb &= 0xF8;
-            }
-            oa &= 128;
-        }
-        uint src = uint(rgb.r) | (uint(rgb.g) << 8) | (uint(rgb.b) << 16) | (uint(oa) << 24);
-        uint old = uint(draw.r) | (uint(draw.g) << 8) | (uint(draw.b) << 16) | (uint(draw.a) << 24);
-        uint m = f_fbmask;
-        uint v = (src & ~m) | (old & m);
+        uint v = blend_exact(c, uint4(Dst.Load(int3(ip, 0)) * 255.0 + 0.5), gp, f_fbmask);
         o.c0 = float4(float(v & 255), float((v >> 8) & 255), float((v >> 16) & 255), float(v >> 24)) / 255.0;
         o.c1 = float4(0, 0, 0, 0);
         float zs = min(floor(i.pos.z * 4294967296.0), f_zmax);
