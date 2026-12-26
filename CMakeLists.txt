@@ -714,6 +714,14 @@ if(NOT EMSCRIPTEN)
     if(WIN32)
         target_link_libraries(ps2romdirtest PRIVATE synchronization)
     endif()
+    # Splashdown's native memory card (port/splashdown2/card.cpp) when a save cannot be written: the save from before is kept. No game
+    # needed: ninja ps2sd2cardtest
+    add_executable(ps2sd2cardtest EXCLUDE_FROM_ALL tests/sd2_card.cpp)
+    target_include_directories(ps2sd2cardtest PRIVATE runtime/src)
+    target_link_libraries(ps2sd2cardtest PRIVATE ps2runtime)
+    if(WIN32)
+        target_link_libraries(ps2sd2cardtest PRIVATE synchronization)
+    endif()
     # files read from crafted memory card images by the runtime's card file system reader, and the damage it refuses (no game needed):
     # ninja ps2cardfilestest
     add_executable(ps2cardfilestest EXCLUDE_FROM_ALL tests/card_files.cpp)

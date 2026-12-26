@@ -300,6 +300,32 @@ bool make_folders(const fs::path &p) {
     return fs::is_directory(p, error);
 }
 
+// The game deletes its save before it writes the new one. A deleted file is therefore only set aside, under a name the game is not
+// shown, until the new one is on the disk: if that cannot be written (the disk is full, the folder is write-protected) the old save
+// comes back instead of being lost.
+fs::path aside(const fs::path &file) { return os::path(os::utf8(file) + ".old.tmp"); }
+
+// The file set aside comes back, unless there is one with something in it in its place.
+bool bring_back(const fs::path &file) {
+    std::error_code error;
+    if (!fs::exists(aside(file), error)) return false;
+    if (fs::exists(file, error) && fs::file_size(file, error) != 0) return false;
+    if (!os::move_replacing(os::utf8(aside(file)), os::utf8(file))) return false;
+    std::fprintf(stderr, "[card] %s is again as it was before the game deleted it\n", file.generic_string().c_str());
+    return true;
+}
+
+// after a run that ended between the two (the program was killed, the power went)
+void bring_back_all() {
+    std::vector<fs::path> files;
+    std::error_code error;
+    for (fs::recursive_directory_iterator it(os::path(g_root), error), end; !error && it != end; it.increment(error)) {
+        const std::string name = os::utf8(it->path());
+        if (name.size() > 8 && name.compare(name.size() - 8, 8, ".old.tmp") == 0) files.push_back(os::path(name.substr(0, name.size() - 8)));
+    }
+    for (const fs::path &file : files) bring_back(file);
+}
+
 // a file of the card is replaced whole (os::replace_file: the old one or the new one, never a half)
 bool commit(Handle &h) {
     if (!h.dirty) return true;
@@ -308,9 +334,12 @@ bool commit(Handle &h) {
     std::string why;
     if (!make_folders(file.parent_path()) || !os::replace_file(os::utf8(file), h.data.data(), h.data.size(), &why)) {
         std::fprintf(stderr, "[card] cannot write %s: %s. The save is NOT on the disk.\n", os::utf8(file).c_str(), why.empty() ? "the folder cannot be made" : why.c_str());
+        bring_back(file);
         return false;
     }
     h.dirty = false;
+    std::error_code error;
+    fs::remove(aside(file), error);
     ++g_counts.files_written;
     g_counts.bytes_written += h.data.size();
     std::fprintf(stderr, "[card] frame %llu: wrote %s (%zu bytes)\n", static_cast<unsigned long long>(frames_run()), file.generic_string().c_str(), h.data.size());
@@ -799,7 +828,16 @@ bool mc_delete(Cpu &c) {
         else if (is_folder(parts) && !list_folder(parts).empty()) value = kNotEmpty;
         else if (snapshot::speculating()) value = kOk;
         else {
-            value = fs::remove(host(parts), error) && !error ? kOk : kDenied;
+            const fs::path what = host(parts);
+            if (is_folder(parts)) {
+                for (fs::directory_iterator it(what, error), end; !error && it != end; it.increment(error)) {  // what the game was not shown
+                    std::error_code ignore;
+                    fs::remove(it->path(), ignore);
+                }
+                value = fs::remove(what, error) && !error ? kOk : kDenied;
+            } else {
+                value = os::move_replacing(os::utf8(what), os::utf8(aside(what))) ? kOk : kDenied;
+            }
             std::fprintf(stderr, "[card] frame %llu: the game deleted %s%s\n", static_cast<unsigned long long>(frames_run()), host(parts).generic_string().c_str(), value == kOk ? "" : " (it could not be removed)");
         }
     }
@@ -1036,6 +1074,7 @@ bool start(const std::string &mode) {
     std::fprintf(stderr, "[card] native memory card: slot 1 is the folder %s%s; MCMAN.IRX and MCSERV.IRX are not loaded%s\n", g_root.c_str(),
                  there ? "" : " (not there yet: an empty card; the first save makes it)", g_delay ? "; answers are held back (card=delay)" : "");
     if (!snapshot::speculating()) {
+        bring_back_all();
         const std::string asked = os::env("PS2_NATIVE_CARD_IMPORT");
         if (!asked.empty()) import_image(asked, true);
         import_image(g_options.memcard_path, false);

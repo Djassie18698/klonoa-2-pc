@@ -312,6 +312,7 @@ void autopilot(int player, native::Pad &pad) {
     }
     if (now - d.moved > 5) {  // the waves always move a craft: the game is paused, and the menu is not the driver's
         d.still_since = d.gain_since = now;
+        if (!d.started) menu();  // the page of tips before the start
         return;
     }
     constexpr int kSelect = 0, kCross = 14;
