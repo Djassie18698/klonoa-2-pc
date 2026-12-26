@@ -34,6 +34,8 @@ public:
     template <typename T>
     void pod(T &value) { raw(&value, sizeof value); }
 
+    std::uint32_t version = 0;  // of the state's layout, set by Driver::state
+
 private:
     std::vector<std::uint8_t> &bytes_;
     std::size_t at_ = 0;

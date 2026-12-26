@@ -442,6 +442,7 @@ std::uint32_t Driver::Init(const std::uint32_t *w) {
     // both cores: effect (reverb) enabled in mode 7 "echo" with delay 0x30 and feedback 0x18, effect volume 0, every voice to the
     // dry and the wet mix, master volume 0x3FFF
     for (int core = 0; core < 2; ++core) {
+        mixer_.set_echo(core, 0x30, 0x18);
         mixer_.set_effect_volume(core, 0);
         mixer_.set_wet(core, 0xFFFFFF);
         mixer_.set_dry(core, 0xFFFFFF);
@@ -464,7 +465,8 @@ void Driver::SetMasterReverb(const std::uint32_t *w) {
     else reverb_ = static_cast<std::int16_t>(reverb_ * static_cast<std::int16_t>(w[1]));
     if (reverb_ > 0x3FFF) reverb_ = 0x3FFF;
     if (reverb_ < 0) reverb_ = 0;
-    // (with w2 or w3 given the IRX sets the echo's delay and feedback again and clears its memory: the Effect's business)
+    if (w[2] != 0xFFFFFFFFu || w[3] != 0xFFFFFFFFu)  // the echo is set again, its memory cleared (console: that takes about 60 ms, here none)
+        for (int core = 0; core < 2; ++core) mixer_.set_echo(core, w[2], w[3]);
     mixer_.set_effect_volume(0, reverb_);
     mixer_.set_effect_volume(1, reverb_);
 }
@@ -1393,7 +1395,7 @@ void Driver::run(std::size_t frames, AudioSink &sink) {
 namespace sd2snd {
 
 namespace {
-constexpr std::uint32_t kStateMagic = 0x53324453u, kStateVersion = 1;  // "SD2S"
+constexpr std::uint32_t kStateMagic = 0x53324453u, kStateVersion = 2;  // "SD2S"; 1: without the echo
 // names of what a mixer voice reads from (Mixer::Names): 0 nothing, 1 + i the sound i, 0x1000 + i the stream slot i
 constexpr std::uint32_t kNameSound = 1, kNameStream = 0x1000;
 }
@@ -1424,10 +1426,11 @@ bool Driver::state(Archive &a) {
     std::uint32_t magic = kStateMagic, version = kStateVersion;
     a.pod(magic);
     a.pod(version);
-    if (a.loading() && (!a.ok() || magic != kStateMagic || version != kStateVersion)) {
+    if (a.loading() && (!a.ok() || magic != kStateMagic || version < 1 || version > kStateVersion)) {
         clear();
         return false;
     }
+    a.version = version;
     // the sounds: an entry's fields, and for a loaded one where its data came from
     for (unsigned i = 0; i < kSounds; ++i) {
         Sound &s = sounds_[i];

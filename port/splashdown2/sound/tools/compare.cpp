@@ -8,6 +8,7 @@
 //             second (a wrong pitch or a drifting stream shows as a lag that walks)
 //   r         sample-by-sample correlation, left and right (1 = the same wave form)
 //   level     RMS of both in dBFS and the difference
+//   differ    samples that are not the same number, and the largest difference, with the place of it
 //   residual  energy of (chip - native) against the chip's, in dB (-infinity = identical)
 //   envelope  correlation of the loudness curves (RMS per 10 ms), which does not care about phase
 //   holes     50 ms windows where the chip is audible and the native sound is more than 12 dB quieter (a missing voice), "extra"
@@ -119,10 +120,13 @@ void report(const Wav &native, const Wav &chip, const Scene &sc, long long searc
     const long long lag = best_lag(native, chip, from, n, search);
     const double rl = corr(native, chip, from, n, lag, 0), rr = corr(native, chip, from, n, lag, 1);
     const double ra = rms(native, from + lag, n), rc = rms(chip, from, n);
-    double err = 0, ref = 0;
+    double err = 0, ref = 0, most = 0;
+    long long differ = 0, most_at = 0;
     for (long long i = 0; i < n; ++i)
         for (int ch = 0; ch < 2; ++ch) {
             const double d = sample(chip, from + i, ch) - sample(native, from + i + lag, ch);
+            if (d != 0) ++differ;
+            if (std::fabs(d) > most) most = std::fabs(d), most_at = i;
             err += d * d;
             ref += sample(chip, from + i, ch) * sample(chip, from + i, ch);
         }
@@ -181,6 +185,8 @@ void report(const Wav &native, const Wav &chip, const Scene &sc, long long searc
     if (!lags.empty()) std::printf(", per second %+lld..%+lld over %zu s", lo, hi, lags.size());
     std::printf("\n    r L %.4f R %.4f   level native %.1f chip %.1f dBFS (%+.2f dB)   residual %.1f dB   envelope r %.4f\n", rl, rr, db(ra), db(rc),
                 db(ra) - db(rc), ref > 0 && err > 0 ? 10.0 * std::log10(err / ref) : -120.0, env);
+    std::printf("    differ %lld of %lld samples (%.3f %%), largest %.0f at %.3f s\n", differ, n * 2, n ? 100.0 * static_cast<double>(differ) / (2.0 * static_cast<double>(n)) : 0.0, most,
+                sc.from + static_cast<double>(most_at) / 48000.0);
     std::printf("    holes %d, extra %d of %d audible 50 ms windows%s%s%s%s   clicks native %d chip %d\n", holes, extras, audible, holes ? "; holes at" : "",
                 where_holes.c_str(), extras ? "; extra at" : "", where_extras.c_str(), clicks_a, clicks_c);
 }
