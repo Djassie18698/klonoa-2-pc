@@ -233,7 +233,8 @@ bool switch_on(Known &k, const Switch &sw, const std::string &trace) {
         ++placed;
     }
     g_any = g_any || placed != 0;
-    std::fprintf(stderr, "[native] %s: on%s%s, %zu hooks", g.name, k.mode.empty() ? "" : " as ", k.mode.c_str(), placed);
+    std::fprintf(stderr, "[native] %s: on%s%s", g.name, k.mode.empty() ? "" : " as ", k.mode.c_str());
+    if (g.hook_count) std::fprintf(stderr, ", %zu hooks", placed);  // a group without any does its work from start()
     if (off) std::fprintf(stderr, ", %zu switched off", off);
     if (missing) std::fprintf(stderr, ", %zu not in the translation", missing);
     std::fprintf(stderr, " (%s)\n", g.game ? g.game : "?");

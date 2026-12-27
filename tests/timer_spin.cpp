@@ -11,6 +11,8 @@
 //  3. A turn that also makes another slow access (g_slow_seq moves twice): never skipped.
 //  4. A stopped counter (CUE off): the count never changes, the skip goes to the end of the slice.
 //  5. The bus clock / 2 (CLKS 0), a turn of 9 cycles: the count changes every few turns, nothing to skip.
+//  6. A loop a port knows (hw::TimerWait), the bus clock / 256 and a turn of 150 cycles, that ends at a count: it ends at the same turn
+//     with the same count as without the skip, in slices of any length; with another return address nothing is skipped.
 // Build and run: ninja ps2timerspintest && ./ps2timerspintest
 #include "hw.hpp"
 #include "ps2/cpu.hpp"
@@ -100,6 +102,39 @@ Result play(std::uint32_t mode, std::uint64_t turn, unsigned accesses, std::uint
     return r;
 }
 
+constexpr std::uint32_t kReturn = 0x00123458u;
+std::uint32_t g_limit = 0;
+constexpr hw::TimerWait kWait{0, kReturn, [](const ps2::Cpu &, std::uint32_t count) { return count < g_limit; }};
+
+struct End {
+    std::uint64_t at = 0, reads = 0;
+    std::uint32_t value = 0;
+};
+// The loop until it has read `limit`; its slices are `slice` cycles long.
+End wait_for(std::uint32_t limit, std::int32_t turn, std::int64_t slice) {
+    hw::reset();
+    ps2::schedule(hw::kEventVblankEnd, UINT64_MAX, [] {});
+    set(kMode, kEquf | kOvff);
+    set(kCount, 0);
+    set(kMode, kCue | 2u);
+    g_limit = limit;
+    const std::uint64_t base = ps2::now();
+    ps2::Cpu &c = ps2::g_cpu;
+    End e;
+    ps2::set_budget(c, slice);
+    for (;;) {
+        c.budget -= turn;
+        ++hw::g_slow_seq;
+        e.value = hw::read32(kT0 + kCount);
+        ++e.reads;
+        if (e.value >= limit) break;
+        if (c.budget < 0) ps2::set_budget(c, slice);
+    }
+    e.at = ps2::now() - base;
+    c.budget = 0;
+    return e;
+}
+
 void report(const char *name, const Result &r) {
     std::fprintf(stdout, "%s: %llu reads in %llu turns, %llu ticks seen, %llu cycles skipped\n", name, static_cast<unsigned long long>(r.reads),
                  static_cast<unsigned long long>(r.turns), static_cast<unsigned long long>(r.ticks), static_cast<unsigned long long>(r.skipped));
@@ -142,6 +177,25 @@ int main() {
     report("5. bus / 2, turn 9", r);
     check(r.skipped == 0 && r.reads == r.turns, "5. nothing is skipped");
     check(!r.wrong_value && !r.late_tick, "5. the clock's count, every tick on its first turn");
+
+    // 6. A loop a port knows.
+    for (const std::int64_t slice : {200, 1000, 7777, 300000}) {
+        for (const std::uint32_t limit : {1u, 40u, 5000u, 9790u}) {
+            hw::know_timer_wait(nullptr);
+            const End plain = wait_for(limit, 150, slice);
+            hw::know_timer_wait(&kWait);
+            ps2::g_cpu.r[31].w[0] = kReturn;
+            const End known = wait_for(limit, 150, slice);
+            ps2::g_cpu.r[31].w[0] = kReturn + 4;
+            const End other = wait_for(limit, 150, slice);
+            check(known.at == plain.at && known.value == plain.value, "6. the loop ends at the same cycle with the same count");
+            check(other.at == plain.at && other.reads == plain.reads, "6. another caller: every turn runs");
+            if (slice >= 7777 && limit >= 5000) check(known.reads * 4 < plain.reads, "6. most turns are skipped");
+            if (slice == 300000 && limit == 9790u)
+                std::fprintf(stdout, "6. a known loop: %llu reads instead of %llu\n", static_cast<unsigned long long>(known.reads), static_cast<unsigned long long>(plain.reads));
+        }
+    }
+    hw::know_timer_wait(nullptr);
 
     std::fprintf(stdout, "timer spin: %d failed\n", failed);
     return failed ? 1 : 0;

@@ -15,6 +15,7 @@ void state(ps2::state::Stream &s);
 
 void reset();
 void run(int unit, std::uint32_t address);
+void native_report();  // what the native VU1 modules counted, at the end of a run
 std::uint32_t tpc(int unit);
 void set_tops(std::uint32_t top, std::uint32_t itop);
 void code_changed(int unit);

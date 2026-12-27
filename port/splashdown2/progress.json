@@ -39,8 +39,8 @@
     },
     {
       "name": "Vertex programs (VU1)",
-      "percent": 80,
-      "state": "35 of the game's 53 modules run as PC code (C++ with AVX2) by default, among them the triangle clipper and the setup of every object, with 0 differences in about 152 million compared calls over boot, menus, 47 race starts, Versus, Training and the Warehouse. 7 more are written but stay off because no scene uses them; 11 that no scene was seen to use are not ported. Batches with a cut triangle still go through translated code, and none are GPU shaders."
+      "percent": 95,
+      "state": "All 53 of the game's modules run as PC code (C++ with AVX2); in 176 saved scenes no program start fell back to translated code. 0 differences against the PS2 code in about 150 million compared calls over boot, menus, 47 race starts, Versus, Training and the Warehouse, and in whole 3-lap races. 16 of the modules never started in the game and are only checked with made-up input. They run on the processor, not as GPU shaders."
     },
     {
       "name": "Films",

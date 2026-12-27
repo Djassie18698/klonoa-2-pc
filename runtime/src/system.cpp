@@ -1451,6 +1451,8 @@ int run() {
     dmac::stats();
     gif::stats();
     vif::stats();
+    sync_vu_thread();
+    vu::native_report();
     if (const std::uint64_t skipped = kernel::yield_skipped_cycles())
         std::fprintf(stderr, "[spin] %llu cycles of threads that wait by yielding skipped (%.1f %% of the time since this run started)\n",
                      static_cast<unsigned long long>(skipped), 100.0 * static_cast<double>(skipped) / static_cast<double>(std::max<std::uint64_t>(1, now() - started_at)));

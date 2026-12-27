@@ -74,6 +74,9 @@ struct Packet {
 };
 std::vector<Packet> g_native_packets, g_program_packets;
 bool g_recording = false;
+// statistics: starts no handler took, by address: these ran as the translation of the program
+std::map<std::uint32_t, unsigned long long> g_left;
+unsigned long long g_starts = 0;
 void record(std::vector<Packet> &to, const std::uint8_t *mem, std::uint32_t address, std::uint32_t start, std::uint32_t count, bool first) {
     if (first || to.empty()) to.push_back({address, {}});
     auto &bytes = to.back().bytes;
@@ -83,6 +86,7 @@ void record(std::vector<Packet> &to, const std::uint8_t *mem, std::uint32_t addr
     }
 }
 
+bool g_report = false;  // the counts were asked for
 unsigned long long g_program_start = 0, g_kick_ticks = 0;
 unsigned long long ticks() {
 #if defined(__x86_64__)
@@ -99,6 +103,22 @@ struct KickTime {
     }
 };
 
+// A handler calculates as the vector unit does (rounding toward zero, no denormals) and may send a packet in the middle of that. What takes the
+// packet, the renderer on a run with one thread, must not calculate like that: it gets the caller's mode, as from a program's XGKICK
+// (vu_ops.hpp, vkick). No comparison with the program shows a mistake here, since nothing is sent while the handler is compared.
+struct SenderFloat {
+#if defined(__x86_64__)
+    unsigned old = __builtin_ia32_stmxcsr();
+    SenderFloat() { __builtin_ia32_ldmxcsr(old & ~0xE040u); }
+    ~SenderFloat() { __builtin_ia32_ldmxcsr(old); }
+#else
+    SenderFloat() {}
+    ~SenderFloat() {}
+#endif
+    SenderFloat(const SenderFloat &) = delete;
+    SenderFloat &operator=(const SenderFloat &) = delete;
+};
+
 std::uint64_t fnv(const std::uint8_t *p, std::size_t n) {
     std::uint64_t h = 0xCBF29CE484222325ull;
     for (std::size_t i = 0; i < n; ++i) h = (h ^ p[i]) * 0x100000001B3ull;
@@ -106,6 +126,16 @@ std::uint64_t fnv(const std::uint8_t *p, std::size_t n) {
 }
 
 void report() {
+    static bool done = false;
+    if (done) return;
+    done = true;
+    if (g_stats) {
+        unsigned long long left = 0;
+        for (const auto &[pc, count] : g_left) left += count;
+        std::fprintf(stderr, "[vu1-native] %llu starts, %llu without native code", g_starts, left);
+        for (const auto &[pc, count] : g_left) std::fprintf(stderr, " %04X: %llu", pc, count);
+        std::fprintf(stderr, "\n");
+    }
     for (const Entry &e : entries()) {
         if (!e.on && !e.calls) continue;
         std::fprintf(stderr, "[vu1-native] %s%s%s: %llu calls, %llu handled, %llu refused", e.module.name, e.strict ? " (strict)" : e.verify ? " (verify)" : "", e.mode.empty() ? "" : (" (" + e.mode + ")").c_str(),
@@ -167,7 +197,7 @@ void setup() {
     g_dump = os::env("PS2_VU1_NATIVE_DUMP");
     if (const std::string n = os::env("PS2_VU1_NATIVE_DUMP_N"); !n.empty()) g_dump_n = static_cast<unsigned>(std::strtoul(n.c_str(), nullptr, 10));
     g_any = g_any || !g_dump.empty();
-    if (g_any && (g_stats || !text.empty())) os::at_exit(report);
+    if (g_any && (g_stats || !text.empty())) os::at_exit(report), g_report = true;
 }
 
 }
@@ -236,6 +266,7 @@ void kick(Call &c, std::uint32_t address) {
         if (end) record(g_native_packets, c.mem, first, first, end, true);
         if (g_dry) return;
     }
+    const SenderFloat normal;
     if (end) {
         if (first + end <= kQwords) {
             gif::transfer(1, c.mem + first * 16, end);
@@ -253,6 +284,7 @@ void kick(Call &c, std::uint32_t address) {
 void send(Call &, const void *packet, std::uint32_t count) {
     if (g_dry || !count) return;
     const KickTime time;
+    const SenderFloat normal;
     gif::transfer(1, static_cast<const std::uint8_t *>(packet), count);
 }
 
@@ -339,6 +371,7 @@ bool offer(Vu0Regs &r, std::uint8_t *mem, const std::uint8_t *code, std::uint32_
         // strict: what the module does not name as living across the resume is spoiled. If it mattered to the program, the program goes
         // wrong; if the handler looks at it, the handler does (it gets other numbers than the program, so the two cannot agree by chance)
         const auto spoil = [&](std::uint32_t vf, std::uint16_t vi) {
+            for (std::uint32_t at = e.module.scratch * 16; at < e.module.scratch_end * 16; at += 4) std::memcpy(mem + at, &vf, 4);
             for (unsigned i = 1; i < 32; ++i)
                 for (unsigned k = 0; k < 4; ++k)
                     if (!(e.lanes(pc, i) >> k & 1u)) r.vf[i].w[k] = vf;
@@ -376,7 +409,12 @@ bool offer(Vu0Regs &r, std::uint8_t *mem, const std::uint8_t *code, std::uint32_
 
 bool dispatch(Vu0Regs &r, std::uint8_t *mem, const std::uint8_t *code, std::uint32_t generation, std::uint32_t pc, std::uint32_t top, std::uint32_t itop) {
     if (!g_dump.empty()) [[unlikely]] dump(r, mem, code, pc, top, itop);
-    return offer(r, mem, code, generation, pc, top, itop, false);
+    const bool done = offer(r, mem, code, generation, pc, top, itop, false);
+    if (g_stats) [[unlikely]] {
+        ++g_starts;
+        if (!done && !g_pending) ++g_left[pc];
+    }
+    return done;
 }
 
 bool inner(std::uint32_t pc) { return pc == g_inner; }
@@ -392,6 +430,8 @@ void compare(Vu0Regs &r, std::uint8_t *mem) {
     g_pending = nullptr;
     g_program_dry = false;
     ++e.compared, ++e.compared_at[g_pending_pc];
+    const std::uint32_t scratch = e.module.scratch * 16, scratch_end = e.module.scratch_end * 16;
+    if (scratch_end) std::memcpy(g_native_mem.data() + scratch, mem + scratch, scratch_end - scratch);
     const bool same_mem = std::memcmp(mem, g_native_mem.data(), kQwords * 16) == 0;
     std::uint32_t vf = 0;
     for (unsigned i = 0; i < 32; ++i)
@@ -438,7 +478,10 @@ void compare(Vu0Regs &r, std::uint8_t *mem) {
 }
 
 namespace {
-const Hook kHook{any, dispatch, verifying, program_dry, compare, program_packet, inner, returns_to, dispatch_inner};
+void end_of_run() {
+    if (g_report) report();
+}
+const Hook kHook{any, dispatch, verifying, program_dry, compare, program_packet, inner, returns_to, dispatch_inner, end_of_run};
 const struct HookSetter { HookSetter() { set_hook(&kHook); } } g_hook_setter;
 }
 
