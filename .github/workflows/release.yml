@@ -1,0 +1,26 @@
+name: release
+
+# Attaches the download (scripts/make_release.sh) to a release when it is published without one. A zip that was uploaded by hand stays.
+on:
+  release:
+    types: [published]
+
+permissions:
+  contents: write
+
+jobs:
+  zip:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      TAG: ${{ github.event.release.tag_name }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: refs/tags/${{ github.event.release.tag_name }}
+      - name: Make the zip and attach it
+        run: |
+          if gh release view "$TAG" --json assets --jq '.assets[].name' | grep -q '\.zip$'; then echo "the release has its zip already"; exit 0; fi
+          bash scripts/make_release.sh "$TAG"
+          gh release upload "$TAG" dist/*.zip
