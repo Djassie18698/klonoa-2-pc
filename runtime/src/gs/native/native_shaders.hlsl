@@ -54,7 +54,7 @@ struct Batch {
 };
 StructuredBuffer<Batch> Batches : register(t3);
 ByteAddressBuffer Heap : register(t4);  // every texture that was taken from graphics memory, as RGBA in rows, a level after the other
-static uint f_flags, f_tfx, f_atst, f_aref, f_afail, f_pass, f_fbmask, f_abcd, f_csel, f_fix, f_framekind, f_texkind, f_ztst, f_zwrite, f_zformat, f_rect, f_early, f_fogcol, f_ta0, f_ta1, f_wms, f_wmt, f_heap;
+static uint f_flags, f_tfx, f_atst, f_aref, f_afail, f_pass, f_fbmask, f_abcd, f_csel, f_fix, f_framekind, f_texkind, f_ztst, f_zwrite, f_zformat, f_rect, f_early, f_finetex, f_fogcol, f_ta0, f_ta1, f_wms, f_wmt, f_heap;
 static int f_tw, f_th, f_mxl, f_mmin, f_mmag, f_lodl, f_lodk16, f_levels, f_scale, f_texscale, f_texw, f_texh;
 static int4 f_region;
 static uint2 g_dimx;
@@ -64,7 +64,7 @@ void load_batch(uint k) {
     f_pass = 3;
     f_fbmask = q.a.y;
     f_abcd = (q.a.z & 256) != 0 ? 0xFFFFFFFFu : q.a.z & 255, f_csel = (q.a.z >> 4) & 3, f_fix = (q.a.z >> 9) & 255, f_framekind = (q.a.z >> 17) & 3, f_texkind = (q.a.z >> 19) & 7;
-    f_ztst = (q.a.z >> 22) & 3, f_zwrite = (q.a.z >> 24) & 1, f_zformat = (q.a.z >> 25) & 3, f_rect = (q.a.z >> 27) & 1, f_early = (q.a.z >> 28) & 1;
+    f_ztst = (q.a.z >> 22) & 3, f_zwrite = (q.a.z >> 24) & 1, f_zformat = (q.a.z >> 25) & 3, f_rect = (q.a.z >> 27) & 1, f_early = (q.a.z >> 28) & 1, f_finetex = (q.a.z >> 29) & 1;
     f_heap = q.a.w;
     f_fogcol = q.b.x & 0xFFFFFF, f_ta0 = q.b.x >> 24;
     f_ta1 = q.b.y & 255, f_tw = (q.b.y >> 8) & 15, f_th = (q.b.y >> 12) & 15, f_wms = (q.b.y >> 16) & 3, f_wmt = (q.b.y >> 18) & 3, f_mxl = (q.b.y >> 20) & 7, f_mmin = (q.b.y >> 23) & 7;
@@ -78,7 +78,7 @@ void load_batch(uint k) {
     // leaves the rest out. A name whose setting differs within the group stands for what was read above. The numbers a batch brings along
     // (addresses, sizes, references, colours) always come from the list.
     f_tfx = K_TFX, f_atst = K_ATST, f_afail = K_AFAIL, f_abcd = K_ABCD, f_csel = K_CSEL, f_framekind = K_FRAMEKIND, f_texkind = K_TEXKIND;
-    f_ztst = K_ZTST, f_zwrite = K_ZWRITE, f_zformat = K_ZFORMAT, f_rect = K_RECT, f_wms = K_WMS, f_wmt = K_WMT, f_mmin = K_MMIN, f_mmag = K_MMAG, f_lodl = K_LODL, f_scale = K_SCALE;
+    f_ztst = K_ZTST, f_zwrite = K_ZWRITE, f_zformat = K_ZFORMAT, f_rect = K_RECT, f_wms = K_WMS, f_wmt = K_WMT, f_mmin = K_MMIN, f_mmag = K_MMAG, f_lodl = K_LODL, f_scale = K_SCALE, f_finetex = K_FINETEX;
 #if K_KEEP == 0
     f_fbmask = 0;
 #elif K_KEEP == 1
@@ -474,8 +474,83 @@ static const uint kLodSteps[128] = {
     0x7A3D1F0Fu, 0x7B3E1F0Fu, 0x7C3E1F0Fu, 0x7C3E1F0Fu, 0x7D3F1F10u, 0x7E3F1F10u, 0x7F402010u, 0x7F402010u,
 };
 
+#if defined(ORDERED) && defined(FINE)
+// ---- The finer way to read a texture, which the console does not have: a pack's picture in place of the game's (f_texscale times as large, with
+// smaller levels), and with PS2_ANISO (FINE: the most samples) the game's own where they are seen at a slant. The level is chosen by what a
+// pixel of the card covers.
+static float2 g_dx = float2(0, 0), g_dy = float2(0, 0);  // what the coordinate changes to the next pixel across, and down
+// One coordinate of a texel of a level as the wrap mode has it. bits: the size the game gave, held: the one there is
+int fine_wrap(int v, int level, int bits, uint mode, int lo, int hi, int held) {
+    int ts = f_texscale, size = max((ts << bits) >> level, 1), there = max((held * ts) >> level, 1);
+    [branch] if (mode == 0) {
+        v -= int(floor(float(v) / float(size))) * size;
+        if (v >= size) v -= size;
+        if (v < 0) v += size;
+    } else if (mode == 2) {
+        int a = (lo * ts) >> level;
+        v = clamp(v, a, max((((hi + 1) * ts) >> level) - 1, a));
+    } else if (mode == 3) {
+        // the GS puts a texel's number together from two masks: so with the texel this one is a part of
+        int whole = v << level, g = int(floor(float(whole) / float(ts)));
+        v = (((g & lo) | hi) * ts + (whole - g * ts)) >> level;
+    }
+    return clamp(v, 0, there - 1);
+}
+float4 fine_level(float2 uv, int level, bool lin) {
+    int ts = f_texscale, w = (f_texw * ts) >> level;
+    uint size = uint(f_texw * ts) * uint(f_texh * ts), at = f_heap + (size - (size >> (2 * level))) * 0xAAAAAAABu * 4;
+    float2 t = uv * (float(ts) / float(1 << level));
+    if (!lin) {
+        int2 p = int2(floor(t + 1.0 / 1024.0));
+        p = int2(fine_wrap(p.x, level, f_tw, f_wms, f_region.x, f_region.y, f_texw), fine_wrap(p.y, level, f_th, f_wmt, f_region.z, f_region.w, f_texh));
+        return float4(bytes(Heap.Load((at + uint(p.y * w + p.x)) * 4)));
+    }
+    t -= 0.5;
+    int2 p = int2(floor(t));
+    float2 g = t - float2(p);
+    int2 x, y;
+    x.x = fine_wrap(p.x, level, f_tw, f_wms, f_region.x, f_region.y, f_texw), x.y = fine_wrap(p.x + 1, level, f_tw, f_wms, f_region.x, f_region.y, f_texw);
+    y.x = fine_wrap(p.y, level, f_th, f_wmt, f_region.z, f_region.w, f_texh), y.y = fine_wrap(p.y + 1, level, f_th, f_wmt, f_region.z, f_region.w, f_texh);
+    uint2 row = at + uint2(y * w);
+    float4 a = float4(bytes(Heap.Load((row.x + uint(x.x)) * 4))), b = float4(bytes(Heap.Load((row.x + uint(x.y)) * 4)));
+    float4 c = float4(bytes(Heap.Load((row.y + uint(x.x)) * 4))), d = float4(bytes(Heap.Load((row.y + uint(x.y)) * 4)));
+    return lerp(lerp(a, b, g.x), lerp(c, d, g.x), g.y);
+}
+// false: a texel is no smaller than a pixel, and the game's own texture is read as the console does
+bool fine_sample(float2 uv, bool lin, out uint4 t) {
+    t = uint4(0, 0, 0, 0);
+    float across = dot(g_dx, g_dx), down = dot(g_dy, g_dy), ts = float(f_texscale);
+    float longer = sqrt(max(across, down)) * ts, shorter = sqrt(min(across, down)) * ts;
+    [branch] if (ts == 1.0 && longer <= 1.0) return false;
+    if (g_fine) uv -= g_duv * (float(f_scale - 1) * 0.5);
+    float n = 1.0;
+    if (FINE > 1 && lin) n = clamp(ceil(longer / max(shorter, 0.001) - 0.01), 1.0, float(FINE));
+    n = min(n, max(ceil(longer), 1.0));
+    float lod = clamp(log2(max(max(longer / n, shorter), 1.0)), 0.0, float(f_levels - 1));
+    if (!lin) lod = round(lod);
+    int level = int(lod);
+    float part = lod - float(level);
+    float2 way = across >= down ? g_dx : g_dy;
+    float4 sum = float4(0, 0, 0, 0);
+    int taps = int(n), last = part > 1.0 / 64.0 ? 1 : 0;
+    [loop] for (int k = 0; k < taps * (last + 1); ++k) {
+        int tap = k >> last, up = k & last;
+        float4 c = fine_level(uv + way * ((float(tap) + 0.5) / n - 0.5), level + up, lin);
+        sum += c * (last == 0 ? 1.0 : up == 0 ? 1.0 - part : part);
+    }
+    t = uint4(clamp(sum / n + 0.5, 0.0, 255.0));
+    return true;
+}
+#endif
+
 // raster.cpp, sample_mip and pick_level; lod.hpp
 uint4 sample_tex(float2 uv, float q) {
+#if defined(ORDERED) && defined(FINE)
+    [branch] if (f_finetex != 0) {
+        uint4 t;
+        if (fine_sample(uv, flag(8) || (flag(1024) && (f_mmag != 0 || f_mmin == 1 || f_mmin >= 4)), t)) return t;
+    }
+#endif
     int level = 0, frac = 0;
     bool lin = flag(8);
     if (flag(1024)) {
@@ -514,6 +589,9 @@ void place(VSOut i, float2 at_px, float3 w, out Attr at, out float2 uv, out floa
     at = attributes(i, at_px, w);
     q = at.stq.z != 0.0 ? at.stq.z : 1.0;
     uv = K_Q1 || (f_rect != 0 && q == 1.0) ? at.stq.xy : div_exact(at.stq.xy, q);
+#if defined(ORDERED) && defined(FINE)
+    g_dx = ddx(uv), g_dy = ddy(uv);
+#endif
     if (f_scale > 1) {
         gp = ip / f_scale;
         int2 k = ip - gp * f_scale;
@@ -901,6 +979,14 @@ float ps_depth_in(QuadOut i) : SV_Depth {
 float4 ps_show(QuadOut i) : SV_Target0 {
     float2 size;
     Tex.GetDimensions(size.x, size.y);
+    // A picture drawn at much more than the window has (PS2_SCALE above it, against jagged edges): the mean of all that lies under this pixel
+    float2 per = float2(ddx(i.uv.x), ddy(i.uv.y));
+    [branch] if (max(per.x, per.y) > 1.5) {
+        int2 n = clamp(int2(ceil(per)), 1, 8);
+        float3 sum = float3(0, 0, 0);
+        [loop] for (int k = 0; k < n.x * n.y; ++k) sum += Tex.SampleLevel(LinearSampler, (i.uv + per * ((float2(k % n.x, k / n.x) + 0.5) / float2(n) - 0.5)) / size, 0).rgb;
+        return float4(sum / float(n.x * n.y), 1.0);
+    }
     return float4(Tex.SampleLevel(LinearSampler, i.uv / size, 0).rgb, 1.0);
 }
 
