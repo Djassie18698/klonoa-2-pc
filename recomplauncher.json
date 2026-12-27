@@ -173,7 +173,8 @@
     }
   ],
   "exit_codes": {
-    "20": "The game is not set up yet, or its copy of the disc image is gone. Press Set Up Again on the game's page."
+    "20": "The game is not set up yet, or its copy of the disc image is gone. Press Set Up Again on the game's page.",
+    "3221225501": "This PC's processor does not have AVX2, which the game needs."
   },
   "system": {
     "windows": {

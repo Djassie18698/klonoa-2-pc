@@ -8,7 +8,7 @@ Without it: unpack this folder somewhere you can write, drop your disc image ont
 The image becomes game\disc.iso (no extra space on the same drive); saves, keys.ini and logs are in the folder "data".
 
 F1 opens the settings, F11 switches full screen.
-You need Windows 10 or 11 (64-bit), a processor with AVX2 (Intel Core from 2013, AMD from 2015 on, most of them) and a graphics card
+You need Windows 10 or 11 (64-bit), a processor with AVX2 (Intel Core from 2013, most AMD from 2015) and a graphics card
 with Direct3D 11.
 
 Source and license
