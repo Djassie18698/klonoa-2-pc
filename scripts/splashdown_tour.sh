@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # A tour of the game by itself, for the build (scripts/splashdown.sh runs it after port.sh built the port once):
 #   bash scripts/splashdown_tour.sh <image or games/splashdown2/disc.iso>          the first 40 seconds of eight events
-#   bash scripts/splashdown_tour.sh <image or games/splashdown2/disc.iso> laps     a whole lap of five worlds, for the rest;
+#   bash scripts/splashdown_tour.sh <image or games/splashdown2/disc.iso> laps     a whole lap of seven worlds, for the rest;
 # the laps come after a build with what the first tour found: with that interpreted they would take a quarter of an hour.
 # port.sh's own exploring sees one race. Every other course brings vector programs of its own; a program that was not
 # compiled in is interpreted, which costs speed, until the player's own PC compiles it (and that needs a compiler).
@@ -67,6 +67,9 @@ versus() {
   rode versus
 }
 
+# the screen where the racer is chosen: another racer is drawn by programs no race uses
+racers() { play racers 6100 --load-state "$work/menu.state" --press 5420:cross --press 5800:right:4 --press 5950:right:4; }
+
 jobs=${SPLASHDOWN_TOUR_JOBS:-}
 if [ -z "$jobs" ]; then
   jobs=$(( $(nproc 2>/dev/null || echo 4) / 4 )); [ "$jobs" -ge 1 ] || jobs=1; [ "$jobs" -le 4 ] || jobs=4
@@ -78,10 +81,13 @@ if [ "${2:-}" = laps ]; then
   next; course goldrush ddrrrrrr 8700 &
   next; course venetian ddrrrrrrr 8700 &
   next; course dino ddr 8700 &
+  next; course cannonball ddrrr 8700 &
+  next; course blackwater ddrrrrr 8700 &
 else
   next; course polar ddrr 2400 &
   next; course downtown ddrrrr 2400 &
   next; versus &
+  next; racers &
   next; course goldrush ddrrrrrr 2400 &
   next; course venetian ddrrrrrrr 2400 &
   next; course dino ddr 2400 &

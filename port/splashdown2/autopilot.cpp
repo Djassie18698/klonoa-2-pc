@@ -297,11 +297,15 @@ bool lesson(std::uint32_t event, native::Pad &pad) {
         const std::size_t from = l.at;
         for (std::size_t i = from; i < l.count && i < from + 90; ++i)
             if (const float off = std::hypot(l.way[i].x - x, l.way[i].z - z); off < nearest) nearest = off, l.at = i;
+        while (l.at + 1 < l.count && l.way[l.at].speed < 0.15f && l.way[l.at + 1].speed < 0.15f) ++l.at;  // the demo stands still while it explains
         steer = lean = 0;
         gas = l.count == 0 || l.at + 1 >= l.count;  // no demo: just on
         if (l.at + 1 < l.count) {
+            // a lesson that did not work out is ridden another way the next time: looking less far ahead, and slower
+            static constexpr float kAhead[] = {14, 9, 6, 11}, kPace[] = {1, 1, 0.85f, 0.75f, 0.65f};
+            const float ahead = kAhead[(l.tries - 1) % 4], pace = ld32(entry + 0x88u) <= 2u ? 1 : kPace[(l.tries - 1) % 5];  // a stunt off a ramp needs the speed
             std::size_t to = l.at;
-            while (to + 1 < l.count && std::hypot(l.way[to].x - x, l.way[to].z - z) < 10 + speed * 14) ++to;
+            while (to + 1 < l.count && std::hypot(l.way[to].x - x, l.way[to].z - z) < ahead * (0.7f + speed)) ++to;
             const float wx = l.way[to].x - x, wz = l.way[to].z - z;
             const float hx = speed > 0.1f ? l.dx : f32(craft + 0x270u), hz = speed > 0.1f ? l.dz : f32(craft + 0x278u);
             const float angle = std::atan2(hx * wz - hz * wx, hx * wx + hz * wz);
@@ -309,7 +313,7 @@ bool lesson(std::uint32_t event, native::Pad &pad) {
             const float amount = (angle * 2 - l.turning * 20) * (speed < 0.6f ? 0.6f : speed);
             steer = static_cast<int>(127.0f * (amount > 1 ? 1 : amount < -1 ? -1 : amount));
             const Seen &there = l.way[l.at + 25 < l.count ? l.at + 25 : l.count - 1], &here = l.way[l.at + 3 < l.count ? l.at + 3 : l.count - 1];
-            gas = there.speed > 0.15f && speed < there.speed + 0.05f;
+            gas = there.speed > 0.15f && speed < there.speed * pace + 0.05f;
             float push = (here.nose - nose) * 5;                       // up with the nose: lean back
             if (here.y < y - 0.6f) push += (here.y - y) * 0.35f;       // the demo dives there
             if (std::fabs(push) < 0.3f) push = 0;
@@ -321,8 +325,10 @@ bool lesson(std::uint32_t event, native::Pad &pad) {
         const bool air = pointer(body) && ld32(body + 0x30u) != 0;
         const std::uint32_t off_ramp = ld32(entry + 0x88u);
         l.ramp = !air && nose > 0.2f && speed > 0.6f ? l.ramp + 1 : 0;
-        if (off_ramp <= 2u && l.ramp == 3 && now - l.stunt_from > 60) {
-            l.keys = off_ramp == 0 ? "2ul" : off_ramp == 1 ? "2lr" : "2ud";
+        // both ways round, and a little later on the ramp when that did not do it
+        if (off_ramp <= 2u && l.ramp == 3 + (l.tries - 1) / 2 % 4 * 5 && now - l.stunt_from > 60) {
+            const bool other = l.tries % 2 == 0;
+            l.keys = off_ramp == 0 ? (other ? "2ur" : "2ul") : off_ramp == 1 ? (other ? "2rl" : "2lr") : (other ? "2ud" : "2du");
             l.stunt_from = now;
         }
         if (air && !l.in_air && off_ramp > 2u && y > 0) {
@@ -346,12 +352,14 @@ bool lesson(std::uint32_t event, native::Pad &pad) {
         constexpr std::uint64_t kEach = 8;
         const std::string keys = l.keys;
         const std::uint64_t last = 4 + kEach * (keys.size() - 1) + 6;
-        if (since < last) {
+        const bool hold = keys[0] == '2' && since < (l.in_air ? 200u : 40u);  // a stunt of the craft starts past the ramp's end and turns for as long as the button is held
+        if (keys[0] == '2' && l.in_air) pad.axes[2] = pad.axes[3] = 128;  // nothing pushes it over in the air
+        if (since < last || hold) {
+            const auto arrow = [&](char c) { press(pad, c == 'u' ? 4 : c == 'r' ? 5 : c == 'd' ? 6 : 7); };
             pad.axes[2] = pad.axes[3] = 128;
             press(pad, keys[0] == '1' ? 10 : keys[0] == '2' ? 8 : 11);
             if (since >= 4 && (since - 4) / kEach < keys.size() - 1 && (since - 4) % kEach < 5) {
-                const char arrow = keys[1 + (since - 4) / kEach];
-                press(pad, arrow == 'u' ? 4 : arrow == 'r' ? 5 : arrow == 'd' ? 6 : 7);
+                arrow(keys[1 + (since - 4) / kEach]);
             }
         }
     }
