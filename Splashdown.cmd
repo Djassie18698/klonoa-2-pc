@@ -66,5 +66,5 @@ goto option
 :build
 rem a PSModulePath from PowerShell 7 would hide Windows PowerShell's own commands
 set "PSModulePath="
-"%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe" -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "%~dp0scripts\launcher_prepare.ps1" <nul
+"%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe" -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "scripts\launcher_prepare.ps1" <nul
 exit /b %errorlevel%
