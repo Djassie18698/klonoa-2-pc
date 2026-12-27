@@ -60,10 +60,10 @@ course() {
   rode "$name"
 }
 rode() { grep -q '^.autopilot. player 1: driving' "$work/$1/log.txt" || echo "[tour] $1: no race came, see $work/$1/shots"; }
-# two players at the stadium Javelin
+# two players at the stadium Javelin; the second one's racer page is up from about frame 6200
 versus() {
-  PS2_AUTOPILOT=both play versus 8920 --load-state "$work/menu.state" --press p2:5420:circle --press 5460:down --press 5550:cross \
-    --press 5850:cross --press p2:6150:cross --press 6600:down:4 --press 6660:right:4 --press 6760:cross
+  PS2_AUTOPILOT=both play versus 9170 --load-state "$work/menu.state" --press p2:5420:circle --press 5460:down --press 5550:cross \
+    --press 5850:cross --press p2:6400:cross --press 6850:down:4 --press 6910:right:4 --press 7010:cross
   rode versus
 }
 
