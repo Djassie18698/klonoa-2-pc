@@ -42,11 +42,21 @@ std::int32_t step_at(const Rate &r, std::int32_t level) { return r.scaled ? (r.d
 
 Mixer::Mixer() { reset(); }
 
+void Mixer::set_memory(SourcePtr memory) {
+    memory_ = std::move(memory);
+    reset();
+}
+
 // LIBSD.IRX's start (read in its code, see README "ADSR"): every voice gets volume 0, pitch 0x3FFF, ADSR1 = ADSR2 = 0 and a start
 // address at a silent block; both cores send every voice to the dry and the wet mix; the block-transfer volume is 0x7FFF.
 void Mixer::reset() {
     for (Core &k : cores_) {
-        for (Voice &v : k.voices) v = Voice{};
+        for (Voice &v : k.voices) {
+            v = Voice{};
+            v.start = v.loop = v.next = v.block[0] = v.block[1] = Place{memory_, kIdleBlock};
+            v.flags[0] = v.flags[1] = 7;
+            v.end = true;
+        }
         k.dry = k.wet = 0xFFFFFF;
         k.mvol[0] = k.mvol[1] = 0;
         k.master[0] = k.master[1] = Envelope{};
@@ -97,10 +107,10 @@ std::uint16_t Mixer::envelope(int core, int voice) const {
     return static_cast<std::uint16_t>(v.env.level);
 }
 
-void Mixer::decode(Voice &v, int slot) {
+void Mixer::decode(Voice &v, int slot, bool samples) {
     const std::uint8_t *data = v.next.source ? v.next.source->block(v.next.index) : nullptr;
     if (!data) data = kNothing;
-    decode_block(data, v.buffer + slot * 28, v.s1, v.s2);
+    if (samples) decode_block(data, v.buffer + slot * 28, v.s1, v.s2);
     v.block[slot] = v.next;
     v.flags[slot] = data[1];
     ++v.next.index;
@@ -108,10 +118,30 @@ void Mixer::decode(Voice &v, int slot) {
 
 // The reader is at the start of block[0]: a loop start there sets the loop address, and the block after it is read ahead, behind a
 // last block from the loop address.
-void Mixer::enter_block(Voice &v) {
-    if (v.flags[0] & kFlagLoopStart) v.loop = v.block[0];
+void Mixer::enter_block(Voice &v, bool samples) {
+    if (v.flags[0] & kFlagLoopStart) {
+        v.loop = v.block[0];
+        if (v.loop.source) {
+            SourcePtr memory;
+            std::uint32_t index = 0;
+            if (v.loop.source->home(v.loop.index, memory, index)) v.loop = Place{std::move(memory), index};
+        }
+    }
     if (v.flags[0] & kFlagEnd) v.next = v.loop;
-    decode(v, 1);
+    decode(v, 1, samples);
+}
+
+// The reader of a voice whose envelope has ended runs on: it still sets ENDX, and its loop address when it comes by a loop start. The driver
+// stops it (pitch 0) at its next pass. A voice that has nothing but one block to go round (libsd's silent one) is left alone.
+void Mixer::run_silent(Voice &v) {
+    v.position += std::min<std::uint32_t>(v.pitch, 0x3FFFu);
+    while (v.position >= kBlockSpan) {
+        v.position -= kBlockSpan;
+        if (v.flags[0] & kFlagEnd) v.end = true;
+        v.block[0] = v.block[1];
+        v.flags[0] = v.flags[1];
+        enter_block(v, false);
+    }
 }
 
 void Mixer::start(Voice &v) {
@@ -267,7 +297,7 @@ void Mixer::state(Archive &a, const Names &names, std::function<bool(std::uint8_
         std::uint32_t name = a.saving() && p.source ? names.name_of(p.source) : 0;
         a.pod(name);
         a.pod(p.index);
-        if (a.loading()) p.source = name ? names.source_of(name) : nullptr;
+        if (a.loading()) p.source = name ? names.source_of(name, p.index) : nullptr;
     };
     for (Core &k : cores_) {
         for (Voice &v : k.voices) {
@@ -338,7 +368,10 @@ void Mixer::render(std::int16_t *out, std::size_t frames) {
                 Voice &v = k.voices[i];
                 for (int side = 0; side < 2; ++side)
                     if (v.vol[side] & 0x8000u) sweep(v.vol[side], v.sweep[side].counter, v.sweep[side].level);  // moves whether the voice plays or not
-                if (v.phase == kOff) continue;
+                if (v.phase == kOff) {
+                    if (v.pitch && !(v.block[0].index == kIdleBlock && v.block[0].source == memory_)) run_silent(v);
+                    continue;
+                }
                 const std::int32_t made = step(v);
                 if (solo_ && !(solo_ >> (c * kVoices + i) & 1u)) continue;
                 const std::uint32_t bit = 1u << i;

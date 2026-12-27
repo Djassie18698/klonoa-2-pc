@@ -11,6 +11,7 @@ One line per driver command: time in IOP cycles (1/36864000 s), name(number), 16
   *PlayStream slot               the stream thread started the stream in this slot (key on)
   *PrivateStopVoice handle       the driver stopped a voice (command, end of a sound, or a stream stop)
   *StopStream slot
+  *StreamClock                   the stream thread read the clock for the volume ramp of a stream's voice
 Also prints t0: the IOP time of the first sample of the PS2_DUMP_AUDIO file (from the chip's key-on trace, PS2_TRACE_SPU2)."""
 import re, sys
 at = sys.argv[2:3] if sys.argv[1] == '--probes' else sys.argv[3:4]
@@ -22,7 +23,8 @@ names = {0xb464:'SetMasterReverb(2)',0xb60c:'SetMasterVolume(3)',0x968c:'LoadStr
  0x95d4:'LoadSoundCD(5)',0xb888:'ClearMemory(35)',0x90ec:'IsPlaying(37)',0xa9b0:'GetSoundDuration(15)',0xaa20:'GetSoundPitch(16)',
  0x6ee4:'Init(1)',0x926c:'InitMovieSound(26)',0x92ac:'GetMovieSoundBuffer(27)',0x92e0:'StartMovieSound(28)',
  0x9364:'PauseMovieSound(29)',0x9404:'StopMovieSound(30)',0x9464:'GetMovieStatus(31)',0x726c:'AreBatchesWaiting(38)',
- 0xb9e8:'ShowMemoryUsed(36)',0x9bb4:'*PlayStream',0xa084:'*StopStream',0x1764:'*ServiceVoices',0x124c:'*PrivateStopVoice'}
+ 0xb9e8:'ShowMemoryUsed(36)',0x9bb4:'*PlayStream',0xa084:'*StopStream',0x1764:'*ServiceVoices',0x124c:'*PrivateStopVoice',
+ 0xbc50:'*StreamClock'}
 if sys.argv[1] == '--probes':
     print(','.join('%X' % (B + a) for a in names))
     sys.exit()
@@ -51,9 +53,10 @@ for i, l in enumerate(lines):
     if m:
         name = names.get(int(m.group(1), 16) - B)
         if not name: continue
+        if name == '*StreamClock' and not 0x178 <= int(re.search(r' ra ([0-9A-F]+)', l).group(1), 16) - B < 0x1030: continue  # the main thread's
         t = int(m.group(3))
         mem = lines[i + 1].split(':', 1)[1].strip() if i + 1 < len(lines) and lines[i + 1].startswith('[iop-probe]   r') else ''
-        if name == '*ServiceVoices': mem = ''
+        if name in ('*ServiceVoices', '*StreamClock'): mem = ''
         elif name == '*PrivateStopVoice': mem = m.group(2)
         elif name in ('*PlayStream', '*StopStream'):
             w = mem.split()
