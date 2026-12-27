@@ -7,7 +7,8 @@ An unofficial static recompilation of *Splashdown: Rides Gone Wild* (PS2, 2003, 
 and compiled for x86-64, and the PS2 hardware around it is replaced by PC code one layer at a time: renderer, sound,
 files, controller, saving.
 
-**This repository contains no game code and no game data.** Everything comes from your disc image, on your PC.
+**This repository contains no game code and no game data.** The release download is the ready-built program: it has the
+translated code of the game in it, but no file of the disc. Both need your own disc image to play.
 
 ![Port progress](assets/sd2-progress.svg)
 
@@ -50,15 +51,16 @@ The numbers come from [`port/splashdown2/progress.json`](port/splashdown2/progre
 
 ## Installing it with RecompLauncher
 
-The release zip works with [RecompLauncher](https://recomplauncher.com): pick your own disc image of the USA version
-(SLUS-20686, `.iso` or `.chd`), and the launcher builds the game from it and starts it. Git is not needed. The first
-setup downloads the build tools (about 350 MB) into the game's folder and takes a few minutes. The resolution,
-the window and the renderer can be set on the game's page. Saves, `keys.ini`, logs and caches are in `recompdata` in
-the game's folder.
+The release download works with [RecompLauncher](https://recomplauncher.com): pick your own disc image of the USA version
+(SLUS-20686, `.iso` or `.chd`), press Set Up, then Play. The setup checks the image and keeps it with the game, which takes
+seconds and, on the same drive, no extra space. The resolution, the window and the renderer can be set on the game's page. Saves,
+`keys.ini`, logs and caches are in the data folder the launcher gives the game.
 
-This works on Windows only: the setup step needs Windows PowerShell, so Linux and the Steam Deck (Proton) are not supported.
+Without the launcher: unpack the zip, drop your disc image onto `Splashdown.exe`, and start `Splashdown.exe` from then on; saves and
+settings are in the folder `data` next to it. You need Windows 10 or 11 and a processor with AVX2. The release is a Windows program;
+Linux and the Steam Deck (Proton) are untested.
 
-## Building it from your disc
+## Building it yourself from your disc
 
 You need Windows 10 or 11, [Git for Windows](https://git-scm.com/download/win), about 6 GB of free space, and an ISO
 of your own US disc.

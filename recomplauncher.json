@@ -7,7 +7,7 @@
     {
       "id": "game",
       "label": "Your disc image (.iso or .chd) of the USA PlayStation 2 release, serial SLUS-20686.",
-      "help": "Other versions of the game are not supported. The game is built from this copy on your PC, which takes a few minutes.",
+      "help": "Other versions of the game are not supported. The image is checked and kept with the game: on the same drive that takes no extra space, on another drive about 1.9 GB.",
       "role": "game",
       "formats": [
         {
@@ -34,37 +34,22 @@
   ],
   "prepare": {
     "program": [
-      "Splashdown.cmd"
+      "Splashdown.exe"
     ],
     "args": [
       "--prepare",
       "--game={input:game}"
     ],
-    "label": "Building the game from your disc image",
+    "label": "Checking your disc image",
     "done": [
-      "{install}/build/native-splashdown2/ready.txt",
-      "{install}/build/native-splashdown2/ps2run.exe",
-      "{install}/games/splashdown2/disc.iso"
+      "{install}/game/ready.txt",
+      "{install}/game/disc.iso"
     ],
-    "keeps_copy": true,
-    "options": [
-      {
-        "id": "tools",
-        "label": "Download the build tools (about 350 MB)",
-        "note": "The compiler and tools that build the game on your PC. They stay in the game's folder; nothing is installed.",
-        "os": [
-          "windows"
-        ],
-        "required": true,
-        "args": [
-          "--fetch-tools"
-        ]
-      }
-    ]
+    "keeps_copy": true
   },
   "start": {
     "program": [
-      "Splashdown.cmd"
+      "Splashdown.exe"
     ],
     "opens": "game"
   },
@@ -75,7 +60,7 @@
   "folders": {
     "game": [
       {
-        "path": "{install}/games/splashdown2"
+        "path": "{install}/game"
       }
     ],
     "saves": [
@@ -188,7 +173,7 @@
     }
   ],
   "exit_codes": {
-    "20": "The game is not built yet, or a part of the build is gone. Press Set Up Again on the game's page."
+    "20": "The game is not set up yet, or its copy of the disc image is gone. Press Set Up Again on the game's page."
   },
   "system": {
     "windows": {
@@ -199,7 +184,11 @@
     },
     "minimum": {
       "os": "Windows 10 or 11",
-      "storage": "About 6 GB of free space"
+      "cpu": "64-bit (Intel Core from 2013, most AMD from 2015)",
+      "storage": "About 2 GB of free space",
+      "cpu_features": [
+        "avx2"
+      ]
     }
   }
 }
