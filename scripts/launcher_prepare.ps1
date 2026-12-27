@@ -93,6 +93,28 @@ function Get-SourceHash {
 }
 function Get-Hash([string]$path) { (Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash }
 
+# Everything this step starts goes into a job that ends with it. The launcher's Cancel ends the process tree, but the programs bash
+# starts are not in that tree any more: a game left behind would keep ps2run.exe locked and the next build could not write it.
+Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+public static class SetupJob {
+    [StructLayout(LayoutKind.Sequential)] struct Limits {   // JOBOBJECT_EXTENDED_LIMIT_INFORMATION
+        public long ProcessTime, JobTime; public uint Flags; public UIntPtr MinSet, MaxSet; public uint Active; public UIntPtr Affinity;
+        public uint Priority, Scheduling; public ulong R0, R1, R2, R3, R4, R5; public UIntPtr M0, M1, M2, M3;
+    }
+    [DllImport("kernel32.dll")] static extern IntPtr CreateJobObject(IntPtr security, IntPtr name);
+    [DllImport("kernel32.dll")] static extern bool SetInformationJobObject(IntPtr job, int kind, ref Limits limits, int size);
+    [DllImport("kernel32.dll")] static extern bool AssignProcessToJobObject(IntPtr job, IntPtr process);
+    [DllImport("kernel32.dll")] static extern IntPtr GetCurrentProcess();
+    public static bool Start() {
+        IntPtr job = CreateJobObject(IntPtr.Zero, IntPtr.Zero);   // never closed: Windows does it when this process ends
+        Limits limits = new Limits(); limits.Flags = 0x2000;      // kill on job close
+        return SetInformationJobObject(job, 9, ref limits, Marshal.SizeOf(limits)) && AssignProcessToJobObject(job, GetCurrentProcess());
+    }
+}
+'@
+
 try {
     $source = $null
     if ($env:SPLASHDOWN_ISO) {
@@ -113,6 +135,11 @@ try {
     $same_image = (Test-Path -LiteralPath $disc) -and ((-not $source) -or ($image -eq $have.image) -or
         ($source.Extension -eq '.iso' -and $source.Length -eq (Get-Item -LiteralPath $disc).Length -and (Get-Hash $source.FullName) -eq (Get-Hash $disc)))
     if ($same_image -and $have.sources -eq $sources -and (Test-Path -LiteralPath $exe)) { Progress 1 'Already built'; exit 0 }
+
+    if (@(Get-Process -Name ps2run -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq $exe }).Count) {
+        Stop-Setup 'The game is still running. Close it, then set it up again.'
+    }
+    if (-not [SetupJob]::Start()) { $out.WriteLine('no job object: a cancelled setup may leave programs running') }
 
     # --- what a cancelled run left -------------------------------------------------------------------------------------------
     foreach ($left in $ready, "$disc.part") { if (Test-Path -LiteralPath $left) { Remove-Item -LiteralPath $left -Force } }
