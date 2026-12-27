@@ -31,6 +31,12 @@ public:
     bool flush();  // the reference picture that was still waiting to be shown, if there is one
 
     const Picture &picture() const { return pictures_[shown_]; }
+    // What the last picture took, for the time the game's own decoder needs for it.
+    struct Work {
+        std::uint32_t slices = 0, coded = 0, intra = 0, skipped = 0, blocks = 0, predictions = 0, halves = 0, quarters = 0;
+    };
+    const Work &work() const { return work_; }
+    int type() const { return type_; }  // of the last picture that was decoded: 1 I, 2 P, 3 B
     int width() const { return mb_width_ * 16; }
     int height() const { return mb_height_ * 16; }
     std::uint64_t errors() const { return errors_; }
@@ -62,6 +68,7 @@ private:
     std::uint8_t intra_matrix_[64] = {}, other_matrix_[64] = {};
     // picture
     int type_ = 0;
+    Work work_;
     int f_code_[2][2] = {};
     int dc_precision_ = 0, structure_ = 3;
     bool frame_only_ = true, concealment_ = false, scale_type_ = false, vlc_one_ = false, alternate_ = false;

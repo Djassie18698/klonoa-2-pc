@@ -33,6 +33,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cstddef>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -106,6 +107,8 @@ struct Film {
     sd2film::Mpeg2 decoder;
     bool ended = false;       // the last picture was given
     bool reached = false;     // that has happened since the film was opened
+    std::uint32_t padding = 0;  // zero bytes behind the last picture: the game's decoder steps over them when it looks for the next one
+    std::uint32_t taken = 0;    // bytes of the video that are decoded, modulo kBlock
     std::uint32_t shown = 0;  // pictures given since the start
     std::uint32_t given = 0;  // the same, over all rewinds, for the log
     std::uint64_t sound_bytes = 0, micros = 0, most = 0;
@@ -114,12 +117,17 @@ struct Film {
     void rewind_decoder() {
         video.clear();
         used = scan = 0;
+        padding = taken = 0;
         decoder.reset();
         ended = false;
         shown = 0;
     }
 };
 Film g_film;
+double g_read_micros = 0.0;  // what one piece of the file takes the game's own player; 0: nothing here takes time
+
+constexpr std::uint32_t kBlock = 0x1000u;
+constexpr std::uint32_t kPump = 0x001C5650u, kNext = 0x001C6580u, kSend = 0x001C7410u, kStream = 0x003A90C0u;
 
 struct Count {
     std::uint64_t films = 0, pictures = 0, errors = 0, micros = 0, most = 0, sound_bytes = 0, sent = 0;
@@ -229,9 +237,23 @@ std::uint32_t pump(std::uint32_t sound, std::uint32_t most, bool force) {
     return f.position - start;
 }
 
+// The game's own decoder takes 7 to 18 ms of the console's time for a picture, and the film's sound starts behind the first one. This is that time
+// in microseconds, for one picture of `size` bytes with `zeros` padding at its end, as a sum over what is in the picture: fitted to 882 calls of
+// the game's decoder in 17 films (PS2_NATIVE=film=compare). 98 of 100 are within 0.55 ms, a film's first call within 0.3 ms. What a call takes
+// however many pictures it decodes (the colours of the shown one) is shown_time().
+double decode_time(const Film &f, std::size_t size, std::uint32_t zeros) {
+    const sd2film::Mpeg2::Work &w = f.decoder.work();
+    if (!w.slices) return 0.0;
+    return 0.026 * static_cast<double>(size - zeros) + 0.327 * w.coded - 2.080 * w.skipped + 1.217 * w.intra - 0.069 * w.blocks + 4.474 * w.predictions + 1.358 * w.halves +
+           1.384 * w.quarters + 0.338 * f.padding;
+}
+double shown_time(const Film &f) { return 664.0 + 4.456 * (f.decoder.width() / 16) * (f.decoder.height() / 16); }
+
 // The next picture to show is in the decoder: true. False: the film has no more.
-bool next_picture(std::uint32_t sound) {
+// `micros`: what the game's own decoder takes for it, see decode_time(); 0 when there is none.
+bool next_picture(std::uint32_t sound, double &micros) {
     Film &f = g_film;
+    micros = 0.0;
     const fp::HostFloats host;
     for (;;) {
         const std::uint8_t *data = f.video.data() + f.used;
@@ -241,11 +263,22 @@ bool next_picture(std::uint32_t sound) {
             size = f.waiting();  // the file is over: what is there is the last picture
         }
         const auto result = size ? f.decoder.decode(data, size) : sd2film::Mpeg2::Result::end;
+        std::uint32_t zeros = 0;
+        while (zeros < size && !data[size - 1 - zeros]) ++zeros;
+        micros += decode_time(f, size, zeros);
+        f.padding = zeros;
         f.used += size;
         f.scan = 0;
-        if (result == sd2film::Mpeg2::Result::shown) return true;
+        // The game's decoder takes its data from the ring in blocks of 0x1000 bytes, whole ones: more of the file may be needed for that.
+        f.taken = (f.taken + static_cast<std::uint32_t>(size)) % kBlock;
+        while (f.taken && f.waiting() < kBlock - f.taken && (pump(sound, kChunk, false) || pump(sound, kChunk, true))) {}
+        if (result == sd2film::Mpeg2::Result::shown) {
+            micros += shown_time(f);
+            return true;
+        }
         if (result == sd2film::Mpeg2::Result::end) {
             f.ended = f.reached = true;
+            micros += shown_time(f);
             return f.decoder.flush();
         }
     }
@@ -290,13 +323,40 @@ std::string text(std::uint32_t at) {
 
 bool native_now() { return g_film.open && !g_compare; }
 
+// The console's time a call of the game's player would take. It has to pass in the pieces the machine runs in, so that vertical blanks, the sound
+// and the other threads get theirs meanwhile: until it is over the hook "returns" to its own address, where pass_time() takes the next piece.
+struct Busy {
+    std::uint32_t hook = 0;    // 0: nothing is waited for
+    std::uint32_t caller = 0;  // where the call returns to in the end
+    std::uint64_t until = 0;   // in cycles, ps2::now()
+} g_busy;
+
+bool pass_time(Cpu &c) {
+    const std::uint64_t t = now();
+    if (t >= g_busy.until) {
+        c.r[31].sd[0] = static_cast<std::int32_t>(g_busy.caller);
+        g_busy = {};
+        return true;
+    }
+    c.r[31].sd[0] = static_cast<std::int32_t>(g_busy.hook);
+    c.budget -= static_cast<std::int32_t>(std::min<std::uint64_t>(g_busy.until - t, static_cast<std::uint64_t>(std::max(c.budget, 0)) + 1u));
+    return true;
+}
+// The first line of every hook that takes time.
+bool resumes(std::uint32_t hook) { return g_busy.hook == hook; }
+bool take_time(Cpu &c, std::uint32_t hook, double micros) {
+    if (g_read_micros <= 0.0 || micros <= 0.0) return true;
+    g_busy = {hook, c.r[31].w[0], now() + static_cast<std::uint64_t>(micros * 294.912)};
+    return pass_time(c);
+}
+
 // The time the game's own player waits for the disc: it reads the file in pieces of 0x4000 bytes, each a sceCdStRead that takes 2 ms here
-// (runtime/src/iop/cdvdfsv.cpp, delay(8)) plus the call itself. Without it a film starts 2 pictures sooner, and the frames after it are others.
+// (runtime/src/iop/cdvdfsv.cpp, delay(8)) plus the call itself, 2.4 ms as measured. The first piece that is read while a picture is decoded
+// costs next to nothing, the decoder chip goes on meanwhile; the ones after it do. Without it a film starts 2 pictures sooner, and the frames after it are others.
 // PS2_NATIVE_FILM_READ_US=<microseconds> for tests; 0: no waiting.
-std::int32_t g_read_cycles = 0;
-void wait_for_disc(Cpu &c, std::uint32_t from) {
+double disc_time(std::uint32_t from) {
     const std::uint32_t reads = (g_film.position + kChunk - 1) / kChunk - (from + kChunk - 1) / kChunk;
-    c.budget -= static_cast<std::int32_t>(std::min<std::uint32_t>(reads, 64)) * g_read_cycles;
+    return std::min<std::uint32_t>(reads, 64) * g_read_micros;
 }
 
 void answer(Cpu &c, std::int32_t v) { c.r[2].sd[0] = v; }
@@ -344,18 +404,23 @@ bool stream_close(Cpu &c) {
 
 // libcdvd's stream call, for sceCdStInit (5), StStart (1), StSeek (9), StStop (3): the drive has nothing to do for a film that is read here.
 bool cd_stream(Cpu &c) {
+    if (resumes(kStream)) return pass_time(c);
     if (!native_now()) return false;
-    if (c.r[7].w[0] == 3) close_film();
+    const std::uint32_t what = c.r[7].w[0];
+    // The call to the drive's module and back. The first one of a film takes 0.24 ms for the three films at the start (whose names the game writes
+    // "AppStart", the attract film's "Appstart") and 0.50 ms for all others: measured, the reason is not known.
+    const double micros = what == 1 ? 504.0 : g_film.name.compare(0, 8, "AppStart") == 0 ? 238.0 : 502.0;
+    if (what == 3) close_film();
     answer(c, 1);
-    return true;
+    return take_time(c, kStream, micros);
 }
 
 bool demux_pump(Cpu &c) {
+    if (resumes(kPump)) return pass_time(c);
     if (!native_now()) return false;
     const std::uint32_t from = g_film.position;
     answer(c, static_cast<std::int32_t>(pump(ld32(c.r[4].w[0] + 0x20), kChunk, false)));
-    wait_for_disc(c, from);
-    return true;
+    return take_time(c, kPump, disc_time(from) + 9.7);  // 9.7: a turn of the game's loop that found nothing to do
 }
 
 struct Expected {
@@ -371,15 +436,17 @@ std::uint32_t picture_size() { return static_cast<std::uint32_t>(g_film.decoder.
 // whose +0x50 is the demultiplexer. The pool: +0 its entries (0x20 bytes each: the picture's address first, its number at +0x1C), +8 the next
 // entry to fill, +0xC how many are full, +0x14 the one that was filled last.
 bool decoder_next(Cpu &c) {
+    if (resumes(kNext)) return pass_time(c);
     if (!g_film.open) return false;
     Film &f = g_film;
     const std::uint32_t object = c.r[4].w[0], mpeg = ld32(object + 4), pool = ld32(object + 8);
+    double micros = 0.0;
     if (g_compare) {
         g_expected.on = true;
         g_expected.mpeg = mpeg;
         g_expected.buffer = ld32(ld32(pool) + ld32(pool + 8) * 0x20u);
         g_expected.answer = f.ended ? 3 : ld32(object + 0xC) == 1u ? -1 : 1;
-        g_expected.picture = g_expected.answer == 1 && next_picture(0);
+        g_expected.picture = g_expected.answer == 1 && next_picture(0, micros);
         if (g_expected.picture) {
             ++f.shown;
             ++f.given;
@@ -407,7 +474,7 @@ bool decoder_next(Cpu &c) {
     st32(0x10000800u, 0);
     const auto begin = std::chrono::steady_clock::now();
     const std::uint32_t from = f.position;
-    if (next_picture(ld32(ld32(ld32(object + 0x14) + 0x50) + 0x20))) {
+    if (next_picture(ld32(ld32(ld32(object + 0x14) + 0x50) + 0x20), micros)) {
         const std::uint32_t size = picture_size();
         std::uint8_t *out = size <= kPictureBytes ? guest(buffer, size) : nullptr;
         if (out) f.decoder.rgba_columns(out);
@@ -418,14 +485,13 @@ bool decoder_next(Cpu &c) {
         ++g_total.pictures;
     }
     st32(entry + 0x1C, ld32(mpeg + 8));
-    wait_for_disc(c, from);
-    const auto micros = static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - begin).count());
-    f.micros += micros;
-    f.most = std::max(f.most, micros);
-    g_total.micros += micros;
-    g_total.most = std::max(g_total.most, micros);
+    const auto spent = static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - begin).count());
+    f.micros += spent;
+    f.most = std::max(f.most, spent);
+    g_total.micros += spent;
+    g_total.most = std::max(g_total.most, spent);
     answer(c, 1);
-    return true;
+    return take_time(c, kNext, micros + std::max(0.0, disc_time(from) - g_read_micros) * 0.88);
 }
 
 bool decoder_next_returns(Cpu &c) {
@@ -471,6 +537,7 @@ bool decoder_next_returns(Cpu &c) {
 }
 
 bool audio_send(Cpu &c) {
+    if (resumes(kSend)) return pass_time(c);
     if (!native_now()) return false;
     const std::int32_t bytes = static_cast<std::int32_t>(c.r[7].w[0]);
     if (bytes <= 0) {
@@ -483,7 +550,7 @@ bool audio_send(Cpu &c) {
     std::memcpy(iop::ram_ptr(to), from, static_cast<std::size_t>(bytes));
     g_total.sent += static_cast<std::uint64_t>(bytes);
     answer(c, bytes);
-    return true;
+    return take_time(c, kSend, 0.9 + 0.00678 * bytes);  // the game waits for the transfer
 }
 
 bool mpeg_init(Cpu &) { return native_now(); }
@@ -497,16 +564,17 @@ bool mpeg_reset(Cpu &c) {
 
 // ---- save states ----
 
-constexpr std::uint32_t kStateVersion = 1;
+constexpr std::uint32_t kStateVersion = 2;  // 1: without `padding` and what follows it
 
 struct Fixed {
-    std::uint32_t version, position, shown, ended, name, video, sound;
+    std::uint32_t version, position, shown, ended, name, video, sound, padding, taken, busy_hook, busy_caller, busy_cycles;
 };
 
 void state_save(std::vector<std::uint8_t> &out) {
     if (!native_now()) return;
     const Film &f = g_film;
-    const Fixed h{kStateVersion, f.position, f.shown, f.ended, static_cast<std::uint32_t>(f.name.size()), static_cast<std::uint32_t>(f.waiting()), static_cast<std::uint32_t>(f.sound.size())};
+    const Fixed h{kStateVersion, f.position, f.shown, f.ended, static_cast<std::uint32_t>(f.name.size()), static_cast<std::uint32_t>(f.waiting()), static_cast<std::uint32_t>(f.sound.size()), f.padding, f.taken, g_busy.hook, g_busy.caller,
+                  static_cast<std::uint32_t>(g_busy.hook && g_busy.until > now() ? g_busy.until - now() : 0)};
     const auto *p = reinterpret_cast<const std::uint8_t *>(&h);
     out.insert(out.end(), p, p + sizeof h);
     out.insert(out.end(), f.name.begin(), f.name.end());
@@ -516,12 +584,15 @@ void state_save(std::vector<std::uint8_t> &out) {
 }
 
 bool state_read(const std::uint8_t *data, std::size_t size) {
-    Fixed h;
+    Fixed h{};
+    constexpr std::size_t kFirst = offsetof(Fixed, padding);
     if (size < sizeof h) return false;
-    std::memcpy(&h, data, sizeof h);
-    data += sizeof h;
-    size -= sizeof h;
-    if (h.version != kStateVersion || std::uint64_t{h.name} + h.video + h.sound > size) return false;
+    std::memcpy(&h, data, kFirst);
+    const std::size_t head = h.version == 1 ? kFirst : sizeof h;
+    std::memcpy(&h, data, head);
+    data += head;
+    size -= head;
+    if (h.version < 1 || h.version > kStateVersion || std::uint64_t{h.name} + h.video + h.sound > size) return false;
     if (!open_film(std::string(reinterpret_cast<const char *>(data), h.name))) return false;
     data += h.name;
     g_film.video.assign(data, data + h.video);
@@ -531,11 +602,15 @@ bool state_read(const std::uint8_t *data, std::size_t size) {
     g_film.position = h.position;
     g_film.shown = h.shown;
     g_film.ended = h.ended != 0;
+    g_film.padding = h.padding;
+    g_film.taken = h.taken;
+    if (h.busy_hook) g_busy = {h.busy_hook, h.busy_caller, now() + h.busy_cycles};
     return g_film.decoder.load(data, size - h.name - h.video - h.sound);
 }
 
 void state_load(const std::uint8_t *data, std::size_t size) {
     close_film();
+    g_busy = {};
     if (!size) return;  // no film was playing, or the game's own player has it
     // The film's bytes and pictures are only here, so it goes on natively, also in a run that was started without this group.
     if (!native::activate("film")) std::fprintf(stderr, "[film] WARNING: this state was saved while a film played natively, and this run cannot do that: the film will not go on\n");
@@ -544,7 +619,9 @@ void state_load(const std::uint8_t *data, std::size_t size) {
 
 // Run-ahead: a prediction may go through several pictures.
 Film g_checkpoint;
+Busy g_checkpoint_busy;
 void state_checkpoint(bool save) {
+    (save ? g_checkpoint_busy : g_busy) = save ? g_busy : g_checkpoint_busy;
     Film &from = save ? g_film : g_checkpoint, &to = save ? g_checkpoint : g_film;
     std::FILE *file = g_film.source.file;  // the file stays open while the prediction runs; reads always say where
     const bool closed = !save && from.open && !to.open;
@@ -580,7 +657,7 @@ bool start(const std::string &mode) {
     g_play = os::env("PS2_NATIVE_FILM_PLAY");
     g_own_open = os::env("PS2_NATIVE_FILM_OPEN") != "0";
     const std::string read = os::env("PS2_NATIVE_FILM_READ_US");
-    g_read_cycles = static_cast<std::int32_t>((read.empty() ? 2500.0 : std::atof(read.c_str())) * 294.912);
+    g_read_micros = read.empty() ? 2428.0 : std::atof(read.c_str());
     static bool reporting = false;
     if (!reporting) {
         reporting = true;

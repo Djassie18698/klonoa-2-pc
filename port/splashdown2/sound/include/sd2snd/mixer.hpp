@@ -25,14 +25,19 @@ namespace sd2snd {
 struct BlockSource {
     virtual ~BlockSource() = default;
     virtual const std::uint8_t *block(std::uint32_t index) = 0;
+    // A source that stands for a window of sound memory (a stream) says where in that memory a block of it lies: a voice keeps its loop
+    // address as such a place, which outlives the stream. false: the source is the memory.
+    virtual bool home(std::uint32_t, std::shared_ptr<BlockSource> &, std::uint32_t &) { return false; }
 };
 using SourcePtr = std::shared_ptr<BlockSource>;
 
 class Mixer {
 public:
     static constexpr int kCores = 2, kVoices = 24;
+    static constexpr std::uint32_t kIdleBlock = 0x500;  // libsd's silent block, which every voice reads from power-on (address 0x5000)
 
     Mixer();
+    void set_memory(SourcePtr memory);  // the chip's sound memory: where a voice's loop address points until a sound sets it. Resets.
     void reset();  // as libsd's sceSdInit leaves the chip
 
     // voice registers (sceSdSetParam / sceSdGetParam / sceSdSetAddr)
@@ -70,7 +75,7 @@ public:
     // input as start_input() would get it; it is taken only if the state had the input running.
     struct Names {
         std::function<std::uint32_t(const SourcePtr &)> name_of;
-        std::function<SourcePtr(std::uint32_t)> source_of;
+        std::function<SourcePtr(std::uint32_t name, std::uint32_t &index)> source_of;
     };
     void state(Archive &a, const Names &names, std::function<bool(std::uint8_t *)> pull);
 
@@ -117,12 +122,14 @@ private:
         std::unique_ptr<Echo> echo;  // nothing: the effect unit is off
     };
 
-    void decode(Voice &v, int slot);
-    void enter_block(Voice &v);
+    void decode(Voice &v, int slot, bool samples = true);
+    void enter_block(Voice &v, bool samples = true);
+    void run_silent(Voice &v);
     void start(Voice &v);
     std::int32_t step(Voice &v);
     void feed_input();
 
+    SourcePtr memory_;
     Core cores_[kCores];
     std::uint32_t tapped_wet_[kCores] = {0xFFFFFF, 0xFFFFFF};
     std::function<bool(std::uint8_t *)> pull_;

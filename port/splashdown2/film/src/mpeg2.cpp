@@ -149,6 +149,7 @@ std::size_t Mpeg2::picture_end(const std::uint8_t *data, std::size_t size, std::
 
 Mpeg2::Result Mpeg2::decode(const std::uint8_t *data, std::size_t size) {
     started_ = false;
+    work_ = {};
     bool usable = false;
     std::size_t p = next_code(data, size, 0);
     while (p < size) {
@@ -336,6 +337,9 @@ void Mpeg2::predict(const Motion &m, unsigned directions, int mb_x, int mb_y) {
         for (int r = 0; r < (m.field ? 2 : 1); ++r) {
             const int lines = m.field ? 2 : 1, select = m.field ? m.select[r][s] : 0;
             const int vx = m.vector[r][s][0], vy = m.vector[r][s][1];
+            ++work_.predictions;
+            work_.halves += (vx | vy) & 1;
+            work_.quarters += vx & vy & 1;
             const std::ptrdiff_t stride = w * lines, half = w / 2 * lines;
             const int bw = 16, bh = 16 / lines;
             copy_block(from.y.data() + select * w, stride, w, h / lines, mb_x * 32 + vx, mb_y * 16 / lines * 2 + vy, to.y.data() + (mb_y * 16 + r) * w + mb_x * 16, stride, bw, bh, average);
@@ -402,6 +406,7 @@ void Mpeg2::slice(Bits &b, int row) {
     const auto scale_of = [&](std::uint32_t code) { return scale_type_ ? kNonLinearScale[code] : static_cast<int>(code) * 2; };
     const auto reset_dc = [&] { dc_[0] = dc_[1] = dc_[2] = 128 << dc_precision_; };
     int scale = scale_of(b.get(5));
+    ++work_.slices;
     if (b.peek(1)) {
         b.get(9);
         while (b.flag()) b.get(8);
@@ -440,12 +445,15 @@ void Mpeg2::slice(Bits &b, int row) {
             }
             reset_dc();
             predict(m, last_directions, x, row);
+            ++work_.skipped;
         }
         x = x < 0 ? step - 1 : x + 1;
         if (x >= mb_width_) throw BadStream{"a slice past the right edge"};
 
         const unsigned type = type_ == 1 ? b.code(tables().type_i) : type_ == 2 ? b.code(tables().type_p) : b.code(tables().type_b);
         const bool intra = type & kIntra;
+        ++work_.coded;
+        work_.intra += intra;
         Motion m;
         if ((type & (kForward | kBackward)) && !frame_only_) {
             const unsigned kind = b.get(2);
@@ -477,6 +485,7 @@ void Mpeg2::slice(Bits &b, int row) {
         for (int i = 0; i < 6; ++i) {
             if (!(pattern & (32u >> i))) continue;
             alignas(32) std::int16_t d[64];
+            ++work_.blocks;
             block(b, i < 4 ? 0 : i - 3, intra, scale, d);
             std::uint8_t *at;
             std::ptrdiff_t stride;

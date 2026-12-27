@@ -10,10 +10,11 @@
 //                       in on the chip, so what is left to differ is what is computed. Writes without a counterpart are counted.
 //     --chip-registers  (with --writes) the mixer gets the recorded volume, pitch, key and echo writes themselves and not the native driver's:
 //                       what differs then is the mixer's own doing (decoder, envelopes, volumes, echo), not when a ramp takes a step
+//     --own-writes FILE  (without --writes) lists the register writes the native driver makes, in the form --writes reads
 //     --end S           stop at S seconds of IOP time
 //     --adma FILE       the film sound as the chip took it in (PS2_DUMP_ADMA of the same run), standing in for IOP memory
-//     --service log|US  when the driver's loop passes happen: at the recorded "*ServiceVoices" times (default when the log has
-//                       them), or every US microseconds (default 1104 otherwise)
+//     --service log|own when the driver's loop passes happen: at the recorded "*ServiceVoices" times (default when the log has
+//                       them), or on the engine's own timing (sd2snd::Timing), as in the game
 //     --streams log|model  when streams start: at the recorded "*PlayStream" times (default when the log has them), or after the
 //                       modelled preload time
 //     --rpc             send everything through Driver::rpc() as the EE would (normal calls and 17160 byte batches), not handler by handler
@@ -195,7 +196,7 @@ bool in_batch(int command) {  // how the EE sends it (sound.md 1.3); 2, 8 and 9 
 }
 
 int main(int argc, char **argv) {
-    const char *iso = nullptr, *log = nullptr, *out = nullptr, *adma = nullptr, *service = nullptr, *streams = nullptr, *replies = nullptr, *written = nullptr;
+    const char *iso = nullptr, *log = nullptr, *out = nullptr, *adma = nullptr, *service = nullptr, *streams = nullptr, *replies = nullptr, *written = nullptr, *own_writes = nullptr;
     double t0 = 0, end = 0;
     bool rpc = false, verbose = false, chip_registers = false;
     std::uint64_t chip_t0 = 0;
@@ -211,6 +212,7 @@ int main(int argc, char **argv) {
         else if (a == "--streams") streams = value();
         else if (a == "--replies") replies = value();
         else if (a == "--writes") written = value();
+        else if (a == "--own-writes") own_writes = value();
         else if (a == "--chip-registers") chip_registers = true;
         else if (a == "--t0") t0 = std::atof(value());
         else if (a == "--chip-t0") chip_t0 = std::strtoull(value(), nullptr, 10);
@@ -226,7 +228,7 @@ int main(int argc, char **argv) {
         }
     }
     if (!iso || !log || !out) {
-        std::fprintf(stderr, "usage: replay --iso disc.iso --log events.txt --out native.wav [--t0 S] [--end S] [--adma FILE] [--service log|US]\n"
+        std::fprintf(stderr, "usage: replay --iso disc.iso --log events.txt --out native.wav [--t0 S] [--end S] [--adma FILE] [--service log|own]\n"
                              "              [--streams log|model] [--rpc] [--solo C:V] [--replies FILE] [--verbose]\n");
         return 2;
     }
@@ -241,9 +243,10 @@ int main(int argc, char **argv) {
         std::fprintf(stderr, "no events in %s\n", log);
         return 1;
     }
-    bool has_passes = false, has_starts = false;
+    bool has_passes = false, has_starts = false, has_clocks = false;
     for (const Event &e : events) {
         has_passes |= e.name == "*ServiceVoices";
+        has_clocks |= e.name == "*StreamClock";
         has_starts |= e.name == "*PlayStream" && e.w[0] < 64;
     }
     // the first logs (evidence/probes.py) wrote the stream's IOP address behind *PlayStream, not its slot: those cannot be used
@@ -271,7 +274,7 @@ int main(int argc, char **argv) {
     }
     driver.set_manual_service(passes_from_log);
     driver.set_recorded_stream_starts(starts_from_log);
-    if (service && std::strcmp(service, "log") != 0) driver.timing.service_us = static_cast<std::uint32_t>(std::atoi(service));
+    driver.set_recorded_clocks(has_clocks && passes_from_log);
 
     std::vector<std::pair<double, std::int32_t>> stops, recorded_stops;  // when the driver freed a voice: here, and in the recorded run
     driver.on_voice_stop = [&](std::int32_t handle) { stops.push_back({now, handle}); };
@@ -318,6 +321,12 @@ int main(int argc, char **argv) {
             writes.due.push_back({batch, core, offset, value});
             return true;
         };
+    std::FILE *own = own_writes && chip_t0 && !follow ? std::fopen(own_writes, "w") : nullptr;
+    if (own)
+        driver.mixer().tap = [&](int core, std::uint32_t offset, std::uint32_t value) {
+            std::fprintf(own, "%" PRIu64 " %d %X %X\n", batch_now(), core, offset, value);
+            return false;
+        };
     const auto advance = [&](std::uint64_t cycles) {
         std::uint64_t target = cycles / 768;
         if (chip_t0 && cycles > chip_t0) target = chip_t0 / 768 + (cycles - chip_t0 + 24575) / 24576 * 32;
@@ -338,14 +347,28 @@ int main(int argc, char **argv) {
     };
     const std::uint64_t last = end > 0 ? static_cast<std::uint64_t>(end * 36864000.0) : events.back().cycles + 36864000ull / 2;
     bool pass_waits = false;
+    const auto usec = [](std::uint64_t cycles) { return cycles * 1000 / 36864; };
+    std::uint64_t pass_at = 0;
+    std::size_t clocks_taken = 0;
     for (std::size_t i = 0; i < events.size(); ++i) {
         const Event &e = events[i];
         if (e.cycles > last) break;
         // A pass takes the waiting batch first and slews the volumes after it; its probe is at its start, before those of the batch's commands.
-        if (pass_waits && (e.command < 0 ? e.name != "*PrivateStopVoice" : !in_batch(e.command))) driver.service(), pass_waits = false;
+        if (pass_waits && (e.command < 0 ? e.name != "*PrivateStopVoice" : !in_batch(e.command))) driver.service(usec(pass_at)), pass_waits = false;
         advance(e.cycles);
         if (e.command < 0) {
-            if (e.name == "*ServiceVoices" && passes_from_log) pass_waits = true;
+            if (e.name == "*ServiceVoices" && passes_from_log) pass_waits = true, pass_at = e.cycles;
+            else if (e.name == "*StreamClock" && passes_from_log && i >= clocks_taken) {  // the stream thread's pass: every ramping voice reads the clock; 1 ms and more to the next pass
+                std::vector<std::uint64_t> clocks{usec(e.cycles)};
+                std::uint64_t before = e.cycles;
+                clocks_taken = i + 1;
+                for (std::size_t j = i + 1; j < events.size() && events[j].cycles < before + 36000; ++j) {
+                    if (events[j].name != "*StreamClock") continue;
+                    clocks.push_back(usec(before = events[j].cycles));
+                    clocks_taken = j + 1;
+                }
+                driver.service_streams_at(std::move(clocks));
+            }
             else if (e.name == "*PlayStream" && starts_from_log) driver.force_stream_start(e.w[0]);
             else if (e.name == "*PrivateStopVoice") recorded_stops.push_back({now, static_cast<std::int32_t>(e.w[0])});
             continue;
@@ -388,6 +411,7 @@ int main(int argc, char **argv) {
     }
     advance(last);
     sink.close();
+    if (own) std::fclose(own);
     if (reply_file) std::fclose(reply_file);
 
     const Driver::Stats &s = driver.stats;

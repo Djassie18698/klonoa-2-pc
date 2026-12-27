@@ -56,6 +56,10 @@ struct Feel {
     std::atomic<std::uint16_t> rumble{0};
 };
 
+// The game's pad code runs natively and sets the motors itself (set_host_rumble). A state saved before that still has the pad module in it,
+// which goes on polling the controller with its own old motor bytes: those no longer count.
+std::atomic<bool> g_host_rumble{false};
+
 struct Dma {
     bool armed = false;
     std::uint32_t madr = 0, block_words = 0, blocks = 0;
@@ -224,7 +228,7 @@ void controller(int port, std::size_t at, std::uint32_t out_size) {
             if (f.motors[i] == 0x00) small = in[3 + i] & 1u;
             if (f.motors[i] == 0x01) large = in[3 + i];
         }
-        if (!snapshot::speculating()) f.rumble.store(static_cast<std::uint16_t>(small | (large << 8)), std::memory_order_relaxed);
+        if (!snapshot::speculating() && !g_host_rumble) f.rumble.store(static_cast<std::uint16_t>(small | (large << 8)), std::memory_order_relaxed);
         break;
     }
     case 0x43:
@@ -258,7 +262,7 @@ void controller(int port, std::size_t at, std::uint32_t out_size) {
     case 0x4D:
         for (int i = 3; i < 9; ++i) put(static_cast<std::size_t>(i), 0xFF);
         for (std::size_t i = 0; i < 6 && 3 + i < in.size(); ++i) f.motors[i] = in[3 + i];
-        if (!snapshot::speculating()) f.rumble.store(0, std::memory_order_relaxed);
+        if (!snapshot::speculating() && !g_host_rumble) f.rumble.store(0, std::memory_order_relaxed);
         break;
     case 0x4F:
         if (in.size() > 5) {
@@ -1062,6 +1066,7 @@ HostPad host_pad_state(int pad) {
 }
 
 void set_host_rumble(int pad, std::uint16_t motors) {
+    g_host_rumble = true;
     if (pad >= 0 && pad < kHostPads) g_feel[pad].rumble.store(motors, std::memory_order_relaxed);
 }
 

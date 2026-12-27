@@ -5,8 +5,9 @@
 // port/splashdown2/sound (sd2snd) takes the same calls and makes the same sound without the IOP and without the chip. This file puts
 // it into the game:
 //   - the two modules are not loaded (sif::set_module_filter), so none of their code runs and nobody touches the chip;
-//   - the three servers are HLE servers that hand each call to sd2snd::Driver::rpc. A single command is answered
-//     after the time the module took for it (answer_usec), so loading a menu or a course takes the same time either way;
+//   - the three servers are HLE servers that hand each call to sd2snd::Driver::submit. The engine takes it in the next pass of its loop, as
+//     the module did, and a single command is answered after the time the module took for it (sd2snd::Timing), so loading a menu or a
+//     course takes the same time either way;
 //   - the engine's mix takes the chip's place in the chip's own batch of 32 samples (spu2::set_source), so it goes the same way out:
 //     the host's sound queue, PS2_DUMP_AUDIO, PS2_AUDIO_DUMP, and it stays tied to emulated time;
 //   - film sound: the EE's film player copies PCM into an IOP buffer whose address command 27 gives it; that buffer is real IOP
@@ -42,13 +43,14 @@ namespace {
 
 using namespace ps2;
 
-constexpr std::uint32_t kStateVersion = 1;
+constexpr std::uint32_t kStateVersion = 2;  // 1: without g_batch_at
 constexpr std::uint32_t kMovieSlots = 6, kMovieSlotBytes = 0x6000;  // the driver's stream slots (Init is sent 6), 0x6000 bytes each
 
 struct Disc final : sd2snd::DiscReader {
     bool read(std::uint32_t lsn, std::uint32_t sectors, std::uint8_t *out) override { return disc::read(lsn, sectors, out); }
 };
 
+std::uint64_t g_batch_at = 0;    // the IOP's clock at the chip's last batch: the engine is then 32 frames further (Driver::run)
 std::uint32_t g_movie_base = 0;  // IOP address of the film buffers, 0 until the game asks for one
 bool g_trace = false;
 
@@ -75,6 +77,7 @@ struct HostSide final : sd2snd::Host {
         std::memcpy(out, iop::ram_ptr(address), bytes);
         return true;
     }
+    void answered(std::uint32_t ret, std::uint32_t ret_size, const std::uint32_t *reply, std::uint64_t at_us) override;
     void print(const char *text) override {
         if (!snapshot::speculating()) std::fprintf(stderr, "[sd2snd] driver: %s\n", text);
     }
@@ -105,6 +108,7 @@ struct Out final : sd2snd::AudioSink {
 // the chip's batch: `frames` stereo frames of emulated time
 void render(std::int16_t *out, std::size_t frames) {
     if (!g_driver) return;
+    g_batch_at = iop::kernel::now();
     Out sink(out);
     g_driver->run(frames, sink);
     std::int32_t peak = 0;
@@ -114,39 +118,46 @@ void render(std::int16_t *out, std::size_t frames) {
     g_counts.peak = std::max(g_counts.peak, peak);
 }
 
-// How long the game's own driver took to answer a single command, measured with it in this runtime: it takes a command once in a pass of
-// its loop (1.1 ms), and a sound is read from the disc first (1.5 ms and 0.94 ms a sector; 83 loads from 1 to 55 sectors). The game waits
-// for the answer. PS2_NATIVE_SOUND_WAIT=0 answers at once.
-std::uint32_t answer_usec(std::uint32_t method, const std::uint8_t *sent, std::size_t size) {
-    static const bool wait = os::env("PS2_NATIVE_SOUND_WAIT") != "0";
-    if (!wait) return 0;
-    if (method == sd2snd::kInit) return 70000;            // it sets up the chip, its memory and its threads
-    if (method == sd2snd::kShowMemoryUsed) return 19900;  // it prints a table
-    std::uint32_t w[8] = {};
-    std::memcpy(w, sent, std::min(size, sizeof w));
-    const bool there = (w[1] & 0xFF) == 1;  // the sound is loaded already
-    if (method == sd2snd::kLoadSoundCD && !there && w[6] < 0x4000) return 1500 + 940 * w[6];
-    return 1100;
-}
+constexpr std::uint64_t kBatchUs = 32ull * 1000000 / 48000;
 
-bool serve(std::uint32_t server, std::uint32_t method, std::uint32_t args, std::uint32_t args_size, std::uint32_t ret, std::uint32_t ret_size) {
-    if (!g_driver) return true;
-    // the bytes the EE sent, as they are in its memory now (a batch is sent without waiting: the EE may reuse the buffer after the call)
-    static std::vector<std::uint8_t> sent;
-    const std::uint32_t from = args & (kRamSize - 1);
-    const std::size_t size = std::min<std::size_t>({args_size, sd2snd::kBatchBytes, kRamSize - from});
-    sent.assign(g_ram + from, g_ram + from + size);
-    std::uint32_t reply[8] = {};
-    g_driver->rpc(server, method, sent.data(), sent.size(), reply);
+// The answer to a single command: the game waits for it. PS2_NATIVE_SOUND_WAIT=0 answers at once.
+bool g_answer_now = false;
+void HostSide::answered(std::uint32_t ret, std::uint32_t ret_size, const std::uint32_t *reply, std::uint64_t at_us) {
     const std::uint32_t back = std::min<std::uint32_t>({ret_size, 32u, kRamSize - ret});
     if (back) {
         std::memcpy(g_ram + ret, reply, back);
         watch_span(ret, back, "sd2snd:reply");
     }
-    // the answer waits as long as the module's did; the calls that come meanwhile wait for it, as they did for the module's one thread
-    const std::uint32_t usec = server == sd2snd::kServerNormal ? answer_usec(method, sent.data(), sent.size()) : 0;
-    const bool answered = usec == 0;
-    if (!answered) sif::complete_call_at(iop::kernel::now() + iop::kernel::usec_to_cycles(usec), server);
+    if (g_answer_now) return;
+    const std::uint64_t begin = g_driver->now_us() - std::min(g_driver->now_us(), kBatchUs);
+    const std::uint64_t at = g_batch_at + iop::kernel::usec_to_cycles(at_us - std::min(at_us, begin));
+    sif::complete_call_at(std::max(at, iop::kernel::now() + 1), sd2snd::kServerNormal);
+    if (g_trace && !snapshot::speculating()) std::fprintf(stderr, "[sd2snd] frame %llu: answered %08X\n", static_cast<unsigned long long>(frames_run()), reply[0]);
+}
+
+bool serve(std::uint32_t server, std::uint32_t method, std::uint32_t args, std::uint32_t args_size, std::uint32_t ret, std::uint32_t ret_size) {
+    if (!g_driver) return true;
+    iop::spu2::start_ticks();  // the engine's time (nothing to do when the chip's batches run already)
+    // the bytes the EE sent, as they are in its memory now (a batch is sent without waiting: the EE may reuse the buffer after the call)
+    static std::vector<std::uint8_t> sent;
+    const std::uint32_t from = args & (kRamSize - 1);
+    const std::size_t size = std::min<std::size_t>({args_size, sd2snd::kBatchBytes, kRamSize - from});
+    sent.assign(g_ram + from, g_ram + from + size);
+    // The call's time on the engine's clock. A single command is answered when the engine's loop has taken it and done it; the calls that come
+    // meanwhile wait for that, as they did for the module's one thread.
+    static const bool wait = os::env("PS2_NATIVE_SOUND_WAIT") != "0";
+    bool answered = server != sd2snd::kServerNormal;
+    if (answered || wait) {
+        const std::uint64_t begin = g_driver->now_us() - std::min(g_driver->now_us(), kBatchUs), since = iop::kernel::now() - std::min(iop::kernel::now(), g_batch_at);
+        g_driver->submit(server, method, sent.data(), sent.size(), ret, ret_size, begin + std::min<std::uint64_t>(since * 1000 / 36864, kBatchUs));
+    } else {
+        std::uint32_t reply[8] = {};
+        g_driver->rpc(server, method, sent.data(), sent.size(), reply);
+        g_answer_now = true;
+        g_host.answered(ret, ret_size, reply, 0);
+        g_answer_now = false;
+        answered = true;
+    }
     if (snapshot::speculating()) return answered;
     if (server == sd2snd::kServerNormal) ++g_counts.normal;
     else ++g_counts.batches;
@@ -154,8 +165,8 @@ bool serve(std::uint32_t server, std::uint32_t method, std::uint32_t args, std::
         std::uint32_t w[4] = {};
         std::memcpy(w, sent.data(), std::min<std::size_t>(sent.size(), sizeof w));
         if (server == sd2snd::kServerNormal)
-            std::fprintf(stderr, "[sd2snd] frame %llu: command %u (%08X %08X %08X %08X, %u bytes) -> %08X\n", static_cast<unsigned long long>(frames_run()), method, w[0],
-                         w[1], w[2], w[3], args_size, reply[0]);
+            std::fprintf(stderr, "[sd2snd] frame %llu: command %u (%08X %08X %08X %08X, %u bytes)\n", static_cast<unsigned long long>(frames_run()), method, w[0],
+                         w[1], w[2], w[3], args_size);
         else
             std::fprintf(stderr, "[sd2snd] frame %llu: batch on 0x%05X, %u commands, sequence %u\n", static_cast<unsigned long long>(frames_run()), server, w[0], w[1]);
         if (server != sd2snd::kServerNormal)
@@ -253,6 +264,7 @@ void state_save(std::vector<std::uint8_t> &out) {
     std::uint32_t version = kStateVersion;
     a.pod(version);
     a.pod(g_movie_base);
+    a.pod(g_batch_at);
     g_driver->state(a);
 }
 
@@ -267,7 +279,9 @@ void state_load(const std::uint8_t *data, std::size_t size) {
         a.pod(movie_base);
         attach(true);
         g_movie_base = movie_base;
-        if (version != kStateVersion || !g_driver->state(a)) {
+        g_batch_at = iop::kernel::now();
+        if (version == 2) a.pod(g_batch_at);
+        if (version < 1 || version > kStateVersion || !g_driver->state(a)) {
             g_movie_base = 0;
             std::fprintf(stderr, "[sd2snd] the state's sound section is not one this build reads (version %u): the engine starts empty, sounds come back as the game loads them again\n", version);
         } else {
@@ -290,7 +304,9 @@ void state_load(const std::uint8_t *data, std::size_t size) {
 
 // run-ahead: the engine as it was when the prediction started
 std::vector<std::uint8_t> g_checkpoint;
+std::shared_ptr<std::vector<std::uint8_t>> g_checkpoint_memory;
 std::uint32_t g_checkpoint_movie_base = 0;
+std::uint64_t g_checkpoint_batch_at = 0;
 bool g_checkpoint_held = false;
 
 void state_checkpoint(bool save) {
@@ -299,12 +315,16 @@ void state_checkpoint(bool save) {
         g_checkpoint_held = g_attached && g_driver;
         if (!g_checkpoint_held) return;
         sd2snd::Archive a(g_checkpoint, true);
+        a.memory = &g_checkpoint_memory;
         g_driver->state(a);
         g_checkpoint_movie_base = g_movie_base;
+        g_checkpoint_batch_at = g_batch_at;
     } else if (g_checkpoint_held && g_driver) {
         sd2snd::Archive a(g_checkpoint, false);
+        a.memory = &g_checkpoint_memory;
         g_driver->state(a);
         g_movie_base = g_checkpoint_movie_base;
+        g_batch_at = g_checkpoint_batch_at;
     }
 }
 
