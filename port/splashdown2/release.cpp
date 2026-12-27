@@ -151,7 +151,7 @@ int prepare(const Place &place, const std::string &given, std::string &why) {
     if (!given.empty()) {
         const fs::path from = os::path(given);
         if (!fs::is_regular_file(from, error)) return wrong("That file is not there any more: " + os::utf8(from.filename()));
-        source = "disc image: " + std::to_string(fs::file_size(from, error)) + " bytes, " + std::to_string(fs::last_write_time(from, error).time_since_epoch().count());
+        source = "disc image: " + std::to_string(fs::file_size(from, error)) + " bytes, " + std::to_string(static_cast<long long>(fs::last_write_time(from, error).time_since_epoch().count()));
     }
     std::string last;
     if (std::FILE *f = os::open(os::utf8(place.ready), "r")) {
@@ -169,7 +169,6 @@ int prepare(const Place &place, const std::string &given, std::string &why) {
 
     fs::create_directories(place.folder, error);
     if (error) return fail(why = "The game's folder cannot be written: " + error.message());
-    fs::remove(place.ready, error);
     for (const fs::path &left : {place.part, fs::path(place.part) += ".part"}) fs::remove(left, error);  // what a cancelled run left
     const fs::path from = os::path(given);
     if (lower(os::utf8(from.extension())) == ".chd") {
@@ -190,6 +189,7 @@ int prepare(const Place &place, const std::string &given, std::string &why) {
         }
     }
     let_go();
+    fs::remove(place.ready, error);  // from here on what was there before is replaced; a wrong file above leaves it alone
     if (fs::exists(place.part, error)) {
         fs::remove(place.image, error);
         fs::rename(place.part, place.image, error);
