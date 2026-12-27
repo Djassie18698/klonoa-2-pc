@@ -34,8 +34,8 @@
     },
     {
       "name": "Renderer",
-      "percent": 96,
-      "state": "Direct3D 11 renderer made for this game, 2x to 4x resolution, 60 fps, window open in about 0.3 s. At 1x every pixel matches the exact software renderer in 20 captures (menus, races, split screen, film) on an NVIDIA card; spot checks on an integrated AMD chip and Microsoft's software adapter match too. No vendor-specific driver calls. It still takes PS2-style draw commands, and weak integrated chips do not reach 60 fps (about 23 fps on the one tried). Intel cards are untested."
+      "percent": 98,
+      "state": "Direct3D 11 renderer made for this game, 1x to 4x resolution (PS2_SCALE=auto measures the card), 60 fps. At 1x, 75 of 78 captures over all kinds of scenes match the exact software renderer byte for byte on an NVIDIA card and an integrated AMD chip; the other three differ by 1 to 9 pixels in a helper buffer. At 2x to 4x no pixel inside the picture differs. No vendor-specific driver calls; a lost graphics device is recovered. It still takes PS2-style draw commands. The integrated AMD chip tried reaches 56 to 60 fps at 1x on most courses and 45 to 52 on three. Intel cards are untested."
     },
     {
       "name": "Vertex programs (VU1)",
