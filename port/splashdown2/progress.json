@@ -29,8 +29,8 @@
     },
     {
       "name": "Sound",
-      "percent": 98,
-      "state": "Own sound engine. The chip's echo is ported and matches the emulated effect unit sample for sample (the game itself never makes it audible: a bug on the disc reads its strength as 0, and the port keeps that). Results screen and menu music are identical to the emulated chip; in races a few samples at the end of some sounds differ. Nobody has listened to it yet."
+      "percent": 99,
+      "state": "Own sound engine with the chip's echo. Fed the same commands at the same times as the game's own driver, it gives the same samples in nine recorded scenes (races, crashes, pause, results, menus). Played live, a volume ramp can land about a millisecond early or late. The game itself never makes the echo audible (a bug on the disc reads its strength as 0, and the port keeps that). Nobody has listened to it yet."
     },
     {
       "name": "Renderer",
@@ -44,8 +44,8 @@
     },
     {
       "name": "Films",
-      "percent": 95,
-      "state": "Own film player: all 18 films were started from their real places in the game (boot, attract, Options > Videos) and the sampled pictures match the game's player, except one near the start of the attract film. Film sound starts 5 to 16 ms earlier than the old path. Skipping and film end leave the game in the same state. The Credits screen is unchecked; not yet watched by a person."
+      "percent": 99,
+      "state": "Own film player: every picture of all 18 films matches the game's player, started from their real places in the game (boot, attract, Options > Videos, Credits, the winner's films), and the sound matches except about a hundred samples at the end of two films. Skipping and film end leave the game in the same state. Not yet watched by a person."
     },
     {
       "name": "Played and checked",
