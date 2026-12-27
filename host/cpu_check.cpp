@@ -40,8 +40,12 @@ __attribute__((constructor(101))) void check_processor() {
     if (!what) return;
     char text[512];
     snprintf(text, sizeof text,
+             #ifdef PS2_RELEASE
+             "This game needs a processor with %s, and this PC's processor does not have it.",
+#else
              "This game was built for processors with %s, and this PC's processor does not have it. It was most likely built on another PC. "
              "Build the game again on this PC, then it runs here too.",
+#endif
              what);
 #ifdef _WIN32
     char line[600];

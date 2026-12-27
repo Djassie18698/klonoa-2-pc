@@ -9,6 +9,9 @@
 #include "ps2/iop_live.hpp"
 #include "ps2/vu_live.hpp"
 #include "switch_file.hpp"
+#ifdef PS2_RELEASE
+#include "release.hpp"
+#endif
 #ifdef PS2_GS_NATIVE
 #include "../runtime/src/gs/backend.hpp"
 #include "../runtime/src/gs/native/native_backend.hpp"
@@ -771,18 +774,6 @@ int main(int argc, char **argv) {
     start_card_helper();
 #endif
     ps2::crash::enter_thread(ps2::crash::Thread::Main);
-    bool native_gs = false;
-#ifdef PS2_GS_NATIVE
-    // PS2_GS=native: the game's own Direct3D 11 renderer (runtime/src/gs/native). One renderer can be offered, so it takes PCSX2's place then.
-    if (const char *gs = std::getenv("PS2_GS"); gs && std::strcmp(gs, "native") == 0) {
-        ps2::gs::offer(ps2::gs::native::backend());
-        native_gs = true;
-    }
-#endif
-#ifdef PS2_GS_PCSX2
-    if (!native_gs) ps2::gs::offer(ps2::gs::pcsx2::backend());  // PS2_GS=pcsx2 takes it
-#endif
-    (void)native_gs;
 #ifdef _WIN32
     // The runtime uses short SDL/condition-variable waits; request 1 ms timer granularity for Windows pacing.
     timeBeginPeriod(1);
@@ -800,6 +791,27 @@ int main(int argc, char **argv) {
         argv = utf8_argv.data();
     }
 #endif
+#ifdef PS2_RELEASE
+    std::vector<std::string> release_args(argv, argv + argc);
+    if (int code = 0; ps2::release::begin(release_args, code)) return code;
+    std::vector<char *> release_argv;
+    for (std::string &a : release_args) release_argv.push_back(a.data());
+    argc = static_cast<int>(release_argv.size());
+    release_argv.push_back(nullptr);
+    argv = release_argv.data();
+#endif
+    bool native_gs = false;
+#ifdef PS2_GS_NATIVE
+    // PS2_GS=native: the game's own Direct3D 11 renderer (runtime/src/gs/native). One renderer can be offered, so it takes PCSX2's place then.
+    if (const char *gs = std::getenv("PS2_GS"); gs && std::strcmp(gs, "native") == 0) {
+        ps2::gs::offer(ps2::gs::native::backend());
+        native_gs = true;
+    }
+#endif
+#ifdef PS2_GS_PCSX2
+    if (!native_gs) ps2::gs::offer(ps2::gs::pcsx2::backend());  // PS2_GS=pcsx2 takes it
+#endif
+    (void)native_gs;
     // A game packed into this very file (tools/ps2_disc_toolkit bundle) starts with no program: the disc comes from
     // the file itself and the saves go beside it. Any option after the name still works (--frames, --window, ...).
     ps2::disc::SelfBundleInfo bundle_info;
@@ -888,6 +900,7 @@ int main(int argc, char **argv) {
     [[maybe_unused]] bool window = false, fullscreen = false;
     std::string load_path, given_game_dir;
     bool no_record = false, patches_given = false;
+    [[maybe_unused]] bool built_in_patches = false;
     ps2::g_options.disc_program = from_disc;
     for (int i = 0; i < argc; ++i) {
         const std::string a = argv[i];
@@ -917,6 +930,9 @@ int main(int argc, char **argv) {
             ps2::g_options.language = language_number(argv[++i]);
             if (!ps2::g_options.language) return usage();
         }
+#ifdef PS2_RELEASE
+        else if (a == "--patches" && i + 1 < argc && std::strcmp(argv[i + 1], "built-in") == 0) ++i, patches_given = built_in_patches = true;
+#endif
         else if (a == "--patches" && i + 1 < argc) {
             if (!ps2::load_patches(argv[++i])) return usage();
             patches_given = true;
@@ -987,6 +1003,12 @@ int main(int argc, char **argv) {
             std::fprintf(stderr, "[elf] %s\n", why.c_str());
             return 1;
         }
+#ifdef PS2_RELEASE
+        if (built_in_patches && !ps2::release::patch_program(disc_elf)) {
+            std::fprintf(stderr, "[elf] the patches do not fit the disc's program\n");
+            return 1;
+        }
+#endif
         args[0] = program;
         // A location anchor for caches/reports; this path is never opened for disc boot.
         std::string name = program;

@@ -439,10 +439,16 @@ int job_count() {
     return (int)std::max(1u, std::min(hw ? hw : 1u, 8u));
 }
 
+void (*progress_to)(int percent) = nullptr;  // instead of the lines below, when another program has this file in it
+
 struct Progress {
     int last = -1;
     void report(uint64_t done, uint64_t total) {
         const int pct = total ? (int)(done * 100 / total) : 100;
+        if (progress_to) {
+            if (pct != last) progress_to(last = pct);
+            return;
+        }
         if (pct >= last + 5 || (pct == 100 && last != 100)) {
             last = pct;
             std::printf("Unpacking the .chd disc image: %d %%\n", pct);
@@ -611,6 +617,12 @@ uint64_t convert(const fs::path &in_path, const fs::path &out_path, int jobs) {
 
 }  // namespace
 
+#ifdef CHDUNPACK_IN_PROGRAM  // the ready-built release (PS2_RELEASE): throws with a sentence when the file cannot be unpacked
+void chd_unpack(const fs::path &in, const fs::path &out, void (*progress)(int percent)) {
+    progress_to = progress;
+    convert(in, out, job_count());
+}
+#else
 int main(int argc, char **argv) {
     std::vector<std::string> args;
 #ifdef _WIN32
@@ -647,3 +659,4 @@ int main(int argc, char **argv) {
         return 1;
     }
 }
+#endif

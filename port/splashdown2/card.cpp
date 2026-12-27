@@ -311,7 +311,7 @@ bool bring_back(const fs::path &file) {
     if (!fs::exists(aside(file), error)) return false;
     if (fs::exists(file, error) && fs::file_size(file, error) != 0) return false;
     if (!os::move_replacing(os::utf8(aside(file)), os::utf8(file))) return false;
-    std::fprintf(stderr, "[card] %s is again as it was before the game deleted it\n", file.generic_string().c_str());
+    std::fprintf(stderr, "[card] %s is again as it was before the game deleted it\n", os::utf8(file).c_str());
     return true;
 }
 
@@ -342,7 +342,7 @@ bool commit(Handle &h) {
     fs::remove(aside(file), error);
     ++g_counts.files_written;
     g_counts.bytes_written += h.data.size();
-    std::fprintf(stderr, "[card] frame %llu: wrote %s (%zu bytes)\n", static_cast<unsigned long long>(frames_run()), file.generic_string().c_str(), h.data.size());
+    std::fprintf(stderr, "[card] frame %llu: wrote %s (%zu bytes)\n", static_cast<unsigned long long>(frames_run()), os::utf8(file).c_str(), h.data.size());
     return true;
 }
 
@@ -838,7 +838,7 @@ bool mc_delete(Cpu &c) {
             } else {
                 value = os::move_replacing(os::utf8(what), os::utf8(aside(what))) ? kOk : kDenied;
             }
-            std::fprintf(stderr, "[card] frame %llu: the game deleted %s%s\n", static_cast<unsigned long long>(frames_run()), host(parts).generic_string().c_str(), value == kOk ? "" : " (it could not be removed)");
+            std::fprintf(stderr, "[card] frame %llu: the game deleted %s%s\n", static_cast<unsigned long long>(frames_run()), os::utf8(host(parts)).c_str(), value == kOk ? "" : " (it could not be removed)");
         }
     }
     return answer(c, kDelete, value);

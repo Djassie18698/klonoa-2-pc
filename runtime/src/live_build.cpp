@@ -357,7 +357,7 @@ fs::path search_compiler(std::string &why) {
         if (p.has_parent_path()) {
             if (is_file(p)) return p;
 #ifdef _WIN32
-            if (is_file(p.string() + ".exe")) return fs::path(p.string() + ".exe");
+            if (fs::path with = p; is_file(with += ".exe")) return with;
 #endif
             return {};
         }

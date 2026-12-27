@@ -1,0 +1,195 @@
+{
+  "$schema": "https://recomplauncher.com/schema/recomplauncher.json",
+  "format": 1,
+  "name": "Splashdown: Rides Gone Wild",
+  "repo": "Djassie18698/splashdown2-pc",
+  "inputs": [
+    {
+      "id": "game",
+      "label": "Your disc image (.iso or .chd) of the USA PlayStation 2 release, serial SLUS-20686.",
+      "help": "Other versions of the game are not supported. The image is checked and kept with the game: on the same drive that takes no extra space, on another drive about 1.9 GB.",
+      "role": "game",
+      "formats": [
+        {
+          "type": "file",
+          "extensions": [
+            "iso",
+            "chd"
+          ]
+        }
+      ],
+      "check": {
+        "ids": [
+          "SLUS-20686"
+        ]
+      },
+      "dumps": [
+        {
+          "name": "USA",
+          "size": 1901985792,
+          "crc32": "d2789843"
+        }
+      ]
+    }
+  ],
+  "prepare": {
+    "program": [
+      "Splashdown.exe"
+    ],
+    "args": [
+      "--prepare",
+      "--game={input:game}"
+    ],
+    "label": "Checking your disc image",
+    "done": [
+      "{install}/game/ready.txt",
+      "{install}/game/disc.iso"
+    ],
+    "keeps_copy": true
+  },
+  "start": {
+    "program": [
+      "Splashdown.exe"
+    ],
+    "opens": "game"
+  },
+  "saves": [
+    "{data}/saves",
+    "{data}/keys.ini"
+  ],
+  "folders": {
+    "game": [
+      {
+        "path": "{install}/game"
+      }
+    ],
+    "saves": [
+      {
+        "path": "{data}/saves"
+      }
+    ],
+    "logs": [
+      {
+        "path": "{data}/logs"
+      }
+    ]
+  },
+  "settings": [
+    {
+      "id": "scale",
+      "label": "Resolution",
+      "in": "args",
+      "help": "What the game draws at, in times the PlayStation 2's own resolution.",
+      "choices": [
+        {
+          "label": "3x (default)",
+          "args": []
+        },
+        {
+          "label": "Automatic",
+          "args": [
+            "--scale",
+            "auto"
+          ]
+        },
+        {
+          "label": "1x, the console's own",
+          "args": [
+            "--scale",
+            "1"
+          ]
+        },
+        {
+          "label": "2x",
+          "args": [
+            "--scale",
+            "2"
+          ]
+        },
+        {
+          "label": "4x",
+          "args": [
+            "--scale",
+            "4"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "window",
+      "label": "Window",
+      "in": "args",
+      "help": "Automatic is full screen in Big Picture mode and a window on the desktop. F11 switches in the game.",
+      "choices": [
+        {
+          "label": "Automatic",
+          "args": []
+        },
+        {
+          "label": "Window",
+          "args": [
+            "--windowed"
+          ]
+        },
+        {
+          "label": "Full screen",
+          "args": [
+            "--fullscreen"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "renderer",
+      "label": "Renderer",
+      "in": "args",
+      "advanced": true,
+      "help": "PCSX2's is the fallback when the picture is wrong. Automatic resolution works with the game's own only.",
+      "choices": [
+        {
+          "label": "The game's own",
+          "args": []
+        },
+        {
+          "label": "PCSX2",
+          "args": [
+            "--renderer",
+            "pcsx2"
+          ]
+        }
+      ]
+    }
+  ],
+  "actions": [
+    {
+      "id": "saves",
+      "label": "Open Saves Folder",
+      "open": "saves"
+    },
+    {
+      "id": "logs",
+      "label": "Open Logs Folder",
+      "open": "logs"
+    }
+  ],
+  "exit_codes": {
+    "20": "The game is not set up yet, or its copy of the disc image is gone. Press Set Up Again on the game's page.",
+    "3221225501": "This PC's processor does not have AVX2, which the game needs."
+  },
+  "system": {
+    "windows": {
+      "version": "10",
+      "graphics": {
+        "d3d11": "11_0"
+      }
+    },
+    "minimum": {
+      "os": "Windows 10 or 11",
+      "cpu": "64-bit (Intel Core from 2013, most AMD from 2015)",
+      "storage": "About 2 GB of free space",
+      "cpu_features": [
+        "avx2"
+      ]
+    }
+  }
+}
