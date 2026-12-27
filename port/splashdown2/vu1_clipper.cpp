@@ -14,14 +14,6 @@ using namespace sd2vu;
 
 static_assert(kSaveArea == 80 && kSaveEnd == 99);
 
-// CLIPw: six more bits in the flag, +x -x +y -y +z -z from bit 0.
-inline std::uint32_t outside(V v) {
-    const V w = _mm_andnot_ps(_mm_set1_ps(-0.0f), www(v));
-    const unsigned more = static_cast<unsigned>(_mm_movemask_ps(_mm_cmpgt_ps(v, w))), less = static_cast<unsigned>(_mm_movemask_ps(_mm_cmplt_ps(v, _mm_sub_ps(_mm_setzero_ps(), w))));
-    const auto spread = [](unsigned m) { return (m & 1u) | (m & 2u) << 1 | (m & 4u) << 2; };
-    return spread(more) | spread(less) << 1;
-}
-
 struct Corner {
     V place, colour, texture;
 };
