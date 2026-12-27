@@ -16,7 +16,6 @@ $game = Join-Path $root 'games\splashdown2'
 $disc = Join-Path $game 'disc.iso'
 $ready = Join-Path $root 'build\native-splashdown2\ready.txt'
 $exe = Join-Path $root 'build\native-splashdown2\ps2run.exe'
-$toured = Join-Path $game 'toured.txt'
 $extracted = Join-Path $game 'files-done.txt'
 $portable = Join-Path $root 'tools\portable'
 $powershell = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
@@ -33,15 +32,26 @@ function Progress([double]$value, [string]$text) {
 function Stop-Setup([string]$text) { $out.WriteLine($text); exit 1 }
 function Refuse-Copy([string]$text) { $out.WriteLine("wrong-input game $text"); exit 1 }
 
-# A stage goes from one share of the bar to the next; inside it the bar follows the time the stage took on the PC it was measured on.
+# A stage goes from one share of the bar to the next. Inside it the bar follows the time the stage usually takes, or, for the compiler
+# (0 seconds), how many files are done: ninja counts them in the logs of the three folders the program is made from.
 $script:stage = @{ From = 0.0; To = 0.0; Seconds = 1; Text = ''; Clock = [Diagnostics.Stopwatch]::StartNew() }
 function Enter-Stage([double]$from, [double]$to, [int]$seconds, [string]$text) {
     $script:stage = @{ From = $from; To = $to; Seconds = $seconds; Text = $text; Clock = [Diagnostics.Stopwatch]::StartNew() }
     Progress $from $text
 }
+function Get-Compiled {
+    $part = 0.0
+    foreach ($log in @{ Path = 'runtime-native-*'; Share = 0.2 }, @{ Path = 'renderer-native-*'; Share = 0.2 }, @{ Path = 'native-splashdown2'; Share = 0.6 }) {
+        foreach ($file in Get-ChildItem -Path (Join-Path $root "build\$($log.Path)\ninja.log") -ErrorAction SilentlyContinue | Select-Object -First 1) {
+            $counts = @(Get-Content -LiteralPath $file.FullName -ErrorAction SilentlyContinue | Where-Object { $_ -match '^\[\d+/\d+\]' })
+            if ($counts.Count -and $counts[-1] -match '^\[(\d+)/(\d+)\]') { $part += $log.Share * [int]$Matches[1] / [int]$Matches[2] }
+        }
+    }
+    $part
+}
 function Tick {
     $s = $script:stage
-    $part = 1 - [Math]::Exp(-$s.Clock.Elapsed.TotalSeconds / $s.Seconds)
+    $part = if ($s.Seconds) { 1 - [Math]::Exp(-$s.Clock.Elapsed.TotalSeconds / $s.Seconds) } else { Get-Compiled }
     Progress ($s.From + ($s.To - $s.From) * $part) $s.Text
 }
 
@@ -58,7 +68,7 @@ function Run([string]$program, [string]$arguments, [scriptblock]$each) {
     $process.StandardInput.Close()
     $read = $process.StandardOutput.ReadLineAsync()
     while ($true) {
-        if (-not $read.Wait(10000)) { Tick; continue }
+        if (-not $read.Wait(3000)) { Tick; continue }
         $line = $read.Result
         if ($null -eq $line) { break }
         if (-not $line.StartsWith('@app ')) { $out.WriteLine($line) }
@@ -147,7 +157,7 @@ try {
         Get-ChildItem -LiteralPath (Join-Path $root 'build') -Directory -Filter '*.lock' | Remove-Item -Recurse -Force
     }
     if (-not $same_image) {
-        foreach ($old in 'disc.iso', 'files-done.txt', 'toured.txt') {
+        foreach ($old in 'disc.iso', 'files-done.txt') {
             $path = Join-Path $game $old
             if (Test-Path -LiteralPath $path) { Remove-Item -LiteralPath $path -Force }
         }
@@ -157,7 +167,7 @@ try {
     }
 
     # --- the tools ---------------------------------------------------------------------------------------------------------------
-    Enter-Stage 0.01 0.10 60 'Getting the build tools (about 350 MB, only the first time)'
+    Enter-Stage 0.01 0.14 25 'Getting the build tools (about 350 MB, only the first time)'
     $script_file = Join-Path $PSScriptRoot 'portable.ps1'
     $check = Run $powershell "-NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -File `"$script_file`" -Check" $null
     $translator = Test-Path -LiteralPath (Join-Path $root 'build\tools\eerecomp.exe')
@@ -177,13 +187,13 @@ try {
     # only the portable tools and Windows on the PATH, and none of the PC's own compiler settings
     & (Join-Path $portable 'env.ps1') -Quiet -Keep RECOMPLAUNCHER, SPLASHDOWN_ISO, SPLASHDOWN_TOUR, SPLASHDOWN_TOUR_JOBS, PS2_JOBS
     if (-not $translator) {
-        Enter-Stage 0.10 0.14 30 'Building the translator'
+        Enter-Stage 0.14 0.18 20 'Building the translator'
         if ((Bash 'bash scripts/setup.sh --native-only' $null) -ne 0) { Stop-Setup 'The build tools could not be set up. The lines above say why.' }
     }
 
     # --- the player's copy -------------------------------------------------------------------------------------------------------
     if (-not $same_image) {
-        Enter-Stage 0.14 0.16 60 'Reading your disc image'
+        Enter-Stage 0.18 0.20 60 'Reading your disc image'
         New-Item -ItemType Directory -Force -Path $game | Out-Null
         if ($source.Extension -eq '.chd') {
             $code = Bash 'ninja -C build/tools chdunpack; python -X utf8 -I scripts/chd.py iso "$SPLASHDOWN_ISO" games/splashdown2/disc.iso.part' $null
@@ -207,28 +217,15 @@ try {
     }
 
     # --- the build ---------------------------------------------------------------------------------------------------------------
-    # The tour only finds which vector programs the courses use. What it found stays in games\splashdown2\vu1, so an update does not repeat it.
-    $tour_hash = Get-Hash (Join-Path $PSScriptRoot 'splashdown_tour.sh')
-    if ((Test-Path -LiteralPath $toured) -and ((Get-Content -LiteralPath $toured -Raw).Trim() -eq $tour_hash)) { $env:SPLASHDOWN_TOUR = '0' }
-    $short = $env:SPLASHDOWN_TOUR -eq '0'
-    $script:builds = 0
+    Get-ChildItem -Path (Join-Path $root 'build\*\ninja.log') | Remove-Item -Force
     $code = Bash 'bash scripts/splashdown.sh games/splashdown2/disc.iso' {
         param($line)
-        if ($line -like '== 4/6*') { Enter-Stage 0.16 0.20 60 'Translating the game' }
-        elseif ($line -like '== `[4/6`]*' -and $script:builds -eq 0) { $script:builds = 1; Enter-Stage 0.20 $(if ($short) { 0.80 } else { 0.42 }) 240 'Building the game' }
-        elseif ($line -like '`[port`] testing round*') { Enter-Stage $script:at $(if ($short) { 0.90 } else { 0.46 }) 90 'The game plays by itself to find the code it uses' }
-        elseif ($line -like '== 6/6*') {
-            Set-Content -LiteralPath $extracted -Value 'done'
-            if (-not $short) { Enter-Stage 0.47 0.66 400 'A tour of the courses to find what they need (1 of 2)' }
-        }
-        elseif ($line -like '`[tour`]*new vector programs*') {
-            if ($script:builds -eq 1) { $script:builds = 2; Enter-Stage 0.66 0.72 120 'Building in what the tour found (1 of 2)' }
-            else { $script:builds = 4; Enter-Stage 0.94 0.99 60 'Building in what the tour found (2 of 2)' }
-        }
-        elseif ($line -like 'Play it natively:*' -and $script:builds -eq 2) { $script:builds = 3; Enter-Stage 0.72 0.94 400 'A tour of the courses to find what they need (2 of 2)' }
+        if ($line -like '== 4/6*') { Enter-Stage 0.20 0.22 5 'Translating the game' }
+        elseif ($line -like '== `[4/6`]*') { Enter-Stage 0.22 0.97 0 'Building the game' }
+        elseif ($line -like '== 5/6*') { Enter-Stage 0.97 0.99 10 "Taking the game's files out of the disc image" }
+        elseif ($line -like '== 6/6*') { Set-Content -LiteralPath $extracted -Value 'done' }
     }
     if ($code -ne 0 -or -not (Test-Path -LiteralPath $exe)) { Stop-Setup "The build stopped while: $($script:stage.Text). The lines above say why." }
-    if (-not $short) { Set-Content -LiteralPath $toured -Value $tour_hash }
     Set-Content -LiteralPath $ready -Value "sources=$sources", "image=$image"
     Progress 1 'Ready to play'
     exit 0
