@@ -167,8 +167,9 @@ void clip_test(Call &c, Batch &b, const std::uint32_t *dropped) {
     }
 }
 // After the packet is written: the triangles to cut, each with its corners where the clipper looks for them, and what the loop leaves
-// of the last two positions.
-void clip_history(Call &c, const Batch &b) {
+// of the last two positions. `stale`: the words next to the positions as they were before the packet, for a loop that writes that of a
+// vertex only after its triangle was cut.
+void clip_history(Call &c, const Batch &b, const std::uint32_t *stale = nullptr) {
     store_u32(at(c, kHistory) + 12, 0), store_u32(at(c, kHistory + 2) + 12, 0);
     const auto put_corner = [&](std::uint32_t q, unsigned i) {
         for (unsigned k = 0; k < 4; ++k) std::memcpy(at(c, q) + k * 4, &b.clip[k].v[i], 4);
@@ -179,7 +180,11 @@ void clip_history(Call &c, const Batch &b) {
         if (i >= 2) put_corner(i & 1u ? kHistory + 1 : kHistory - 1, i - 2);
         put_corner(kHistory + 3, i);
         store_u32(at(c, kHistory + 4), b.out + 4 + i * 3), store_u32(at(c, kHistory + 4) + 4, i & 1u ? 1u : 0xFFFFu);
+        std::uint8_t *const word_of_it = at(c, b.out + 3 + i * 3) + 12;
+        const std::uint32_t written = load_u32(word_of_it);
+        if (stale) store_u32(word_of_it, stale[i]);
         clip_triangle(c);
+        if (stale) store_u32(word_of_it, written);
     }
     for (unsigned i = b.n > 2 ? b.n - 2 : 0; i < b.n; ++i)
         for (unsigned k = 0; k < 4; ++k) std::memcpy(at(c, i & 1u ? kHistory + 1 : kHistory - 1) + k * 4, &b.clip[k].v[i], 4);
@@ -653,6 +658,8 @@ struct Family {
     void (*start)(Call &) = nullptr;  // what the start of the module puts into registers
     bool two = false;                 // two packets, which the loops send themselves
     bool any_flag_is_fog = false;     // the start tests the flags one instruction too early: any of them chooses the fog
+    std::uint32_t bare[2] = {};       // a module without code for bones: where an object with bones waits, without and with fog. Its
+                                      // batches draw nothing; each only sends the packet the clipper sends too
 };
 
 // The start of a module (0x1580, reached through the stub at 0x1530 with an object's first batch): from the registers the prologue
@@ -757,10 +764,16 @@ bool draw(Call &c, const Family &f, const Path &p, bool skinned) {
     if (!f.two) ps2::vu1native::kick(c, b.out);
     return true;
 }
+bool fogged(Call &c, const Family &f) { return (word(c, kFlags, 0) & (f.any_flag_is_fog ? 0xFFFFu : kFlagFog)) != 0; }
 const Path &chosen(Call &c, const Family &f, bool &skinned) {
-    const std::uint32_t flags = word(c, kFlags, 0);
     skinned = static_cast<std::int16_t>(word(c, kBones, 3)) > 0;
-    return f.path[skinned][flags & (f.any_flag_is_fog ? 0xFFFFu : kFlagFog) ? 1 : 0][flags & kFlagClip ? 1 : 0];
+    return f.path[skinned][fogged(c, f)][word(c, kFlags, 0) & kFlagClip ? 1 : 0];
+}
+
+bool bare(Call &c, std::uint32_t resume) {
+    c.r.tpc = resume;
+    ps2::vu1native::kick(c, 35);
+    return true;
 }
 
 bool run_family(Call &c, const Family &f) {
@@ -768,8 +781,14 @@ bool run_family(Call &c, const Family &f) {
     if (c.pc == kStub) {
         if (!f.start) return false;
         const Path &now = chosen(c, f, skinned);
+        if (skinned && f.bare[0]) {
+            const VuFloat mode;
+            f.start(c);
+            return bare(c, f.bare[fogged(c, f)]);
+        }
         return draw(c, f, now, skinned);
     }
+    if (c.pc == f.bare[0] || c.pc == f.bare[1]) return bare(c, c.pc);
     for (unsigned s = 0; s < 2; ++s)
         for (unsigned k = 0; k < 4; ++k) {
             const Path &p = f.path[s][k >> 1][k & 1];
@@ -792,6 +811,11 @@ constexpr Family family(const std::uint32_t (&at)[8], std::uint32_t arrays, void
     return f;
 }
 
+constexpr Family without_bones(Family f, std::uint32_t bare, std::uint32_t bare_fog) {
+    f.bare[0] = bare, f.bare[1] = bare_fog;
+    return f;
+}
+
 template <const Pair &P, bool kFog = true, bool kBonesToo = true>
 constexpr Family pair_family(const std::uint32_t (&at)[8], std::uint32_t arrays, void (*start_of_it)(Call &)) {
     Family f{{{{{at[0], strip_pair<P, false, false, false>}, {at[1], strip_pair<P, false, true, false>}}, {{at[2], strip_pair<P, false, false, kFog>}, {at[3], strip_pair<P, false, true, kFog>}}}, {}}, arrays, start_of_it, true};
@@ -804,19 +828,19 @@ constexpr Family pair_family(const std::uint32_t (&at)[8], std::uint32_t arrays,
 
 // ---- The modules, by the engine's names for them (Vu1Strip...).
 constexpr Family kPrelit = family<Shape{.colour = Colour::given, .behind = 0x60006}>({0x28D0, 0x25E0, 0x1C20, 0x1848, 0x2DF0, 0x2B68, 0x2388, 0x1EE8}, 4, start<kFogAt5>);
-constexpr Family kPrelitUncompressed = family<Shape{.colour = Colour::given, .floats = true}, false>({0x21E0, 0x1EE8, 0x1C70, 0x1838, 0x0000, 0x0000, 0x0000, 0x0000}, 4, start<kFogAt5>);
-constexpr Family kPrelitScaled = family<Shape{.colour = Colour::scaled, .behind = 0x4}, false>({0x21F8, 0x1F00, 0x1C68, 0x1878, 0x0000, 0x0000, 0x0000, 0x0000}, 4, start<kFogAt5 | kTintAt7>);
+constexpr Family kPrelitUncompressed = without_bones(family<Shape{.colour = Colour::given, .floats = true}, false>({0x21E0, 0x1EE8, 0x1C70, 0x1838, 0x0000, 0x0000, 0x0000, 0x0000}, 4, start<kFogAt5>), 0x2210, 0x1CA0);
+constexpr Family kPrelitScaled = without_bones(family<Shape{.colour = Colour::scaled, .behind = 0x4}, false>({0x21F8, 0x1F00, 0x1C68, 0x1878, 0x0000, 0x0000, 0x0000, 0x0000}, 4, start<kFogAt5 | kTintAt7>), 0x2228, 0x1C98);
 constexpr Family kPrelitTexTransform = family<Shape{Colour::given, Texture::transformed}>({0x29D8, 0x2698, 0x1CF8, 0x1860, 0x2F28, 0x2C80, 0x2448, 0x1FC8}, 4, start<kFogAt5>);
 constexpr Family kPrelitScaledTexTransform = family<Shape{.colour = Colour::scaled, .texture = Texture::transformed, .behind = 0x3000000}>({0x2B20, 0x27A0, 0x1D50, 0x1880, 0x3070, 0x2DD0, 0x2548, 0x2028}, 4, start<kFogAt5 | kTintAt7>);
-constexpr Family kPrelitReflXYEnvmap = family<Shape{.colour = Colour::given, .texture = Texture::reflect_xy, .ahead = true}, false>({0x22A0, 0x1F08, 0x1C50, 0x1850, 0x0000, 0x0000, 0x0000, 0x0000}, 4, start<kFogAt5>);
-constexpr Family kPrelitReflXZEnvmap = family<Shape{.colour = Colour::given, .texture = Texture::reflect_xz, .ahead = true}, false>({0x22A0, 0x1F20, 0x1C50, 0x1848, 0x0000, 0x0000, 0x0000, 0x0000}, 4, start<kFogAt5>);
+constexpr Family kPrelitReflXYEnvmap = without_bones(family<Shape{.colour = Colour::given, .texture = Texture::reflect_xy, .ahead = true}, false>({0x22A0, 0x1F08, 0x1C50, 0x1850, 0x0000, 0x0000, 0x0000, 0x0000}, 4, start<kFogAt5>), 0x22D0, 0x1C80);
+constexpr Family kPrelitReflXZEnvmap = without_bones(family<Shape{.colour = Colour::given, .texture = Texture::reflect_xz, .ahead = true}, false>({0x22A0, 0x1F20, 0x1C50, 0x1848, 0x0000, 0x0000, 0x0000, 0x0000}, 4, start<kFogAt5>), 0x22D0, 0x1C80);
 constexpr Family kAmbient = family<Shape{.colour = Colour::constant, .behind = 0x60000}>({0x2900, 0x2580, 0x1C20, 0x1858, 0x2E00, 0x2B88, 0x2340, 0x1EC8}, 3, start<kFogAt5 | kAmbientAt7>);
 constexpr Family kAmbientReflEnvmap = family<Shape{.colour = Colour::constant, .texture = Texture::reflect_up, .ahead = true}>({0x28E0, 0x24E0, 0x1C68, 0x1858, 0x2F20, 0x2B90, 0x2278, 0x1F30}, 2, start<kFogAt5 | kAmbientAt7>);
 constexpr Family kConstantColor = family<Shape{Colour::constant}>({0x26C8, 0x2400, 0x1BA0, 0x1860, 0x2B98, 0x2950, 0x21C0, 0x1E48}, 3, start<kFogAt5 | kColourAt7>);
 constexpr Family kConstantColorTexTransform = family<Shape{.colour = Colour::constant, .texture = Texture::transformed, .behind = 0x60000}>({0x2A28, 0x2690, 0x1D00, 0x1870, 0x2F38, 0x2CC0, 0x2440, 0x1FC0}, 3, start<kFogAt5 | kColourAt7>);
-constexpr Family kConstantColorTexTransformUncompressed = family<Shape{.colour = Colour::constant, .texture = Texture::transformed, .floats = true, .behind = 0x6}, false>({0x2200, 0x1EE8, 0x1C78, 0x1850, 0x0000, 0x0000, 0x0000, 0x0000}, 3, start<kFogAt5 | kColourAt7>);
-constexpr Family kConstantColorProjtex = family<Shape{.colour = Colour::constant, .texture = Texture::projected, .colour_at = 8}, false>({0x2248, 0x1F08, 0x1CE0, 0x18D8, 0x0000, 0x0000, 0x0000, 0x0000}, 1, start<kFogAt6 | kColourAt8 | kProjected | kScaledMatrix>);
-constexpr Family kConstantColorProjtexUncompressed = family<Shape{.colour = Colour::constant, .texture = Texture::projected, .floats = true, .colour_at = 8, .behind = 0x6}, false>({0x21B8, 0x1EE0, 0x1CB8, 0x18C0, 0x0000, 0x0000, 0x0000, 0x0000}, 1, start<kFogAt6 | kColourAt8 | kProjected>, true);
+constexpr Family kConstantColorTexTransformUncompressed = without_bones(family<Shape{.colour = Colour::constant, .texture = Texture::transformed, .floats = true, .behind = 0x6}, false>({0x2200, 0x1EE8, 0x1C78, 0x1850, 0x0000, 0x0000, 0x0000, 0x0000}, 3, start<kFogAt5 | kColourAt7>), 0x2230, 0x1CA8);
+constexpr Family kConstantColorProjtex = without_bones(family<Shape{.colour = Colour::constant, .texture = Texture::projected, .colour_at = 8}, false>({0x2248, 0x1F08, 0x1CE0, 0x18D8, 0x0000, 0x0000, 0x0000, 0x0000}, 1, start<kFogAt6 | kColourAt8 | kProjected | kScaledMatrix>), 0x2278, 0x1D10);
+constexpr Family kConstantColorProjtexUncompressed = without_bones(family<Shape{.colour = Colour::constant, .texture = Texture::projected, .floats = true, .colour_at = 8, .behind = 0x6}, false>({0x21B8, 0x1EE0, 0x1CB8, 0x18C0, 0x0000, 0x0000, 0x0000, 0x0000}, 1, start<kFogAt6 | kColourAt8 | kProjected>, true), 0x21E8, 0x1CE8);
 constexpr Family kConstantColorReflEnvmap = family<Shape{.colour = Colour::constant, .texture = Texture::reflect_up, .ahead = true}>({0x28E8, 0x24E8, 0x1C70, 0x1860, 0x2F28, 0x2B98, 0x2280, 0x1F38}, 2, start<kFogAt5 | kColourAt7>);
 constexpr Family kConstantColorReflEnvmapUncompressed = family<Shape{.colour = Colour::constant, .texture = Texture::reflect_down, .ahead = true}>({0x2808, 0x24D0, 0x1B68, 0x1860, 0x2E20, 0x2AB0, 0x2258, 0x1E30}, 2, start<kFogAt5 | kColourAt7>);
 constexpr Family kDiffuse = family<Shape{.colour = Colour::lit, .least = true}>({0x2BF8, 0x2798, 0x1D18, 0x1888, 0x31B8, 0x2EC8, 0x2518, 0x2020}, 3, start<kFogAt5 | kLitTo19>);
@@ -847,32 +871,43 @@ bool run(Call &c) {
 }
 
 // ---- Vu1SkyUntextured: x and y of a flat grid, a colour per vertex; the place of the texture coordinates in the packet stays as it is.
+// The loop that clips writes the word of a triangle not to be drawn too early: the position goes over it, so the strip draws it too.
+template <bool kClips>
 __attribute__((noinline)) bool sky(Call &c, Batch &b) {
     Row pos[3], q;
+    IntRow dropped;
     for (unsigned g = 0; g < b.groups; ++g) {
         I8 x, y, unused;
         columns3(at(c, b.first + g * 8), x, y, unused);
         pos[0][g] = to_float(x), pos[1][g] = to_float(y), pos[2][g] = _mm256_setzero_ps();
-        b.adc[g] = _mm256_setzero_si256();
+        b.adc[g] = dropped[g] = _mm256_set1_epi32(255 * 16);
     }
-    transform(c, b, pos, false);
-    project(c, b, q, false, false);
-    for (unsigned g = 0; g < b.groups; ++g) b.adc[g] = _mm256_set1_epi32(255 * 16);
+    transform(c, b, pos, kClips);
+    if constexpr (kClips) clip_test(c, b, dropped.v);
+    project(c, b, q, kClips, false);
     std::memcpy(at(c, b.out), at(c, b.first - 1), 16);
     std::uint8_t *p = at(c, b.out + 1);
+    std::uint32_t stale[kMost];
+    if constexpr (kClips)
+        for (unsigned j = 0; j < b.cuts; ++j) stale[b.cut[j]] = word(c, b.out + 3 + b.cut[j] * 3, 3);
     for (unsigned i = 0; i < b.n; ++i, p += 48) {
         const std::uint32_t v[4] = {b.xyz[0].v[i], b.xyz[1].v[i], b.xyz[2].v[i], b.adc.v[i]};
         std::memcpy(p + 16, at(c, b.first + b.n * 3 + i), 16);
         std::memcpy(p + 32, v, 16);
     }
+    if constexpr (kClips) clip_history(c, b, stale);
     return true;
 }
-constexpr Family kSky{{{{{0x1A00, sky}, {}}, {{0x1A00, sky}, {}}}, {}}, 4, [](Call &) {}};
+// (the fog's flag means nothing to the sky and to the modules below)
+constexpr Family no_fog_family(const Path &whole, const Path &clips, std::uint32_t arrays, void (*start_of_it)(Call &), std::uint32_t bare) {
+    return without_bones(Family{{{{whole, clips}, {whole, clips}}, {}}, arrays, start_of_it}, bare, bare);
+}
+constexpr Family kSky = no_fog_family({0x1A00, sky<false>}, {0x1760, sky<true>}, 4, [](Call &) {}, 0x1A30);
 bool run_sky(Call &c) { return run_family(c, kSky); }
 
 // ---- Vu1WakeFroth, Vu1WaterFoam, Vu1RainSimulation: triangles that fly by themselves: a place, a speed and a time of birth per vertex.
 enum class Drops { wake, foam, rain };
-template <Drops kWhat>
+template <Drops kWhat, bool kClips>
 __attribute__((noinline)) bool froth(Call &c, Batch &b) {
     constexpr bool kFoam = kWhat == Drops::foam, kWake = kWhat == Drops::wake;
     const Vu0Regs &r = c.r;
@@ -910,12 +945,13 @@ __attribute__((noinline)) bool froth(Call &c, Batch &b) {
         }
         b.colour[3][g] = _mm256_castsi256_ps(to_int(_mm256_max_ps(alpha, zero), 1.0f));
         const I8 hidden = _mm256_and_si256(_mm256_srai_epi32(_mm256_castps_si256(gone), 31), _mm256_set1_epi32(256));
-        b.adc[g] = _mm256_add_epi32(_mm256_and_si256(_mm256_sub_epi32(p[3], hidden), _mm256_set1_epi32(0x8000)), _mm256_set1_epi32(4080));
+        const I8 word = _mm256_sub_epi32(p[3], hidden), full = _mm256_set1_epi32(4080);
+        b.adc[g] = kClips ? _mm256_add_epi32(_mm256_and_si256(word, _mm256_set1_epi32(0x8000)), full) : _mm256_and_si256(_mm256_or_si256(word, full), _mm256_set1_epi32(0xFFFF));
         dropped[g] = _mm256_set1_epi32(0x8000 + 4080);
     }
-    transform(c, b, pos, true);
-    clip_test(c, b, dropped.v);
-    project(c, b, q, true, false);
+    transform(c, b, pos, kClips);
+    if constexpr (kClips) clip_test(c, b, dropped.v);
+    project(c, b, q, kClips, false);
     for (unsigned g = 0; g < b.groups; ++g) {
         I8 u, v, unused;
         columns3(at(c, coordinates + g * 8), u, v, unused);
@@ -923,7 +959,7 @@ __attribute__((noinline)) bool froth(Call &c, Batch &b) {
     }
     if (b.flags & kFlagCull) cull(b, 0x8000u);
     write(c, b, b.out, b.st, b.colour, one, q);
-    clip_history(c, b);
+    if constexpr (kClips) clip_history(c, b);
     return true;
 }
 // What the module's start reads: the time, the forces and how long one lives, and the size of the texture.
@@ -934,18 +970,19 @@ void froth_start(Call &c) {
     if (kWhat != Drops::foam) vf[8].w[3] = word(c, 66, 3);
     vf[kWhat == Drops::foam ? 8 : 9].w[3] = word(c, kQuant, 3);
 }
-// (their other loop, without the test against the guard band, has not been seen in the game; the fog's flag means nothing to them)
-constexpr Family froth_family(const Path &p, void (*start_of_it)(Call &)) { return Family{{{{{}, p}, {{}, p}}, {}}, 5, start_of_it}; }
-constexpr Family kWake = froth_family({0x1908, froth<Drops::wake>}, froth_start<Drops::wake>);
-constexpr Family kFoam = froth_family({0x1910, froth<Drops::foam>}, froth_start<Drops::foam>);
-constexpr Family kRain = froth_family({0x18D0, froth<Drops::rain>}, froth_start<Drops::rain>);
+template <Drops kWhat>
+constexpr Family froth_family(std::uint32_t whole, std::uint32_t clips, std::uint32_t bare) {
+    return no_fog_family({whole, froth<kWhat, false>}, {clips, froth<kWhat, true>}, 5, froth_start<kWhat>, bare);
+}
+constexpr Family kWake = froth_family<Drops::wake>(0x1CF8, 0x1908, 0x1D28);
+constexpr Family kFoam = froth_family<Drops::foam>(0x1D38, 0x1910, 0x1D68);
+constexpr Family kRain = froth_family<Drops::rain>(0x1CD8, 0x18D0, 0x1D08);
 bool run_wake(Call &c) { return run_family(c, kWake); }
 bool run_foam(Call &c) { return run_family(c, kFoam); }
 bool run_rain(Call &c) { return run_family(c, kRain); }
 
 // ---- The two-pass module of the riders and craft: a lit texture, then a reflection whose coordinates come from the eye and the
 // normal, as two packets (at TOP + 99 and 49 further) with a packet of the object's own before each and after both.
-constexpr std::uint32_t kDualResume = 0x2E30;
 __attribute__((noinline)) void dual(Call &c, Batch &b) {
     const Vu0Regs &r = c.r;
     const std::uint32_t n = b.n, first = b.first;
@@ -1065,20 +1102,8 @@ void refract_specular_start(Call &c) {
 constexpr Family kGlossy = pair_family<kGlossyPasses>({0x3340, 0x2E68, 0x20C8, 0x1C20, 0x3C20, 0x37E0, 0x2A08, 0x2488}, 3, glossy_start);
 constexpr Family kPrelitReflect = pair_family<kPrelitReflectPasses>({0x3218, 0x2DB0, 0x1FA0, 0x1AD0, 0x3BD8, 0x37C0, 0x2898, 0x2348}, 4, prelit_reflect_start);
 constexpr Family kPrelitRefract = pair_family<kPrelitRefractPasses>({0x3280, 0x2D88, 0x1FA8, 0x1B58, 0x3CE0, 0x3880, 0x2818, 0x2378}, 4, prelit_refract_start);
-constexpr Family kRefractSpecular = pair_family<kRefractSpecularPasses, true, false>({0x2D70, 0x2850, 0x2150, 0x1BC8, 0, 0, 0, 0}, 2, refract_specular_start);
+constexpr Family kRefractSpecular = without_bones(pair_family<kRefractSpecularPasses, true, false>({0x2D70, 0x2850, 0x2150, 0x1BC8, 0, 0, 0, 0}, 2, refract_specular_start), 0x2DA0, 0x2180);
 // This one has no loops for bones: it sends a packet of the object's and nothing else.
-bool run_refract_specular(Call &c) {
-    const bool starts = c.pc == kStub && static_cast<std::int16_t>(word(c, kBones, 3)) > 0;
-    if (!starts && c.pc != 0x2DA0 && c.pc != 0x2180) return run_family(c, kRefractSpecular);
-    if (starts) {
-        const VuFloat mode;
-        refract_specular_start(c);
-    }
-    c.r.tpc = starts ? word(c, kFlags, 0) & kFlagFog ? 0x2180 : 0x2DA0 : c.pc;
-    ps2::vu1native::kick(c, 35);
-    return true;
-}
-
 // ---- The two instructions at address 0 that send the packet at quadword 800.
 bool run_kick(Call &c) {
     if (c.pc) return false;
@@ -1180,10 +1205,10 @@ const Register g_chameleon_prelit({"strip-chameleon-prelit", "SLUS-20686", 0x158
     "vf9 vf10 vf11 vf12.xyz vf7.w vf8.z vf19.z" kFromPrologue
     "@3298 vf17.xyz vf1 vf2 vf3 vf4 vf5.xyz vf6.xyz vf7.xyz @2C28 vf5.xyz vf6.xyz vf7.xyz @1F20 vf1 vf2 vf3 vf4 vf5.xyz vf6.xyz vf7.xyz vf18.zw vf5.w vf6.w @19B8 vf5.xyz vf6.xyz vf7.xyz vf18.zw vf5.w vf6.w @28C8 vf18.zw vf5.w vf6.w @2308 vf18.zw vf5.w vf6.w", kStub, false, sd2vu::kSaveArea, sd2vu::kSaveEnd});
 
-const ps2::vu1native::Register g_sky({"sky", "SLUS-20686", 0x1580, 152 * 8, 0x0763F6EBB29BB407ull, run_sky, true, 0, "@1530 vf1 vf2 vf3 vf4 @1A00 vf1 vf2 vf3 vf4", kStub});
-const ps2::vu1native::Register g_wake({"wake", "SLUS-20686", 0x1580, 287 * 8, 0xC02866BF4290F133ull, run_wake, true, 0, "@1908 vf5.x vf6.y vf7.z vf8.w vf9.w", kStub, false, sd2vu::kSaveArea, sd2vu::kSaveEnd});
-const ps2::vu1native::Register g_foam({"foam", "SLUS-20686", 0x1580, 295 * 8, 0x91182915DB7BAB67ull, run_foam, true, 0, "@1910 vf5.x vf6.y vf7.z vf8.w", kStub, false, sd2vu::kSaveArea, sd2vu::kSaveEnd});
-const ps2::vu1native::Register g_rain({"rain", "SLUS-20686", 0x1580, 277 * 8, 0xC69544B221CCAA14ull, run_rain, true, 0, "@18D0 vf5.x vf6.y vf7.z vf8.w vf9.w", kStub, false, sd2vu::kSaveArea, sd2vu::kSaveEnd});
+const ps2::vu1native::Register g_sky({"sky", "SLUS-20686", 0x1580, 152 * 8, 0x0763F6EBB29BB407ull, run_sky, true, 0, "@1530 vf1 vf2 vf3 vf4 @1A00 vf1 vf2 vf3 vf4", kStub, false, sd2vu::kSaveArea, sd2vu::kSaveEnd});
+const ps2::vu1native::Register g_wake({"wake", "SLUS-20686", 0x1580, 287 * 8, 0xC02866BF4290F133ull, run_wake, true, 0, "@1530 vf1 vf2 vf3 vf4 @1908 vf5.x vf6.y vf7.z vf8.w vf9.w @1CF8 vf1 vf2 vf3 vf4 vf5.x vf6.y vf7.z vf8.w vf9.w", kStub, false, sd2vu::kSaveArea, sd2vu::kSaveEnd});
+const ps2::vu1native::Register g_foam({"foam", "SLUS-20686", 0x1580, 295 * 8, 0x91182915DB7BAB67ull, run_foam, true, 0, "@1530 vf1 vf2 vf3 vf4 @1910 vf5.x vf6.y vf7.z vf8.w @1D38 vf1 vf2 vf3 vf4 vf5.x vf6.y vf7.z vf8.w", kStub, false, sd2vu::kSaveArea, sd2vu::kSaveEnd});
+const ps2::vu1native::Register g_rain({"rain", "SLUS-20686", 0x1580, 277 * 8, 0xC69544B221CCAA14ull, run_rain, true, 0, "@1530 vf1 vf2 vf3 vf4 @18D0 vf5.x vf6.y vf7.z vf8.w vf9.w @1CD8 vf1 vf2 vf3 vf4 vf5.x vf6.y vf7.z vf8.w vf9.w", kStub, false, sd2vu::kSaveArea, sd2vu::kSaveEnd});
 #define kRefractLit "vf5.xyz vf6.xyz vf7 vf9 vf10 vf11 vf12 vf8.z vf22.z vf23.w vf24"
 const ps2::vu1native::Register g_dual({"strip-dual", "SLUS-20686", 0x1580, 832 * 8, 0x31C39D59CBE838AEull, run<kDual>, true, 0,
     kDualLeaves kFromPrologue
@@ -1199,7 +1224,7 @@ const Register g_prelit_reflect({"strip-dual-prelit-reflect", "SLUS-20686", 0x15
 const Register g_prelit_refract({"strip-dual-prelit-refraction", "SLUS-20686", 0x1580, 1302 * 8, 0x31F6E73BCFAE9270ull, run<kPrelitRefract>, true, 0,
     "vf7.w vf8.w vf9" kFromPrologue
     "@3280 vf1 vf2 vf3 vf4 vf17.xyz @1FA8 vf1 vf2 vf3 vf4 vf18.zw vf5.w vf6.w @1B58 vf18.zw vf5.w vf6.w @2818 vf18.zw vf5.w vf6.w @2378 vf18.zw vf5.w vf6.w", kStub, false, sd2vu::kSaveArea, sd2vu::kSaveEnd});
-const Register g_refract_specular({"strip-dual-refraction-specular", "SLUS-20686", 0x1580, 814 * 8, 0xAAA6492E994A3891ull, run_refract_specular, true, 0,
+const Register g_refract_specular({"strip-dual-refraction-specular", "SLUS-20686", 0x1580, 814 * 8, 0xAAA6492E994A3891ull, run<kRefractSpecular>, true, 0,
     kFromPrologue
     "@2D70 vf17.xyz vf1 vf2 vf3 vf4 " kRefractLit " @2850 " kRefractLit " @2150 vf1 vf2 vf3 vf4 vf18.zw vf5.w vf6.w " kRefractLit " @1BC8 vf18.zw vf5.w vf6.w " kRefractLit, kStub, false, sd2vu::kSaveArea, sd2vu::kSaveEnd});
 const ps2::vu1native::Register g_kick({"kick", "SLUS-20686", 0, 0x20, 0x5D4A58BA32AD3A7Cull, run_kick, true, 0});

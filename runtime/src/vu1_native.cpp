@@ -74,6 +74,9 @@ struct Packet {
 };
 std::vector<Packet> g_native_packets, g_program_packets;
 bool g_recording = false;
+// statistics: starts no handler took, by address: these ran as the translation of the program
+std::map<std::uint32_t, unsigned long long> g_left;
+unsigned long long g_starts = 0;
 void record(std::vector<Packet> &to, const std::uint8_t *mem, std::uint32_t address, std::uint32_t start, std::uint32_t count, bool first) {
     if (first || to.empty()) to.push_back({address, {}});
     auto &bytes = to.back().bytes;
@@ -106,6 +109,13 @@ std::uint64_t fnv(const std::uint8_t *p, std::size_t n) {
 }
 
 void report() {
+    if (g_stats) {
+        unsigned long long left = 0;
+        for (const auto &[pc, count] : g_left) left += count;
+        std::fprintf(stderr, "[vu1-native] %llu starts, %llu without native code", g_starts, left);
+        for (const auto &[pc, count] : g_left) std::fprintf(stderr, " %04X: %llu", pc, count);
+        std::fprintf(stderr, "\n");
+    }
     for (const Entry &e : entries()) {
         if (!e.on && !e.calls) continue;
         std::fprintf(stderr, "[vu1-native] %s%s%s: %llu calls, %llu handled, %llu refused", e.module.name, e.strict ? " (strict)" : e.verify ? " (verify)" : "", e.mode.empty() ? "" : (" (" + e.mode + ")").c_str(),
@@ -377,7 +387,12 @@ bool offer(Vu0Regs &r, std::uint8_t *mem, const std::uint8_t *code, std::uint32_
 
 bool dispatch(Vu0Regs &r, std::uint8_t *mem, const std::uint8_t *code, std::uint32_t generation, std::uint32_t pc, std::uint32_t top, std::uint32_t itop) {
     if (!g_dump.empty()) [[unlikely]] dump(r, mem, code, pc, top, itop);
-    return offer(r, mem, code, generation, pc, top, itop, false);
+    const bool done = offer(r, mem, code, generation, pc, top, itop, false);
+    if (g_stats) [[unlikely]] {
+        ++g_starts;
+        if (!done && !g_pending) ++g_left[pc];
+    }
+    return done;
 }
 
 bool inner(std::uint32_t pc) { return pc == g_inner; }

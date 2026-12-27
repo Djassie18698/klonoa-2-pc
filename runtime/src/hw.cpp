@@ -446,9 +446,60 @@ void timer_spin_watch(int n, std::uint32_t value) {
     w.streak = 0;
 }
 
+// A loop that waits for a timer whose count changes every few turns: the skip above never sees its fixed point. When a port says what
+// ends the loop (TimerWait), the count at any later turn is known and so is the first turn that leaves the loop, so the clock moves
+// forward by whole turns to the last read that still stays in it (or the last one of the slice), before the count is read. The turn
+// that follows runs as always: it writes every register a skipped turn would have written. Splashdown's frame limiter ran 10 000
+// turns and more a frame, through ten calls each, and what they cost depended on where the linker had put that code (1.3 ms a frame
+// between two builds of the same source).
+struct PolledTimer {
+    std::uint32_t streak = 0;
+    std::uint64_t seq = 0, slice = 0, skipped = 0;
+    std::int64_t at = 0, delta = 0;
+};
+PolledTimer g_polled_timer;
+const TimerWait *g_timer_wait = nullptr;
+
+void timer_wait_skip(const TimerWait &wait) {
+    PolledTimer &w = g_polled_timer;
+    static const bool off = std::getenv("PS2_NO_SPIN_SKIP") != nullptr;
+    if (off) return;
+    const std::int64_t at = slice_used(), delta = at - w.at;
+    const std::uint64_t slice = slice_number();
+    const bool same = slice == w.slice && g_slow_seq == w.seq + 1 && delta > 0 && delta == w.delta;
+    w.streak = same ? w.streak + 1 : 0;
+    w.slice = slice, w.seq = g_slow_seq, w.at = at, w.delta = delta;
+    if (w.streak < 2) return;  // four reads the same number of cycles apart
+    const Timer &t = g_timers[wait.timer];
+    if (!counting(t)) return;
+    const std::uint64_t due = scheduled_at(kEventTimer0 + wait.timer), div = timer_divider(t);
+    const std::uint64_t round = (now() - t.base) / div >> 16;
+    // the read `turns` turns from now stays in the loop, and the count has not started again
+    const auto stays = [&](std::int64_t turns) {
+        const std::uint64_t then = now_at(at + turns * delta);
+        const std::uint64_t ticks = (then - t.base) / div;
+        return then < due && ticks >> 16 == round && wait.goes_on(g_cpu, static_cast<std::uint32_t>(ticks & 0xFFFFu));
+    };
+    std::int64_t most = g_cpu.budget > 1 ? (g_cpu.budget - 1) / delta : 0;
+    if (most <= 0 || !stays(0)) return;
+    if (!stays(most)) {
+        std::int64_t lo = 0, hi = most;  // lo stays, hi does not
+        while (hi - lo > 1) {
+            const std::int64_t mid = lo + (hi - lo) / 2;
+            (stays(mid) ? lo : hi) = mid;
+        }
+        most = lo;
+    }
+    g_cpu.budget -= static_cast<std::int32_t>(most * delta);
+    w.skipped += static_cast<std::uint64_t>(most * delta);
+    w.at = at + most * delta;
+    w.streak = 0;
+}
+
 }  // namespace
 
-std::uint64_t spin_skipped_cycles() { return g_spin.skipped + g_timer_spin.skipped; }
+std::uint64_t spin_skipped_cycles() { return g_spin.skipped + g_timer_spin.skipped + g_polled_timer.skipped; }
+void know_timer_wait(const TimerWait *wait) { g_timer_wait = wait; }
 
 std::uint32_t read_intc_stat() {
     const std::uint32_t value = g_intc_stat | (kernel::interruptible() ? g_intc_latched : 0u);
@@ -476,6 +527,10 @@ std::uint32_t read32(std::uint32_t a) {
         const int n = timer_index(a);
         switch (a & 0x30u) {
         case 0x00: {
+            if (g_timer_wait && n == g_timer_wait->timer && g_cpu.r[31].w[0] == g_timer_wait->return_address) {
+                timer_wait_skip(*g_timer_wait);
+                return timer_read(n);
+            }
             const std::uint32_t value = timer_read(n);
             timer_spin_watch(n, value);
             return value;

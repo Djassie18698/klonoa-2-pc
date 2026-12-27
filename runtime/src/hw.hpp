@@ -87,6 +87,15 @@ void store_probe(bool on);
 bool store_probe_same();  // main memory and the scratchpad hold what they held at store_probe(true)
 // Cycles of waiting loops skipped so far (for the line at the end of a run)
 std::uint64_t spin_skipped_cycles();
+// A waiting loop on a timer that a port knows (frame_wait.cpp of Splashdown 2): a turn reads the timer's count once, the only thing in
+// it that changes from turn to turn, and does nothing else to memory or the hardware; the loop ends when the count is far enough.
+// `goes_on` tells whether the turn whose read gives `count` stays in the loop; once it does not, no later count may either.
+struct TimerWait {
+    int timer;
+    std::uint32_t return_address;  // $ra at the read
+    bool (*goes_on)(const Cpu &c, std::uint32_t count);
+};
+void know_timer_wait(const TimerWait *wait);  // must stay valid; null: none
 void write32(std::uint32_t a, std::uint32_t v);
 std::uint64_t read64(std::uint32_t a);
 void write64(std::uint32_t a, std::uint64_t v);
