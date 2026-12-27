@@ -72,6 +72,11 @@
       {
         "path": "{data}/logs"
       }
+    ],
+    "textures": [
+      {
+        "path": "{data}/textures"
+      }
     ]
   },
   "settings": [
@@ -112,6 +117,20 @@
             "--scale",
             "4"
           ]
+        },
+        {
+          "label": "5x",
+          "args": [
+            "--scale",
+            "5"
+          ]
+        },
+        {
+          "label": "6x (4K screens)",
+          "args": [
+            "--scale",
+            "6"
+          ]
         }
       ]
     },
@@ -135,6 +154,59 @@
           "label": "Full screen",
           "args": [
             "--fullscreen"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "buttons",
+      "label": "Button prompts",
+      "in": "args",
+      "help": "Which button names the game shows. Automatic follows the connected controller.",
+      "choices": [
+        {
+          "label": "Automatic",
+          "args": []
+        },
+        {
+          "label": "Xbox (A, B, X, Y)",
+          "args": [
+            "--buttons",
+            "xbox"
+          ]
+        },
+        {
+          "label": "PlayStation symbols",
+          "args": [
+            "--buttons",
+            "ps"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "aniso",
+      "label": "Anisotropic filtering",
+      "in": "args",
+      "advanced": true,
+      "help": "Keeps textures sharp at flat angles, such as the water in the distance.",
+      "choices": [
+        {
+          "label": "Off",
+          "args": []
+        },
+        {
+          "label": "4x",
+          "args": [
+            "--aniso",
+            "4"
+          ]
+        },
+        {
+          "label": "16x",
+          "args": [
+            "--aniso",
+            "16"
           ]
         }
       ]
@@ -170,6 +242,11 @@
       "id": "logs",
       "label": "Open Logs Folder",
       "open": "logs"
+    },
+    {
+      "id": "textures",
+      "label": "Open Texture Pack Folder",
+      "open": "textures"
     }
   ],
   "exit_codes": {

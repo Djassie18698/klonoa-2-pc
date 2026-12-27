@@ -240,6 +240,8 @@ bool ps2::release::begin(std::vector<std::string> &args, int &exit_code) {
         else if (a == "--game" && more) given = args[++i];
         else if (a == "--scale" && more) os::set_env("PS2_SCALE", args[++i]);
         else if (a == "--renderer" && more) os::set_env("PS2_GS", args[++i]);
+        else if (a == "--buttons" && more) os::set_env("PS2_BUTTONS", args[++i]);
+        else if (a == "--aniso" && more) os::set_env("PS2_ANISO", args[++i]);
         else if (a == "--windowed" || a == "--window") window = "--window";
         else if (a == "--fullscreen") window = a;
         else rest.push_back(a);
@@ -259,6 +261,7 @@ bool ps2::release::begin(std::vector<std::string> &args, int &exit_code) {
     const std::string given_data = os::env("RECOMPLAUNCHER_DATA");
     const fs::path data = given_data.empty() ? home / "data" : os::path(given_data);
     fs::create_directories(data, error);
+    fs::create_directories(data / "textures", error);  // where a texture pack goes; the launcher opens it
     if (!fs::is_directory(data, error)) {
         tell("The folder for the saves cannot be made: " + os::utf8(data));
         exit_code = 1;
