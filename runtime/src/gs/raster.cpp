@@ -483,6 +483,21 @@ Attr lerp3(const Attr &a, const Attr &b, const Attr &c, float wa, float wb, floa
     return r;
 }
 
+// PS2_GS_SAMPLE=n,i,j (a test): the picture is taken at i/n, j/n within each pixel, not at its corner. The n * n pictures are what a renderer at
+// n times the size has to draw, pixel for pixel (gs/native, PS2_NATIVE_SAMPLE).
+struct Sample {
+    int n = 1, i = 0, j = 0;
+    float x(int px) const { return n == 1 ? static_cast<float>(px) : static_cast<float>(px * n + i) / static_cast<float>(n); }
+    float y(int py) const { return n == 1 ? static_cast<float>(py) : static_cast<float>(py * n + j) / static_cast<float>(n); }
+    int first_x(float edge) const { return n == 1 ? static_cast<int>(std::ceil(edge)) : static_cast<int>(std::ceil((static_cast<double>(edge) * n - i) / n)); }
+    int first_y(float edge) const { return n == 1 ? static_cast<int>(std::ceil(edge)) : static_cast<int>(std::ceil((static_cast<double>(edge) * n - j) / n)); }
+};
+const Sample g_at = [] {
+    Sample at;
+    if (const char *spec = std::getenv("PS2_GS_SAMPLE"); spec && std::sscanf(spec, "%d,%d,%d", &at.n, &at.i, &at.j) == 3 && at.n > 0) return at;
+    return Sample{};
+}();
+
 void triangle(const Setup &s, const Vertex *v) {
     const float x0 = (static_cast<float>(v[0].x) - static_cast<float>(s.ofx)) / 16.0f, y0 = (static_cast<float>(v[0].y) - static_cast<float>(s.ofy)) / 16.0f;
     const float x1 = (static_cast<float>(v[1].x) - static_cast<float>(s.ofx)) / 16.0f, y1 = (static_cast<float>(v[1].y) - static_cast<float>(s.ofy)) / 16.0f;
@@ -496,21 +511,35 @@ void triangle(const Setup &s, const Vertex *v) {
         a0.b = a1.b = a2.b;
         a0.a = a1.a = a2.a;
     }
-    const int minx = std::max(s.scax0, static_cast<int>(std::ceil(std::min({x0, x1, x2}))));
-    const int maxx = std::min(s.scax1, static_cast<int>(std::ceil(std::max({x0, x1, x2}))) - 1);
-    const int miny = std::max(s.scay0, static_cast<int>(std::ceil(std::min({y0, y1, y2}))));
-    const int maxy = std::min(s.scay1, static_cast<int>(std::ceil(std::max({y0, y1, y2}))) - 1);
+    const int minx = std::max(s.scax0, g_at.first_x(std::min({x0, x1, x2})));
+    const int maxx = std::min(s.scax1, g_at.first_x(std::max({x0, x1, x2})) - 1);
+    const int miny = std::max(s.scay0, g_at.first_y(std::min({y0, y1, y2})));
+    const int maxy = std::min(s.scay1, g_at.first_y(std::max({y0, y1, y2})) - 1);
     if (minx > maxx || miny > maxy) return;
     const float inv = 1.0f / area;
     const float sg = area > 0.0f ? 1.0f : -1.0f;
     const auto edge_in = [](float e, float gx, float gy) { return e > 0.0f || (e == 0.0f && (gx > 0.0f || (gx == 0.0f && gy > 0.0f))); };
     for (int y = miny; y <= maxy; ++y) {
-        const float py = static_cast<float>(y);
+        const float py = g_at.y(y);
         for (int x = minx; x <= maxx; ++x) {
-            const float px = static_cast<float>(x);
+            const float px = g_at.x(x);
             const float e0 = (x1 - px) * (y2 - py) - (x2 - px) * (y1 - py);
             const float e1 = (x2 - px) * (y0 - py) - (x0 - px) * (y2 - py);
             const float e2 = (x0 - px) * (y1 - py) - (x1 - px) * (y0 - py);
+            if (g_at.n != 1) [[unlikely]] {  // a third of a pixel has no exact float: the edges in whole numbers, a 16n-th of a pixel
+                const auto whole = [](float c) { return static_cast<std::int64_t>(c * 16.0f) * g_at.n; };
+                const std::int64_t qx = (static_cast<std::int64_t>(x) * g_at.n + g_at.i) * 16, qy = (static_cast<std::int64_t>(y) * g_at.n + g_at.j) * 16;
+                const auto side = [&](float ax, float ay, float bx, float by) {
+                    const std::int64_t e = (whole(ax) - qx) * (whole(by) - qy) - (whole(bx) - qx) * (whole(ay) - qy);
+                    return e > 0 ? sg : e < 0 ? -sg : 0.0f;
+                };
+                if (!edge_in(side(x1, y1, x2, y2), (y1 - y2) * sg, (x2 - x1) * sg) || !edge_in(side(x2, y2, x0, y0), (y2 - y0) * sg, (x0 - x2) * sg) ||
+                    !edge_in(side(x0, y0, x1, y1), (y0 - y1) * sg, (x1 - x0) * sg))
+                    continue;
+                const float v0 = e0 * inv, v1 = e1 * inv;
+                plot(s, x, y, lerp3(a0, a1, a2, v0, v1, 1.0f - v0 - v1));
+                continue;
+            }
             if (!edge_in(e0 * sg, (y1 - y2) * sg, (x2 - x1) * sg) || !edge_in(e1 * sg, (y2 - y0) * sg, (x0 - x2) * sg) ||
                 !edge_in(e2 * sg, (y0 - y1) * sg, (x1 - x0) * sg))
                 continue;
@@ -528,18 +557,20 @@ void sprite(const Setup &s, const Vertex *v) {
     const float x1 = (static_cast<float>(q.x) - static_cast<float>(s.ofx)) / 16.0f, y1 = (static_cast<float>(q.y) - static_cast<float>(s.ofy)) / 16.0f;
     const Attr a = attr_of(s, p), b = attr_of(s, q);
     const float left = std::min(x0, x1), right = std::max(x0, x1), top = std::min(y0, y1), bottom = std::max(y0, y1);
-    const int minx = std::max(s.scax0, static_cast<int>(std::ceil(left)));
-    const int maxx = std::min(s.scax1, static_cast<int>(std::ceil(right)) - 1);
-    const int miny = std::max(s.scay0, static_cast<int>(std::ceil(top)));
-    const int maxy = std::min(s.scay1, static_cast<int>(std::ceil(bottom)) - 1);
+    const int minx = std::max(s.scax0, g_at.first_x(left));
+    const int maxx = std::min(s.scax1, g_at.first_x(right) - 1);
+    const int miny = std::max(s.scay0, g_at.first_y(top));
+    const int maxy = std::min(s.scay1, g_at.first_y(bottom) - 1);
     if (minx > maxx || miny > maxy) return;
     const float dx = x1 - x0, dy = y1 - y0;
     Attr at = b;
+    // 16 bits onto 16 bits, texel for pixel, no filter: a move of halves of pixels, which has one place in a pixel, whatever the size
+    const bool move = g_at.n != 1 && s.fpsm == 2 && s.tpsm == 2 && !s.mmag;
     for (int y = miny; y <= maxy; ++y) {
-        const float ty = dy != 0.0f ? (static_cast<float>(y) - y0) / dy : 0.0f;
+        const float ty = dy != 0.0f ? ((move ? static_cast<float>(y) : g_at.y(y)) - y0) / dy : 0.0f;
         at.t = a.t + (b.t - a.t) * ty;
         for (int x = minx; x <= maxx; ++x) {
-            const float tx = dx != 0.0f ? (static_cast<float>(x) - x0) / dx : 0.0f;
+            const float tx = dx != 0.0f ? ((move ? static_cast<float>(x) : g_at.x(x)) - x0) / dx : 0.0f;
             at.s = a.s + (b.s - a.s) * tx;
             at.q = s.fst ? 1.0f : b.q;
             plot(s, x, y, at);

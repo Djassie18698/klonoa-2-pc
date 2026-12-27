@@ -83,7 +83,6 @@ struct Options {
     bool stats = false;      // PS2_NATIVE_STATS=1: the counters every 600 frames and at the end
 } g_opt;
 
-int g_xskip = 0;  // experiments
 bool g_narrow_1x = true;
 std::map<std::array<u64, 2>, u64> g_read_what;  // PS2_NATIVE_STATS: what the game reads back, by buffer, format and size
 bool g_runs = true;  // PS2_NATIVE_RUNS=0: PACKED vertex runs go one quadword at a time (packed_triangles)
@@ -114,7 +113,6 @@ void read_options() {
     g_narrow_1x = flag("PS2_NATIVE_WAKE_1X", true);
     g_runs = flag("PS2_NATIVE_RUNS", true);
     g_opt.fast_down = flag("PS2_NATIVE_DOWNLOAD", true);
-    g_xskip = std::atoi(os::env("PS2_NATIVE_XSKIP").c_str());
     if (const std::string v = os::env("PS2_NATIVE_SW_PRIMS"); !v.empty()) g_opt.sw_prims = static_cast<u32>(std::atoi(v.c_str()));
 }
 
@@ -506,6 +504,14 @@ void name_adapter() {
 // A shader's code from the cache folder, or compiled and kept there; make() gives it to Direct3D. The file's name is made of everything the code
 // comes from. A file that is damaged is not taken: Direct3D checks the code's own sum. Runs on several threads at once.
 template <typename Make> bool shader_code(const char *entry, const char *profile, const D3D_SHADER_MACRO *macros, Make make) {
+    static const std::string sample = os::env("PS2_NATIVE_SAMPLE");  // "x,y", a test (native_shaders.hlsl, within)
+    static const std::string sample_x = sample.substr(0, sample.find(',')), sample_y = sample.substr(sample.find(',') + 1);
+    std::vector<D3D_SHADER_MACRO> with;
+    if (!sample.empty()) {
+        for (const D3D_SHADER_MACRO *m = macros; m && m->Name; ++m) with.push_back(*m);
+        with.push_back({"SAMPLE_X", sample_x.c_str()}), with.push_back({"SAMPLE_Y", sample_y.c_str()}), with.push_back({nullptr, nullptr});
+        macros = with.data();
+    }
     std::string file;
     std::vector<u8> code;
     HRESULT hr = E_FAIL;
@@ -673,13 +679,15 @@ void close_kinds() {
     g_kind_stop = false;
 }
 
+extern bool g_only_warp;
 bool open_device() {
     const D3D_FEATURE_LEVEL want[] = {D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0};
     D3D_FEATURE_LEVEL got{};
     UINT flags = 0;
     if (!os::env("PS2_NATIVE_DEBUG").empty()) flags |= D3D11_CREATE_DEVICE_DEBUG;
     IDXGIAdapter1 *chosen = choose_adapter();
-    const bool warp = !chosen && os::env("PS2_NATIVE_ADAPTER") == "warp";
+    if (g_only_warp) release(chosen);
+    const bool warp = !chosen && (g_only_warp || os::env("PS2_NATIVE_ADAPTER") == "warp");
     const HRESULT made = D3D11CreateDevice(chosen, chosen ? D3D_DRIVER_TYPE_UNKNOWN : warp ? D3D_DRIVER_TYPE_WARP : D3D_DRIVER_TYPE_HARDWARE, nullptr, flags, want, 2, D3D11_SDK_VERSION, &g_dev, &got, &g_ctx);
     release(chosen);
     if (FAILED(made)) {
@@ -1002,13 +1010,6 @@ u64 rows_touching(const Target &t, u32 a, u32 b) {
     const s32 r0 = a <= base ? 0 : static_cast<s32>((a - base) / rb), r1 = static_cast<s32>((b - 1 - base) / rb);
     return row_mask(r0, r1) & row_mask(0, static_cast<s32>(t.rows()) - 1);
 }
-// the rows of t that lie wholly in [a, b)
-u64 rows_within(const Target &t, u32 a, u32 b) {
-    const u32 base = t.base(), rb = t.row_bytes();
-    if (b <= base) return 0;
-    const s32 r0 = a <= base ? 0 : static_cast<s32>((a - base + rb - 1) / rb), r1 = static_cast<s32>((b - base) / rb) - 1;
-    return row_mask(r0, r1) & row_mask(0, static_cast<s32>(t.rows()) - 1);
-}
 void rows_span(u64 rows, s32 &r0, s32 &r1) {
     r0 = static_cast<s32>(__builtin_ctzll(rows));
     r1 = 63 - static_cast<s32>(__builtin_clzll(rows));
@@ -1090,8 +1091,6 @@ void put_pixels(Target &t, u32 x0, u32 y0, u32 x1, u32 y1, const u32 *pixels, u3
 void flush_rows(Target &t, u64 rows) {
     rows &= t.dirty;
     if (!rows) return;
-    static const int noback = std::atoi(os::env("PS2_NATIVE_XNOBACK").c_str());  // experiment
-    if (noback) { t.dirty &= ~rows; return; }
     u64 whole = 0;  // rows with pages that are still this buffer's
     for (s32 r = 0; r < 64; ++r)
         if (((rows >> r) & 1) && (t.gone[r] & page_mask(t.bw)) != page_mask(t.bw)) whole |= 1ull << r;
@@ -2449,10 +2448,11 @@ void flush_group() {
     g_ctx->OMSetDepthStencilState(g_ds_off, 0);
     g_ctx->Draw(count, g.first);
     g_n.draws++;
-    static const double xpx = os::env("PS2_NATIVE_XPX").empty() ? 150000.0 : std::atof(os::env("PS2_NATIVE_XPX").c_str());
+    // The card gets its work as it comes and not all at the end: PS2_NATIVE_SEND pixels (a vertex counts as 20) at a time, 0: when the driver likes
+    static const double portion = os::env("PS2_NATIVE_SEND").empty() ? 150000.0 : std::atof(os::env("PS2_NATIVE_SEND").c_str());
     static double since = 0;
     since += g_group_area + count * 20.0;
-    const bool send = xpx > 0 && since >= xpx;
+    const bool send = portion > 0 && since >= portion;
     if (send) since = 0;
     if (way == kWayCollect) {
         // and now each pixel's list, where there can be one
@@ -2563,7 +2563,6 @@ void add_to_group(const Context &c, u32 attr, Target *tc, Target *tz, const TexU
         g_group_colour = g_group_depth = nullptr;
     }
     kind_join(g_group_kind, kind), g_group_large |= large, g_group_area += area;
-    static const u32 xgroup = os::env("PS2_NATIVE_XGROUP").empty() ? 0xFFFFFFFu : static_cast<u32>(std::atoi(os::env("PS2_NATIVE_XGROUP").c_str()));
     if (cu) g.colour = cu, g_group_colour = tc;
     if (zu) g.depth = zu, g_group_depth = tz;
     if (from) g.tex = from;
@@ -2602,7 +2601,6 @@ void add_to_group(const Context &c, u32 attr, Target *tc, Target *tz, const TexU
     q.c[2] = static_cast<u32>(R.dimx), q.c[3] = static_cast<u32>(R.dimx >> 32);
     g_batch_map[g_batch_at++] = q;
     g_n.batches++, g_n.prims += g_bprims;
-    if (g.count >= xgroup * 3ull) flush_group();
 }
 
 // Whether the batch's sprites lie side by side over the whole width; y0 to y1 become the lines that all of them reach.
@@ -2623,21 +2621,6 @@ bool strips_cover(s32 width, s32 &y0, s32 &y1) {
 }
 
 void draw_batch() {
-    if (g_xskip == 2) return;
-    {
-        // experiment: PS2_NATIVE_XRANGE=a:b leaves out batches a to b (counted from the start), and says what each was with a third number
-        static long lo = -1, hi = -1, say = 0, n = 0;
-        if (lo == -1) lo = -2, std::sscanf(os::env("PS2_NATIVE_XRANGE").c_str(), "%ld:%ld:%ld", &lo, &hi, &say);
-        ++n;
-        if (lo >= 0 && n >= lo && n <= hi) {
-            if (say) {
-                const Context &c = R.ctx[(eff_prim() >> 9) & 1u];
-                std::fprintf(stderr, "[native] batch %ld: prim %X frame %llX zbuf %llX test %llX alpha %llX tex0 %llX, %u vertices\n", n, eff_prim(), static_cast<unsigned long long>(c.frame), static_cast<unsigned long long>(c.zbuf),
-                             static_cast<unsigned long long>(c.test), static_cast<unsigned long long>(c.alpha), static_cast<unsigned long long>(c.tex0), static_cast<unsigned>(g_bv.size()));
-            }
-            return;
-        }
-    }
     finish_bounds();
     const u32 attr = eff_prim();
     const Context &c = R.ctx[(attr >> 9) & 1u];
@@ -2671,8 +2654,10 @@ void draw_batch() {
     const s32 scx0 = static_cast<s32>(c.scissor & 0x7FFu), scx1 = static_cast<s32>((c.scissor >> 16) & 0x7FFu) + 1;
     const s32 scy0 = static_cast<s32>((c.scissor >> 32) & 0x7FFu), scy1 = static_cast<s32>((c.scissor >> 48) & 0x7FFu) + 1;
     const s32 tex_w = static_cast<s32>(bwp(fbw) * 64);
-    const s32 x0 = std::max({static_cast<s32>(std::ceil(std::max(g_bx0, -4096.0f))), scx0, 0}), x1 = std::min({static_cast<s32>(std::ceil(std::min(g_bx1, 8192.0f))), scx1, tex_w});
-    const s32 y0 = std::max({static_cast<s32>(std::ceil(std::max(g_by0, -4096.0f))), scy0, 0}), y1 = std::min({static_cast<s32>(std::ceil(std::min(g_by1, 8192.0f))), scy1, static_cast<s32>(kMaxSide)});
+    // (at a larger scale what lies between two GS pixels has pixels of the card too)
+    const auto from_line = [](float low) { return static_cast<s32>(g_s > 1 ? std::floor(std::max(low, -4096.0f)) : std::ceil(std::max(low, -4096.0f))); };
+    const s32 x0 = std::max({from_line(g_bx0), scx0, 0}), x1 = std::min({static_cast<s32>(std::ceil(std::min(g_bx1, 8192.0f))), scx1, tex_w});
+    const s32 y0 = std::max({from_line(g_by0), scy0, 0}), y1 = std::min({static_cast<s32>(std::ceil(std::min(g_by1, 8192.0f))), scy1, static_cast<s32>(kMaxSide)});
     if (x0 >= x1 || y0 >= y1) return;
     if (framekind == 2 && fpsm == PSMCT16 && tme && wfb && !abe && !wz && ztst == 1 && (at_always || at_never) && try_shuffle(c)) return;
 
@@ -2748,7 +2733,7 @@ void draw_batch() {
             const bool tcc = (c.tex0 >> 34) & 1u;
             bound = !tme || !tcc ? av : tfx == 0 ? std::min(255u, (at * av) >> 7) : tfx == 2 ? std::min(255u, at + av) : at;
         }
-        if (limited && bound > 128 && g_xskip != 3) {
+        if (limited && bound > 128) {
             if (g_bprims <= g_opt.sw_prims && (fbw <= 4 || g_opt.exact_small)) need_dst = true;
             else over = true, g_n.over_batches++;
         }
@@ -2768,8 +2753,8 @@ void draw_batch() {
 
     // rows, and the ones a sprite writes whole, or several side by side (the game copies pictures in strips)
     u64 cover_c = 0, cover_z = 0;
-    s32 whole_y0 = y0, whole_y1 = y1;
-    if (g_bsprite && x0 <= 0 && x1 >= tex_w && (g_bprims == 1 || strips_cover(tex_w, whole_y0, whole_y1)) && static_cast<u32>(R.scanmsk & 3u) < 2 && ztst == 1 && !date) {
+    s32 whole_y0 = std::max(y0, static_cast<s32>(std::ceil(std::max(g_by0, -4096.0f)))), whole_y1 = y1;
+    if (g_bsprite && g_bx0 <= 0.0f && scx0 == 0 && x1 >= tex_w && (g_bprims == 1 || strips_cover(tex_w, whole_y0, whole_y1)) && static_cast<u32>(R.scanmsk & 3u) < 2 && ztst == 1 && !date) {
         if (tc && framekind != 1 && mask == 0 && !need_dst && (!abe || !blending || (ba != 1 && bb != 1 && bd != 1 && bc != 1)) && (at_always || afail == 1)) {
             const s32 rh = static_cast<s32>(tc->row_height());
             cover_c = row_mask((whole_y0 + rh - 1) / rh, whole_y1 / rh - 1);
@@ -3039,8 +3024,6 @@ void flush_batch() {
     Timed timed(kTimeBatch);
     g_seen_prims += g_bprims, g_seen_batches++;
     draw_batch();
-    static const int every = std::atoi(os::env("PS2_NATIVE_XFLUSH").c_str());
-    if (every > 0 && g_seen_batches % static_cast<u64>(every) == 0) g_ctx->Flush();
     reset_batch();
 }
 
@@ -3054,7 +3037,6 @@ void add_vertex(float x, float y, u32 z, float s, float t, float q, u32 rgba, u8
 }
 
 void draw_prim() {
-    if (g_xskip == 1) return;
     const u32 attr = eff_prim(), prim = attr & 7u;
     const Context &c = R.ctx[(attr >> 9) & 1u];
     // what only changes with PRIM, TEX0 and XYOFFSET, kept from one primitive to the next
@@ -3368,7 +3350,7 @@ void write_packed(u32 reg, const u64 d[2]) {
 // the race comes this way (VU1's strips), about 175,000 a frame. False when the run is not of that kind: the caller goes one by one.
 bool packed_triangles(const u8 *data, u32 n, bool xyzf) {
     const u32 attr = eff_prim(), prim = attr & 7u;
-    if (prim < 3 || prim > 5 || n < 3 || g_qn > 2 || g_xskip == 1 || !g_runs) return false;
+    if (prim < 3 || prim > 5 || n < 3 || g_qn > 2 || !g_runs) return false;
     const Context &c = R.ctx[(attr >> 9) & 1u];
     const float ofx = static_cast<float>(c.xyoffset & 0xFFFFu), ofy = static_cast<float>((c.xyoffset >> 32) & 0xFFFFu);
     const float tw = static_cast<float>(1u << std::min<u32>(static_cast<u32>(c.tex0 >> 26) & 0xFu, 10u)), th = static_cast<float>(1u << std::min<u32>(static_cast<u32>(c.tex0 >> 30) & 0xFu, 10u));
@@ -3704,8 +3686,7 @@ void present() {
                 const float ku = (ouv[2] - ouv[0]) / static_cast<float>(o.w), kv = (ouv[3] - ouv[1]) / static_cast<float>(o.h);
                 const QuadConst oc{{-sx + x0 * fx, sy - y0 * fy, -sx + x1 * fx, sy - y1 * fy},
                                    {ouv[0] + (x0 - static_cast<float>(o.x)) * ku, ouv[1] + (y0 - static_cast<float>(o.y)) * kv, ouv[0] + (x1 - static_cast<float>(o.x)) * ku, ouv[1] + (y1 - static_cast<float>(o.y)) * kv}};
-                static ID3D11BlendState *mix = nullptr;
-                if (!mix) mix = make_blend(true, D3D11_BLEND_BLEND_FACTOR, D3D11_BLEND_INV_BLEND_FACTOR, D3D11_BLEND_OP_ADD, 7);
+                ID3D11BlendState *const mix = blend_state(true, D3D11_BLEND_BLEND_FACTOR, D3D11_BLEND_INV_BLEND_FACTOR, D3D11_BLEND_OP_ADD, 7);
                 if (x0 < x1 && y0 < y1) quad_pass(g_back, nullptr, g_win_w, g_win_h, g_ps_show, over, oc, mix, g_ds_off, nullptr, nullptr, static_cast<float>(o.alpha) / 255.0f);
             }
         }
@@ -3729,16 +3710,16 @@ void present() {
 // PS2_NATIVE_STATS: how long the card works on a frame, by its own clock (from the first call after a vertical blank to the next blank).
 double g_card_ms = 0.0;
 u64 g_card_frames = 0;
+struct ClockSet {
+    ID3D11Query *whole = nullptr, *from = nullptr, *to = nullptr;
+    bool used = false;
+} g_clock[8];
 void card_clock() {
-    struct Set {
-        ID3D11Query *whole = nullptr, *from = nullptr, *to = nullptr;
-        bool used = false;
-    };
-    static Set sets[8];
+    ClockSet (&sets)[8] = g_clock;
     static u32 at = 0;
-    Set &now = sets[at % 8];
+    ClockSet &now = sets[at % 8];
     if (now.used) g_ctx->End(now.to), g_ctx->End(now.whole);
-    Set &next = sets[++at % 8];
+    ClockSet &next = sets[++at % 8];
     if (next.used) {
         D3D11_QUERY_DATA_TIMESTAMP_DISJOINT d{};
         u64 a = 0, b = 0;
@@ -3824,25 +3805,84 @@ struct Busy {
     }
 };
 
+// Everything that belongs to the device, and the device. What only the card has is gone after it (b_save brings it to memory first).
+void close_device() {
+    close_kinds();
+    if (g_ctx && g_vb_map) g_ctx->Unmap(g_vb, 0);
+    if (g_ctx && g_batch_map) g_ctx->Unmap(g_batch_buf, 0);
+    g_vb_map = nullptr, g_batch_map = nullptr, g_vb_at = 0, g_batch_at = 0;
+    g_group = Group{}, g_group_colour = g_group_depth = nullptr;
+    reset_batch();
+    drop_targets();
+    drop_textures();
+    g_dl = Download{};
+    if (g_ctx) g_ctx->ClearState();
+    const auto all = [](auto &...one) { (release(one), ...); };
+    all(g_back, g_swap, g_vs, g_vs_quad, g_vs_whole, g_ps_down, g_ps_up, g_ps_point_down, g_ps_number_as_colour, g_ps_pages, g_ps_measure, g_ps, g_ps_shuffle, g_ps_depth_as_colour, g_ps_depth_out, g_ps_depth_in, g_ps_show, g_ps_overlay);
+    for (ID3D11PixelShader *&ps : g_ps_ways) release(ps);
+    all(g_vb_srv, g_vb, g_cb_vs, g_cb_ps, g_cb_quad, g_rs, g_rs_plain, g_linear, g_blend_off, g_blend_none, g_blend_over, g_ds_off, g_ds_always, g_batch_srv, g_batch_buf, g_heap_srv, g_heap, g_entries, g_heads);
+    all(g_stage_rgba, g_stage_u32, g_zscratch_rtv, g_zscratch_srv, g_zscratch, g_one_rtv, g_one_srv, g_one, g_stage_big, g_dstcopy_srv, g_selfcopy_srv, g_dstcopy, g_selfcopy, g_lut_srv, g_lut_tex, g_pic_srv, g_pic_tex, g_overlay_srv, g_overlay_tex);
+    g_heads_w = g_heads_h = g_stage_big_w = g_stage_big_h = 0;
+    for (auto &b : g_blends) release(b.second);
+    g_blends.clear();
+    for (auto &row : g_ds_states)
+        for (ID3D11DepthStencilState *&d : row) release(d);
+    for (ClockSet &c : g_clock) all(c.whole, c.from, c.to), c.used = false;
+    if (g_ctx) g_ctx->Flush();  // the window's old swap chain goes now: it takes only one
+    all(g_ctx, g_dev);
+}
+
+// The table for a depth page as colour: for each pixel of a 32-bit colour page, the pixel of a 32-bit depth page that lies at the same bytes
+void make_page_table() {
+    std::vector<u8> where(8192 / 4 * 2), lut(64 * 32 * 2);
+    for (u32 y = 0; y < 32; ++y)
+        for (u32 x = 0; x < 64; ++x) where[g_off[kZ32][y * 64 + x] / 4 * 2] = static_cast<u8>(x), where[g_off[kZ32][y * 64 + x] / 4 * 2 + 1] = static_cast<u8>(y);
+    for (u32 y = 0; y < 32; ++y)
+        for (u32 x = 0; x < 64; ++x) lut[(y * 64 + x) * 2] = where[g_off[kC32][y * 64 + x] / 4 * 2], lut[(y * 64 + x) * 2 + 1] = where[g_off[kC32][y * 64 + x] / 4 * 2 + 1];
+    D3D11_TEXTURE2D_DESC d{};
+    d.Width = 64, d.Height = 32, d.MipLevels = 1, d.ArraySize = 1, d.Format = DXGI_FORMAT_R8G8_UINT, d.SampleDesc.Count = 1, d.Usage = D3D11_USAGE_IMMUTABLE, d.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+    const D3D11_SUBRESOURCE_DATA init{lut.data(), 128, 0};
+    if (SUCCEEDED(g_dev->CreateTexture2D(&d, &init, &g_lut_tex))) g_dev->CreateShaderResourceView(g_lut_tex, nullptr, &g_lut_srv);
+}
+
+// The device is lost (its driver was changed or crashed, the card was taken away): a new one, on which the buffers are made again from
+// graphics memory. What only the card had is lost; the game draws nearly all of it anew in its next frame. When no card answers, the
+// runner's own renderer takes over, and until it does Windows' software device stands in, so that nothing here is without one.
+void (*g_tell_lost)(const char *why, void (*stays)(const char *why)) = nullptr;
+bool g_only_warp = false;
+void recover(HRESULT why, bool no_card = false) {
+    std::fprintf(stderr, "[native] the graphics device is lost (%08lX)\n", static_cast<unsigned long>(why));
+    bool made = false;
+    for (int tries = 0; tries < 20 && !made && !no_card; ++tries) {
+        close_device();
+        if (tries) Sleep(250);  // a driver that starts again takes a moment
+        made = open_device();
+    }
+    if (!made) {
+        close_device();
+        g_only_warp = true;
+        made = open_device();
+        g_only_warp = false;
+        if (g_tell_lost) g_tell_lost("no graphics device answers", [](const char *text) { std::fprintf(stderr, "[native] %s\n", text); });
+    }
+    if (!made) {
+        std::fprintf(stderr, "[native] and there is no other\n");
+        close_device();
+        std::abort();
+    }
+    make_page_table();
+    reset_batch();
+    std::fprintf(stderr, "[native] a new device draws on\n");
+}
+
 bool b_open(const BackendOptions &options) {
     read_options();
     g_s = std::clamp<u32>(static_cast<u32>(options.scale + 0.5f), 1u, kMaxScale);
     QueryPerformanceFrequency(&g_freq);
     build_tables();
-    g_cache = options.cache_folder;
+    g_cache = options.cache_folder, g_tell_lost = options.lost;
     if (!open_device()) return false;
-    {
-        // for each pixel of a 32-bit colour page, the pixel of a 32-bit depth page that lies at the same bytes
-        std::vector<u8> where(8192 / 4 * 2), lut(64 * 32 * 2);
-        for (u32 y = 0; y < 32; ++y)
-            for (u32 x = 0; x < 64; ++x) where[g_off[kZ32][y * 64 + x] / 4 * 2] = static_cast<u8>(x), where[g_off[kZ32][y * 64 + x] / 4 * 2 + 1] = static_cast<u8>(y);
-        for (u32 y = 0; y < 32; ++y)
-            for (u32 x = 0; x < 64; ++x) lut[(y * 64 + x) * 2] = where[g_off[kC32][y * 64 + x] / 4 * 2], lut[(y * 64 + x) * 2 + 1] = where[g_off[kC32][y * 64 + x] / 4 * 2 + 1];
-        D3D11_TEXTURE2D_DESC d{};
-        d.Width = 64, d.Height = 32, d.MipLevels = 1, d.ArraySize = 1, d.Format = DXGI_FORMAT_R8G8_UINT, d.SampleDesc.Count = 1, d.Usage = D3D11_USAGE_IMMUTABLE, d.BindFlags = D3D11_BIND_SHADER_RESOURCE;
-        const D3D11_SUBRESOURCE_DATA init{lut.data(), 128, 0};
-        if (SUCCEEDED(g_dev->CreateTexture2D(&d, &init, &g_lut_tex))) g_dev->CreateShaderResourceView(g_lut_tex, nullptr, &g_lut_srv);
-    }
+    make_page_table();
     reset_batch();
     std::fprintf(stderr, "[native] Splashdown's Direct3D 11 renderer, %ux%s\n", g_s, g_swap ? ", in the window" : "");
     return true;
@@ -3878,15 +3918,19 @@ void b_reset(bool power_on) {
 
 void b_vsync(const PrivRegs &regs) {
     Busy busy(2);
+    if (const HRESULT why = g_dev->GetDeviceRemovedReason(); FAILED(why)) recover(why);
+    // a test: PS2_NATIVE_LOSE=n acts as if the device were lost at frame n; "n,all": and no card answered
+    static const std::string lose = os::env("PS2_NATIVE_LOSE");
+    if (!lose.empty() && g_frame == static_cast<u64>(std::atoll(lose.c_str()))) recover(S_OK, lose.find("all") != std::string::npos);
     flush_batch();
     flush_group();
     g_regs = regs, g_have_regs = true;
     present();
-    if (g_opt.stats) card_clock();
+    if (g_opt.stats && g_dev) card_clock();
     g_ctx->Flush();  // the card starts on the frame now, not at the next read back
     static const bool xsync = !os::env("PS2_NATIVE_XSYNC").empty();  // measurement: how long the card still needs for the frame
     if (xsync) {
-        static ID3D11Query *q = nullptr;
+        static ID3D11Query *q = nullptr;  // (a measurement: it does not survive a new device)
         if (!q) {
             const D3D11_QUERY_DESC d{D3D11_QUERY_EVENT, 0};
             g_dev->CreateQuery(&d, &q);
@@ -3945,7 +3989,8 @@ void b_resize_window(u32 width, u32 height) {
     ID3D11RenderTargetView *none = nullptr;
     g_ctx->OMSetRenderTargets(1, &none, nullptr);
     release(g_back);
-    g_swap->ResizeBuffers(0, width, height, DXGI_FORMAT_UNKNOWN, 0);
+    const HRESULT hr = g_swap->ResizeBuffers(0, width, height, DXGI_FORMAT_UNKNOWN, 0);
+    if (FAILED(hr)) std::fprintf(stderr, "[native] the window's buffers did not take %ux%u: %08lX\n", width, height, static_cast<unsigned long>(hr));  // (a lost device: b_vsync)
     g_win_w = width, g_win_h = height;
     make_back();
 }
@@ -4117,13 +4162,9 @@ BackendStats b_stats() {
 double b_busy_ms() { return g_busy_ms; }
 
 void b_close() {
-    close_kinds();
     if (!g_dev) return;
     if (g_opt.stats) print_stats("end,");
-    drop_targets();
-    drop_textures();
-    if (g_ctx) g_ctx->ClearState();
-    release(g_back), release(g_swap);
+    close_device();
 }
 
 const Backend kBackend = {

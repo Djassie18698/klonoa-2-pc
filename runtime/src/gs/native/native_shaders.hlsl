@@ -172,6 +172,18 @@ VSOut vs_main(uint id : SV_VertexID) {
 Texture2D<float4> Tex : register(t0);
 Texture2D<float4> Dst : register(t1);
 
+// Which of a block's pixels stands for the GS pixel where one is wanted
+// SAMPLE_X, SAMPLE_Y (PS2_NATIVE_SAMPLE, a test): each of a block's pixels is a picture of its own, drawn at its own place in the GS pixel, and
+// goes by the exact rules of 1x; raster.cpp makes the same pictures with PS2_GS_SAMPLE.
+int2 within(int sc) {
+#ifdef SAMPLE_X
+    return int2(SAMPLE_X, SAMPLE_Y);
+#else
+    return int2(sc / 2, sc / 2);
+#endif
+}
+static int2 g_sub = int2(0, 0);
+
 // What the card would interpolate, worked out as raster.cpp does it (triangle, sprite, lerp3), operation by operation in 32-bit floats:
 // the same numbers on every maker's card, and the software renderer's.
 struct Attr {
@@ -193,6 +205,14 @@ precise float2 div_exact(float2 a, float b) {
     precise float2 left = (a - p) - e;
     precise float2 o = q + left / b;
     return o;
+}
+// the place of a pixel of the card in GS pixels
+float2 on_gs(int2 ip) {
+#ifdef SAMPLE_X
+    return div_exact(float2(ip), float(f_scale));  // (a third of a pixel to the last bit, as raster.cpp has it)
+#else
+    return f_scale > 1 ? float2(ip) / float(f_scale) : float2(ip);
+#endif
 }
 // how much of each corner a pixel has
 float3 weights(VSOut i, float2 p) {
@@ -359,8 +379,13 @@ uint buffer_texel(int2 p) {  // of a buffer the game drew
 
 // The texels in columns x.x, x.y and rows y.x, y.y: (x.x, y.x), (x.y, y.x), (x.x, y.y), (x.y, y.y); only the first where !four.
 uint4 texels(int2 x, int2 y, int level, bool four) {
+#ifdef SAMPLE_X
+    x = wrap_pair(x, max(f_tw - level, 0), f_wms, f_region.x >> level, f_region.y >> level, 1) * f_texscale + (f_texscale > 1 ? g_sub.x : 0);
+    y = wrap_pair(y, max(f_th - level, 0), f_wmt, f_region.z >> level, f_region.w >> level, 1) * f_texscale + (f_texscale > 1 ? g_sub.y : 0);
+#else
     x = wrap_pair(x, max(f_tw - level, 0), f_wms, f_region.x >> level, f_region.y >> level, f_texscale);
     y = wrap_pair(y, max(f_th - level, 0), f_wmt, f_region.z >> level, f_region.w >> level, f_texscale);
+#endif
     uint4 t = uint4(0, 0, 0, 0);
 #ifdef ORDERED
     [branch] if (f_texkind == 0) {
@@ -392,7 +417,11 @@ uint4 texels(int2 x, int2 y, int level, bool four) {
 static float2 g_uv0 = float2(0, 0), g_duv = float2(0, 0);
 static bool g_fine = false;
 uint2 sample_level(float2 uv, int level, bool lin) {
+#ifdef SAMPLE_X
+    float ts = 1.0;
+#else
     float ts = float(f_texscale);
+#endif
     float lv = 1.0 / float(1 << level);
     int2 p0, g = int2(0, 0);
     if (lin) {
@@ -403,7 +432,7 @@ uint2 sample_level(float2 uv, int level, bool lin) {
         g = int2((uv - float2(p0)) * 16.0);
     } else if (!g_fine) {
         // (exactly the software renderer's numbers, so nothing is added against rounding: a coordinate may be a hair below a whole one)
-        p0 = int2(floor(uv * lv)) * f_texscale + f_texscale / 2;  // of a larger buffer: the middle of the texel's block
+        p0 = int2(floor(uv * lv)) * int(ts) + int(ts) / 2;  // of a larger buffer: the middle of the texel's block
     } else {
         // Nearest at a larger scale. Where the texture goes texel for pixel, every pixel of the block takes the texel the GS takes for
         // the block (of a buffer: its own pixel of that texel's block), whichever part of a texel the game aims at. Elsewhere the
@@ -491,7 +520,11 @@ void place(VSOut i, float2 at_px, float3 w, out Attr at, out float2 uv, out floa
         float2 dx = ddx(uv), dy = ddy(uv);
         g_duv = dx + dy;
         g_uv0 = uv - dx * float(k.x) - dy * float(k.y);
+#ifdef SAMPLE_X
+        g_sub = k;
+#else
         g_fine = true;
+#endif
     }
 }
 int4 shade(Attr at, float2 uv, float q, out bool passed) {
@@ -564,6 +597,9 @@ uint blend_exact(int4 c, uint4 drawu, int2 gp, uint m, out bool refused) {
             if (flag(32)) rgb = clamp(rgb + dither_of(gp), 0, 255);
             rgb &= 0xF8;
         }
+#ifdef SAMPLE_X
+        rgb &= 0xF8;
+#endif
         oa &= 128;
     }
     uint src = uint(rgb.r) | (uint(rgb.g) << 8) | (uint(rgb.b) << 16) | (uint(oa) << 24);
@@ -590,7 +626,7 @@ RasterizerOrderedTexture2D<uint> RovZ : register(u1);
 // Where the primitive touches the pixel, and how deep
 void piece_place(VSOut i, out Attr at, out float2 uv, out float q, out int2 gp, out uint z) {
     int2 ip = int2(i.pos.xy);
-    float2 at_px = f_scale > 1 ? float2(ip) / float(f_scale) : float2(ip);
+    float2 at_px = on_gs(ip);
     float3 w = f_rect != 0 || (K_ZFLAT && K_CFLAT && !flag(5)) ? float3(1, 0, 0) : weights(i, at_px);
     z = 0;
     if (f_ztst >= 2 || f_zwrite != 0) z = min(depth_at(i, w), f_zformat == 1 ? 0xFFFFFFu : f_zformat == 2 ? 0xFFFFu : 0xFFFFFFFFu);
@@ -660,42 +696,45 @@ void ps_resolve(float4 pos : SV_Position) {
     uint at = Heads[ip];
     if (at == 0) discard;
     Heads[ip] = 0;
-    // sorted by the primitive; most lists come nearly in order, the last one first
+    // In the order of the primitives, 48 at a time: the lowest numbers not yet done, sorted with the highest first. Most lists are short, and
+    // come nearly in that order.
     const uint kMost = 48;
     uint2 list[48];
-    uint n = 0, first = at, seen = 0;
-    [loop] while (at != 0 && n < kMost) {
-        uint2 e = Entries[at - 1].xy;
-        uint k = n;
-        [loop] while (k > 0 && list[k - 1].x < e.y) {
-            list[k] = list[k - 1];
-            --k;
-        }
-        list[k] = uint2(e.y, at - 1);
-        ++n;
-        at = e.x & 0x7FFFFFFF;
-    }
-    bool longer = at != 0;
+    uint n = 0, seen = 0;  // seen: below this number everything is done
+    bool more = true;
     uint colour = Rov[ip], depth = RovZ[ip], batch = 0xFFFFFFFFu;
     uint before = colour, before_z = depth;
     int2 gp = ip;
     [loop] for (;;) {
-        uint entry;
-        if (!longer) {
-            if (n == 0) break;
-            entry = list[--n].y;
-        } else {
-            // more than the array holds: the lowest above the last one is looked for each time. (seen: the last one's key + 1)
-            uint low = 0xFFFFFFFFu;
-            entry = 0;
-            [loop] for (uint walk = first; walk != 0;) {
+        if (n == 0) {
+            if (!more) break;
+            [loop] for (uint walk = at; walk != 0;) {
                 uint2 e = Entries[walk - 1].xy;
-                if (e.y >= seen && e.y < low) low = e.y, entry = walk - 1;
+                if (e.y >= seen) {
+                    uint k;
+                    if (n < kMost) {
+                        k = n++;
+                        [loop] while (k > 0 && list[k - 1].x < e.y) {
+                            list[k] = list[k - 1];
+                            --k;
+                        }
+                        list[k] = uint2(e.y, walk - 1);
+                    } else if (e.y < list[0].x) {  // the highest goes out
+                        k = 0;
+                        [loop] while (k + 1 < kMost && list[k + 1].x > e.y) {
+                            list[k] = list[k + 1];
+                            ++k;
+                        }
+                        list[k] = uint2(e.y, walk - 1);
+                    }
+                }
                 walk = e.x & 0x7FFFFFFF;
             }
-            if (low == 0xFFFFFFFFu) break;
-            seen = low + 1;
+            if (n == 0) break;
+            more = n == kMost;
+            seen = list[0].x + 1;
         }
+        uint entry = list[--n].y;
         uint4 e = Entries[entry];
         if ((e.y & 0x3FFF) != batch) {
             batch = e.y & 0x3FFF;
@@ -726,7 +765,7 @@ PSOut ps_main(VSOut i) {
     int2 ip = int2(i.pos.xy);
     int2 gp;
     bool passed;
-    float2 at_px = f_scale > 1 ? float2(ip) / float(f_scale) : float2(ip);
+    float2 at_px = on_gs(ip);
     float3 w = f_rect != 0 ? float3(1, 0, 0) : weights(i, at_px);
 #ifndef CARDS_DEPTH  // set for AMD's cards: their driver (32.0.13018) loses the depth of some draws, all of it, when the shader puts one out
     float depth = float(min(depth_at(i, w), uint(f_zmax))) / 4294967296.0;
@@ -766,6 +805,9 @@ PSOut ps_main(VSOut i) {
             if (flag(32)) rgb = clamp(rgb + dither_of(gp), 0, 255);
             rgb &= 0xF8;
         }
+#ifdef SAMPLE_X
+        rgb &= 0xF8;
+#endif
         oa &= 128;
     }
     o.c0 = float4(float3(rgb), float(oa)) / 255.0;
@@ -832,21 +874,21 @@ Texture2D<uint2> Lut : register(t1);
 // q_uv.x: the card's pixels to a GS pixel in the depth target; the output is one to one
 uint ps_depth_out(QuadOut i) : SV_Target0 {
     int sc = max(int(q_uv.x), 1);
-    float d = DepthTex.Load(int3(int2(i.pos.xy) * sc + sc / 2, 0));
+    float d = DepthTex.Load(int3(int2(i.pos.xy) * sc + within(sc), 0));
     return uint(min(d * 4294967296.0, 4294967040.0));
 }
 
 // The same for a depth buffer of the ordered path, which is a 32-bit whole number in a colour buffer's format.
 float4 ps_point_down(QuadOut i) : SV_Target0 {
     int sc = max(int(q_uv.x), 1);
-    return Tex.Load(int3(int2(i.pos.xy) * sc + sc / 2, 0));
+    return Tex.Load(int3(int2(i.pos.xy) * sc + within(sc), 0));
 }
 float4 ps_number_as_colour(QuadOut i) : SV_Target0 {  // ps_depth_as_colour for it
     int sc = max(int(q_uv.z), 1), from = max(int(q_uv.w), 1);
     int2 cp = int2(i.pos.xy);
     int2 p = cp / sc;
     uint2 at = Lut.Load(int3(p.x & 63, p.y & 31, 0));
-    int2 sub = from == sc ? cp - p * sc : int2(from / 2, from / 2);
+    int2 sub = from == sc ? cp - p * sc : within(from);
     return Tex.Load(int3((int2(q_uv.xy) + int2(at)) * from + sub, 0));
 }
 
@@ -892,7 +934,7 @@ float4 ps_pages(QuadOut i) : SV_Target0 {
     uint n = uint(p.y / high * here + p.x / 64 + int(q_uv.x)), wide = uint(there);
     int2 at = int2(p.x & 63, p.y & (high - 1));
     if (q_uv.w == 1.0) at = int2(Lut.Load(int3(at, 0)));
-    int2 sub = from == sc ? cp - p * sc : int2(from / 2, from / 2);
+    int2 sub = from == sc ? cp - p * sc : within(from);
     return Tex.Load(int3((int2(int(n % wide) * 64, int(n / wide) * high) + at) * from + sub, 0));
 }
 float4 ps_depth_as_colour(QuadOut i) : SV_Target0 {
@@ -900,7 +942,7 @@ float4 ps_depth_as_colour(QuadOut i) : SV_Target0 {
     int2 cp = int2(i.pos.xy);
     int2 p = cp / sc;
     uint2 at = Lut.Load(int3(p.x & 63, p.y & 31, 0));
-    int2 sub = from == sc ? cp - p * sc : int2(from / 2, from / 2);
+    int2 sub = from == sc ? cp - p * sc : within(from);
     uint z = uint(min(DepthTex.Load(int3((int2(q_uv.xy) + int2(at)) * from + sub, 0)) * 4294967296.0, 4294967040.0));
     return float4(float(z & 255), float((z >> 8) & 255), float((z >> 16) & 255), float(z >> 24)) / 255.0;
 }
@@ -910,7 +952,11 @@ float4 ps_depth_as_colour(QuadOut i) : SV_Target0 {
 float4 ps_down(QuadOut i) : SV_Target0 {
     float2 size;
     Tex.GetDimensions(size.x, size.y);
+#ifdef SAMPLE_X
+    return ps_point_down(i);
+#else
     return Tex.SampleLevel(LinearSampler, i.pos.xy * q_uv.x / size, 0);
+#endif
 }
 
 // One-to-one pixels (from graphics memory) into a buffer at a larger scale: each into its whole block. uv: in those pixels.
