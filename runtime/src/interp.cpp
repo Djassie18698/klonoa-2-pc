@@ -105,6 +105,14 @@ bool condition(Cpu &c, const Insn &i) {
 
 // ---------------------------------------------------------------------------------------------------------------- plain instructions
 
+// A CFC2 of the clip register directly behind a VCLIP reads what was there before it (codegen.cpp, clip_read_first): the VCLIP leaves
+// that here, for that one instruction.
+struct ClipBefore {
+    std::uint32_t read_at = 1u;  // the address of the CFC2; 1: none
+    std::uint32_t value = 0;
+};
+thread_local ClipBefore g_clip_before;
+
 // Executes one instruction that does not change the flow of control, the way codegen.cpp's simple() writes it. False when the game was
 // stopped (an instruction the translator does not do either).
 template <recomp::Op OpCode = Count> bool simple_exec(Cpu &c, const Insn &i);
@@ -123,6 +131,13 @@ bool simple(Cpu &c, const Insn &i) {
         const std::uint64_t value = i.op == Lwc1 ? c.f[i.ft()] : i.op == Lqc2 ? c.vu0.vf[i.ft()].d[0] : d(c, i.rt());
         std::fprintf(stderr, "[loop]     pc %08X %s [%08X] -> %llX\n", i.pc, recomp::name(i.op), at, static_cast<unsigned long long>(value));
     }
+    return ok;
+}
+
+// The same in a delay slot. A VCLIP there and the CFC2 behind it are not next to each other in the translated code either.
+bool simple_slot(Cpu &c, const Insn &i) {
+    const bool ok = simple(c, i);
+    g_clip_before.read_at = 1u;
     return ok;
 }
 
@@ -319,7 +334,11 @@ template <recomp::Op OpCode> bool simple_exec(Cpu &c, const Insn &i) {
         if (i.word & 1u) vu0_wait(c);
         if (i.fs()) v.vf[i.fs()] = c.r[rt];
         break;
-    case Cfc2: set_w(c, rt, i.fs() < 16 ? v.vi[i.fs()] : cfc2(c, i.fs())); break;
+    case Cfc2:
+        if (g_clip_before.read_at == i.pc && recomp::reads_clip(i)) set_w(c, rt, g_clip_before.value);
+        else set_w(c, rt, i.fs() < 16 ? v.vi[i.fs()] : cfc2(c, i.fs()));
+        g_clip_before.read_at = 1u;
+        break;
     case Ctc2: ctc2(c, i.fs(), w(c, rt)); break;
     case Vaddbc: vu::addbc(v, i.dest(), i.fd(), i.fs(), v.vf[i.ft()].w[i.bc()]); break;
     case Vsubbc: vu::subbc(v, i.dest(), i.fd(), i.fs(), v.vf[i.ft()].w[i.bc()]); break;
@@ -387,7 +406,10 @@ template <recomp::Op OpCode> bool simple_exec(Cpu &c, const Insn &i) {
     case Vabs: vu::abs(v, i.dest(), i.ft(), i.fs()); break;
     case Vmove: vu::move(v, i.dest(), i.ft(), i.fs()); break;
     case Vmr32: vu::mr32(v, i.dest(), i.ft(), i.fs()); break;
-    case Vclip: vu::clip(v, i.fs(), i.ft()); break;
+    case Vclip:
+        g_clip_before = {i.pc + 4u, v.clip};
+        vu::clip(v, i.fs(), i.ft());
+        break;
     case Vnop: case Vwaitq: break;
     case Vlqi: lqc2_vu(c, i.dest(), i.ft(), v.vi[i.is()]); vu::set_vi(v, i.is(), v.vi[i.is()] + 1u); break;
     case Vsqi: sqc2_vu(c, i.dest(), i.fs(), v.vi[i.it()]); vu::set_vi(v, i.it(), v.vi[i.it()] + 1u); break;
@@ -428,11 +450,12 @@ template <recomp::Op OpCode> bool simple_exec(Cpu &c, const Insn &i) {
 
 // A tier 1 call can only reach an operation on registers. No syscall, interrupt,
 // interlock or hardware access can re-enter the guest while a page is executing.
+// VCLIP stays here: a CFC2 behind it asks where it was (g_clip_before), and a tier 1 call does not know its address.
 template <recomp::Op op> constexpr ee::tier1::Helper register_op() {
-    if constexpr ((op >= Mult && op <= Divu) || (op >= Madd && op <= Pexcw) ||
+    if constexpr (op != Vclip && ((op >= Mult && op <= Divu) || (op >= Madd && op <= Pexcw) ||
                   (op >= AddS && op <= CvtSW) || (op >= Vaddbc && op <= Vior) ||
                   (op >= Vaddabc && op <= Vmr32) || (op >= Vdiv && op <= Vmfir) ||
-                  (op >= Vrnext && op <= Vrxor) || op == Mfsa || op == Mtsa || op == Mtsab || op == Mtsah)
+                  (op >= Vrnext && op <= Vrxor) || op == Mfsa || op == Mtsa || op == Mtsab || op == Mtsah))
         return [](Cpu &c, std::uint32_t word) { simple_exec<op>(c, Insn{0, word, op}); };
     return nullptr;
 }
@@ -665,7 +688,7 @@ Go slot_flow(Cpu &c, std::uint32_t p, const Next &next, unsigned nesting, std::u
     }
     if (!recomp::has_delay_slot(x.op)) {
         if (x.op != Syscall) {
-            if (!simple(c, x)) return Go::Return;
+            if (!simple_slot(c, x)) return Go::Return;
         } else {
             const std::uint32_t where = next.known() ? next.pc : next.var;
             c.pc = where;
@@ -741,7 +764,7 @@ void delay_slot_at(Cpu &c, std::uint32_t to) {
         syscall(c, p);
         return;
     }
-    if (!simple(c, x)) return;
+    if (!simple_slot(c, x)) return;
     c.pc = to;
 }
 
@@ -753,7 +776,7 @@ inline bool slot(Cpu &c, const Insn &ds) {
         stop(c, ds.pc, "unsupported delay slot");
         return false;
     }
-    return simple(c, ds);
+    return simple_slot(c, ds);
 }
 
 bool g_verbose = false, g_verbose_known = false;
@@ -836,6 +859,7 @@ void interpret_from(Cpu &c, std::uint32_t start, std::uint32_t depth) {
                             pending = 0;
                         }
                     }
+                    if (i.op == Cfc2 && labels->is(pc)) g_clip_before.read_at = 1u;  // it can be jumped to: the translator reads it in its place
                     if (!simple(c, i)) return;
                 }
                 ++pending;

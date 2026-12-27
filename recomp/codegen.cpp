@@ -1245,6 +1245,18 @@ private:
         });
     }
 
+    // VCLIP's result reaches the clip register four cycles later. A CFC2 of it as the very next instruction still reads the results of
+    // the VCLIPs before (Splashdown: Rides Gone Wild tests the corners of a box that way), so it is written in front of the VCLIP at
+    // `pc`. Not when the CFC2 can be entered from elsewhere or the VCLIP is in a delay slot. interp.cpp does the same.
+    bool clip_read_first(std::uint32_t pc) const {
+        const std::uint32_t read = pc + 4u;
+        if (!in_unit(pc) || !in_unit(read) || !p_.is_code(pc) || !p_.is_code(read) || at(pc).op != Vclip || !recomp::reads_clip(at(read))) return false;
+        if (labels_.count(read) || p_.inline_guards.count(read)) return false;
+        for (const std::uint32_t a : {pc, read})
+            if (watched(a) || options_.toggles.count(a)) return false;
+        return !in_unit(pc - 4u) || !p_.is_code(pc - 4u) || flow(at(pc - 4u).op) == Flow::None;
+    }
+
     // "Known flushed" (recomp::vu0_known_flushed, vu.hpp fl<K>): the lanes `lanes` (dest bits, x = 8) of vf[reg] (reg 32:
     // ACC), as the instruction at `pc` reads them, are results of the unit's own arithmetic. The straight line ends, here,
     // at anything the code can be entered at (a label, a probe, a switched instruction), at the start of the unit, and at
@@ -1628,6 +1640,7 @@ private:
             if (i.fs()) line(std::format("qmtc2({}, {});", vf(i.fs()), reg(rt)));
             break;
         case Cfc2:
+            if (clip_read_first(i.pc - 4u)) break;  // written in front of the VCLIP
             if (i.fs() < 16) set_w(rt, vi(i.fs()));
             else set_w(rt, std::format("cfc2(c, {}u)", i.fs()));
             break;
@@ -1709,7 +1722,10 @@ private:
         case Vabs: line(std::format("vu::{}(c.vu0, {}u, {}u, {}u);", vu_name("abs", false), i.dest(), i.ft(), i.fs())); break;
         case Vmove: line(std::format("vu::{}(c.vu0, {}u, {}u, {}u);", vu_name("move", false), i.dest(), i.ft(), i.fs())); break;
         case Vmr32: line(std::format("vu::{}(c.vu0, {}u, {}u, {}u);", vu_name("mr32", false), i.dest(), i.ft(), i.fs())); break;
-        case Vclip: line(std::format("vu::clip(c.vu0, {}u, {}u);", i.fs(), i.ft())); break;
+        case Vclip:
+            if (clip_read_first(i.pc)) set_w(at(i.pc + 4u).rt(), "cfc2(c, 18u)");
+            line(std::format("vu::clip(c.vu0, {}u, {}u);", i.fs(), i.ft()));
+            break;
         case Vnop: case Vwaitq: break;
         case Vlqi: line(std::format("lqc2_vu(c, {}u, {}u, {}); vu::set_vi(c.vu0, {}u, {} + 1u);", i.dest(), i.ft(), vi(i.is()), i.is(), vi(i.is()))); break;
         case Vsqi: line(std::format("sqc2_vu(c, {}u, {}u, {}); vu::set_vi(c.vu0, {}u, {} + 1u);", i.dest(), i.fs(), vi(i.it()), i.it(), vi(i.it()))); break;
