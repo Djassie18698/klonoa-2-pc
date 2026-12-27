@@ -10,6 +10,7 @@
 #include "ps2/snapshot.hpp"
 #include "ps2/state.hpp"
 #include "ps2/system.hpp"
+#include "ps2/texture_watch.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -312,6 +313,7 @@ void scan_here(int path, const std::uint8_t *data, std::uint32_t qwc) {
 
 void out(int path, const std::uint8_t *data, std::uint32_t qwc) {
     if (!qwc) return;
+    if (texwatch::on() && path >= 1 && path <= 3 && hold_here()) [[unlikely]] texwatch::packet(path, data, qwc);
     if (!gs::queue::active()) {
         if (gs::backend_on()) {  // another renderer does not hand SIGNAL, FINISH and LABEL on: they are read here, as with threads
             scan_here(path, data, qwc);
