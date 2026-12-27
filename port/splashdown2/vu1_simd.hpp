@@ -231,6 +231,12 @@ inline void store_xyz(std::uint8_t *p, __m128 v) {
     _mm_storeu_ps(f, _mm_blend_ps(v, _mm_loadu_ps(f), 8));
 }
 
+// The clipper (vu1_clipper.cpp) for a strip module that has a triangle to cut: it reads qwords 74 to 79 as the program's own caller
+// leaves them and the triangle's three packet entries, and kicks what is left. VuFloat must hold. Where the program's caller keeps its registers during the
+// call (kSaveArea up to kSaveEnd) nothing is written: only the clipper itself reads them back.
+void clip_triangle(Call &c);
+constexpr std::uint32_t kSaveArea = 80, kSaveEnd = 99;
+
 // One quadword at a time.
 using V = __m128;
 

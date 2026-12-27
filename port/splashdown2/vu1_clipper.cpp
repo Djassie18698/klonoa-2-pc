@@ -12,6 +12,8 @@ namespace {
 
 using namespace sd2vu;
 
+static_assert(kSaveArea == 80 && kSaveEnd == 99);
+
 // CLIPw: six more bits in the flag, +x -x +y -y +z -z from bit 0.
 inline std::uint32_t outside(V v) {
     const V w = _mm_andnot_ps(_mm_set1_ps(-0.0f), www(v));
@@ -28,18 +30,13 @@ inline Corner corner(const std::uint8_t *q) { return {clamp4(raw(q)), clamp4(raw
 
 constexpr std::uint32_t kBuffer[2] = {107, 135};
 
-__attribute__((noinline)) bool clip_triangle(Call &c) {
+}
+
+__attribute__((noinline)) void sd2vu::clip_triangle(Call &c) {
     std::uint8_t *const m = c.mem;
     Vu0Regs &r = c.r;
     const std::uint32_t entries = load_u32(m + 79 * 16) & 0xFFFFu;
     const std::int32_t side = static_cast<std::int16_t>(load_u32(m + 79 * 16 + 4));
-    if (side != 1 && side != -1) return false;
-
-    // the caller's registers
-    const std::uint32_t saved[10] = {r.vi[5], r.vi[6], r.vi[2], r.vi[3], r.vi[4], r.vi[8], r.vi[7], r.vi[9], r.vi[10], r.vi[1]};
-    std::memcpy(m + 80 * 16, saved, sizeof saved);
-    constexpr unsigned kSaved[16] = {4, 9, 10, 5, 11, 12, 1, 2, 3, 6, 7, 8, 16, 13, 14, 15};
-    for (unsigned i = 0; i < 16; ++i) std::memcpy(m + (83 + i) * 16, &r.vf[kSaved[i]], 16);
 
     std::uint32_t flag = r.clip;
     const auto test = [&](V v) __attribute__((always_inline)) { return flag = ((flag << 6) | outside(v)) & 0xFFFFFFu; };
@@ -149,13 +146,24 @@ __attribute__((noinline)) bool clip_triangle(Call &c) {
     }
     for (const std::uint32_t at : places) test(clamp4(raw(m + at * 16)));
     r.clip = flag;
-    r.tpc = r.vi[15] * 8u & 16383u;
-    return true;
 }
 
+namespace {
+
 bool run(Call &c) {
+    std::uint8_t *const m = c.mem;
+    Vu0Regs &r = c.r;
+    const std::int32_t side = static_cast<std::int16_t>(load_u32(m + 79 * 16 + 4));
+    if (side != 1 && side != -1) return false;
+    // the caller's registers
+    const std::uint32_t saved[10] = {r.vi[5], r.vi[6], r.vi[2], r.vi[3], r.vi[4], r.vi[8], r.vi[7], r.vi[9], r.vi[10], r.vi[1]};
+    std::memcpy(m + kSaveArea * 16, saved, sizeof saved);
+    constexpr unsigned kSaved[16] = {4, 9, 10, 5, 11, 12, 1, 2, 3, 6, 7, 8, 16, 13, 14, 15};
+    for (unsigned i = 0; i < 16; ++i) std::memcpy(m + (83 + i) * 16, &r.vf[kSaved[i]], 16);
     const VuFloat mode;
-    return clip_triangle(c);
+    clip_triangle(c);
+    r.tpc = r.vi[15] * 8u & 16383u;
+    return true;
 }
 
 // all registers, at the place the program goes back to

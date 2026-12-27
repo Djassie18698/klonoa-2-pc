@@ -51,6 +51,8 @@ struct Module {
     std::uint32_t entry = 0;    // one more place the module is started at, outside its own code (a stub that jumps to it); 0: none
     bool inner = false;         // a subroutine of other programs (JALR to `address`), which goes back through a register: the handler takes
                                 // its place in the middle of a program, and sets `tpc` to where that goes on
+    std::uint32_t scratch = 0, scratch_end = 0;  // quadwords of data memory in which the program only keeps something for itself while it
+                                                 // runs: not compared, and in strict mode overwritten before each run like the registers
 };
 
 struct Register {

@@ -339,6 +339,7 @@ bool offer(Vu0Regs &r, std::uint8_t *mem, const std::uint8_t *code, std::uint32_
         // strict: what the module does not name as living across the resume is spoiled. If it mattered to the program, the program goes
         // wrong; if the handler looks at it, the handler does (it gets other numbers than the program, so the two cannot agree by chance)
         const auto spoil = [&](std::uint32_t vf, std::uint16_t vi) {
+            for (std::uint32_t at = e.module.scratch * 16; at < e.module.scratch_end * 16; at += 4) std::memcpy(mem + at, &vf, 4);
             for (unsigned i = 1; i < 32; ++i)
                 for (unsigned k = 0; k < 4; ++k)
                     if (!(e.lanes(pc, i) >> k & 1u)) r.vf[i].w[k] = vf;
@@ -392,6 +393,8 @@ void compare(Vu0Regs &r, std::uint8_t *mem) {
     g_pending = nullptr;
     g_program_dry = false;
     ++e.compared, ++e.compared_at[g_pending_pc];
+    const std::uint32_t scratch = e.module.scratch * 16, scratch_end = e.module.scratch_end * 16;
+    if (scratch_end) std::memcpy(g_native_mem.data() + scratch, mem + scratch, scratch_end - scratch);
     const bool same_mem = std::memcmp(mem, g_native_mem.data(), kQwords * 16) == 0;
     std::uint32_t vf = 0;
     for (unsigned i = 0; i < 32; ++i)
