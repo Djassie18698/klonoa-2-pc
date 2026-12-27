@@ -245,31 +245,31 @@ void watch_rivals(std::uint32_t event, std::uint32_t course) {
 // Where the driver got stuck on its own way it takes the rivals' line the next time, and the other way round.
 struct Trouble {
     std::uint32_t course;
-    float x, y, z;
+    float left;  // the way left there: a fork the wrong way was taken at lies well before the rock behind it
     bool line;
 };
 std::vector<Trouble> g_trouble;
 
-Trouble *trouble_near(std::uint32_t course, float x, float y, float z, float far) {
-    Trouble *best = nullptr;
+bool near_trouble(std::uint32_t course, float left) {
+    const Trouble *next = nullptr;
+    for (const Trouble &t : g_trouble)
+        if (t.course == course && left > t.left - 100 && left < t.left + 900 && (!next || t.left > next->left)) next = &t;
+    return next && next->line;
+}
+
+void trouble(std::uint32_t course, float left, bool on_the_line) {
     for (Trouble &t : g_trouble)
-        if (const float d = std::hypot(t.x - x, t.z - z); t.course == course && std::fabs(t.y - y) < 60 && d < far) best = &t, far = d;
-    return best;
-}
-
-bool near_trouble(std::uint32_t course, float x, float y, float z) {
-    const Trouble *t = trouble_near(course, x, y, z, 160);
-    return t && t->line;
-}
-
-void trouble(std::uint32_t course, float x, float y, float z) {
-    if (Trouble *t = trouble_near(course, x, y, z, 60)) t->line = !t->line;
-    else g_trouble.push_back({course, x, y, z, true});
+        if (t.course == course && std::fabs(t.left - left) < 100) {
+            t.line = !on_the_line;
+            return;
+        }
+    g_trouble.push_back({course, left, !on_the_line});
 }
 
 // The point of the line `ahead` further on, and the lowest speed on it up to `brake` further on. False: no line, or not on it.
 bool on_line(std::uint32_t course, std::uint32_t lap, float x, float y, float z, float ahead, float brake, float &tx, float &tz, float &slowest) {
-    const auto known = g_line.find({course, lap});
+    auto known = g_line.find({course, lap});
+    for (std::uint32_t other = 0; known == g_line.end() && other < 4; ++other) known = g_line.find({course, other});  // the rivals did not ride this lap yet
     if (known == g_line.end()) return false;
     const std::vector<Spot> &line = known->second;
     std::size_t at = 0;
@@ -596,7 +596,7 @@ void autopilot(int player, native::Pad &pad) {
         const std::uint32_t course = ld32(ld32(ld32(kGame) + 0x30Cu) + 0x40u);
         if (player == 0) watch_rivals(event, course);
         float slowest = 9;
-        const bool line = near_trouble(course, x, f32(craft + 0x844u), z) && on_line(course, lap, x, f32(craft + 0x844u), z, 14 + speed * 14, speed * 45, tx, tz, slowest);
+        const bool line = near_trouble(course, f32(craft + 0x980u)) && on_line(course, lap, x, f32(craft + 0x844u), z, 14 + speed * 14, speed * 45, tx, tz, slowest);
         d.pace = step < 20 ? d.pace * 0.8f + step * 0.2f : 0;  // `speed` keeps its last value where the craft stands
         d.gas = !line || d.pace < 0.5f || d.pace < slowest * 1.3f + 0.1f;
         if (speed > 0.05f && (line || (d.place.point && target(event, d.place, lap, x, z, 20 + speed * 20, 260, tx, tz)))) {
@@ -639,7 +639,7 @@ void autopilot(int player, native::Pad &pad) {
         if (now - d.still_since > (d.started ? 75u : 600u) || now - d.gain_since > 480 || (d.started && now - d.from_since > 150)) {
             d.reset_until = now + 10;
             d.from_since = now;
-            if (d.started) trouble(course, x, f32(craft + 0x844u), z);
+            if (d.started) trouble(course, f32(craft + 0x980u), line);
             d.still_since = d.gain_since = now;
         }
         if (now - d.told >= 1200) {
