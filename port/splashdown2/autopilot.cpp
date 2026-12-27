@@ -342,6 +342,20 @@ bool lesson(std::uint32_t event, native::Pad &pad) {
             steer = static_cast<int>(127.0f * (amount > 1 ? 1 : amount < -1 ? -1 : amount));
             const Seen &there = l.way[l.at + 25 < l.count ? l.at + 25 : l.count - 1], &here = l.way[l.at + 3 < l.count ? l.at + 3 : l.count - 1];
             gas = (there.speed > 0.15f && speed < there.speed * pace + 0.05f) || there.y > here.y + 2;  // up a ramp: never without
+            // Where the demo rolls out to stand and explain, and rides on after that: no time for it (lesson 28 has 45 seconds). As fast as the bends allow
+            std::size_t stop = l.at;
+            while (stop < l.count && stop < l.at + 700 && l.way[stop].speed >= 0.15f) ++stop;
+            bool rides_on = false;
+            for (std::size_t i = stop; i < l.count && i < stop + 900 && !rides_on; ++i) rides_on = l.way[i].speed > 0.5f;
+            if (stop < l.count && rides_on && there.speed < 0.9f) {
+                const auto on = [&](std::size_t i, float way) {
+                    for (float gone = 0; i + 1 < l.count && gone < way; ++i) gone += std::hypot(l.way[i + 1].x - l.way[i].x, l.way[i + 1].z - l.way[i].z);
+                    return i;
+                };
+                const Seen &a = l.way[l.at], &b = l.way[on(l.at, 20)], &c = l.way[on(l.at, 55)];
+                const float bend = std::fabs(std::atan2((b.x - a.x) * (c.z - b.z) - (b.z - a.z) * (c.x - b.x), (b.x - a.x) * (c.x - b.x) + (b.z - a.z) * (c.z - b.z)));
+                gas = speed < (bend < 0.3f ? 1.2f : bend < 0.8f ? 0.9f : 0.7f) * pace;
+            }
             float push = (here.nose - nose) * 5;                       // up with the nose: lean back
             if (here.y < y - 0.6f) push += (here.y - y) * 0.35f;       // the demo dives there
             if (std::fabs(push) < 0.3f) push = 0;
