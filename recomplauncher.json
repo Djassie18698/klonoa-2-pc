@@ -1,0 +1,205 @@
+{
+  "$schema": "https://recomplauncher.com/schema/recomplauncher.json",
+  "format": 1,
+  "name": "Splashdown: Rides Gone Wild",
+  "repo": "Djassie18698/splashdown2-pc",
+  "inputs": [
+    {
+      "id": "game",
+      "label": "Your disc image (.iso or .chd) of the USA PlayStation 2 release, serial SLUS-20686.",
+      "help": "Other versions of the game are not supported. The game is built from this copy on your PC, which takes about half an hour the first time.",
+      "role": "game",
+      "formats": [
+        {
+          "type": "file",
+          "extensions": [
+            "iso",
+            "chd"
+          ]
+        }
+      ],
+      "check": {
+        "ids": [
+          "SLUS-20686"
+        ]
+      },
+      "dumps": [
+        {
+          "name": "USA",
+          "size": 1901985792,
+          "crc32": "d2789843"
+        }
+      ]
+    }
+  ],
+  "prepare": {
+    "program": [
+      "Splashdown.cmd"
+    ],
+    "args": [
+      "--prepare",
+      "--game={input:game}"
+    ],
+    "label": "Building the game from your disc image",
+    "done": [
+      "{install}/build/native-splashdown2/ready.txt",
+      "{install}/build/native-splashdown2/ps2run.exe",
+      "{install}/games/splashdown2/disc.iso"
+    ],
+    "keeps_copy": true,
+    "options": [
+      {
+        "id": "tools",
+        "label": "Download the build tools (about 330 MB)",
+        "note": "The compiler and tools that build the game on your PC. They stay in the game's folder; nothing is installed.",
+        "os": [
+          "windows"
+        ],
+        "required": true,
+        "args": [
+          "--fetch-tools"
+        ]
+      }
+    ]
+  },
+  "start": {
+    "program": [
+      "Splashdown.cmd"
+    ],
+    "opens": "game"
+  },
+  "saves": [
+    "{data}/saves",
+    "{data}/keys.ini"
+  ],
+  "folders": {
+    "game": [
+      {
+        "path": "{install}/games/splashdown2"
+      }
+    ],
+    "saves": [
+      {
+        "path": "{data}/saves"
+      }
+    ],
+    "logs": [
+      {
+        "path": "{data}/logs"
+      }
+    ]
+  },
+  "settings": [
+    {
+      "id": "scale",
+      "label": "Resolution",
+      "in": "args",
+      "help": "What the game draws at, in times the PlayStation 2's own resolution.",
+      "choices": [
+        {
+          "label": "3x (default)",
+          "args": []
+        },
+        {
+          "label": "Automatic",
+          "args": [
+            "--scale",
+            "auto"
+          ]
+        },
+        {
+          "label": "1x, the console's own",
+          "args": [
+            "--scale",
+            "1"
+          ]
+        },
+        {
+          "label": "2x",
+          "args": [
+            "--scale",
+            "2"
+          ]
+        },
+        {
+          "label": "4x",
+          "args": [
+            "--scale",
+            "4"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "window",
+      "label": "Window",
+      "in": "args",
+      "help": "Automatic is full screen in Big Picture mode and a window on the desktop. F11 switches in the game.",
+      "choices": [
+        {
+          "label": "Automatic",
+          "args": []
+        },
+        {
+          "label": "Window",
+          "args": [
+            "--windowed"
+          ]
+        },
+        {
+          "label": "Full screen",
+          "args": [
+            "--fullscreen"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "renderer",
+      "label": "Renderer",
+      "in": "args",
+      "advanced": true,
+      "help": "PCSX2's is the fallback when the picture is wrong. Automatic resolution works with the game's own only.",
+      "choices": [
+        {
+          "label": "The game's own",
+          "args": []
+        },
+        {
+          "label": "PCSX2",
+          "args": [
+            "--renderer",
+            "pcsx2"
+          ]
+        }
+      ]
+    }
+  ],
+  "actions": [
+    {
+      "id": "saves",
+      "label": "Open Saves Folder",
+      "open": "saves"
+    },
+    {
+      "id": "logs",
+      "label": "Open Logs Folder",
+      "open": "logs"
+    }
+  ],
+  "exit_codes": {
+    "20": "The game is not built yet, or a part of the build is gone. Press Set Up Again on the game's page."
+  },
+  "system": {
+    "windows": {
+      "version": "10",
+      "graphics": {
+        "d3d11": "11_0"
+      }
+    },
+    "minimum": {
+      "os": "Windows 10 or 11",
+      "storage": "About 6 GB of free space"
+    }
+  }
+}
