@@ -55,11 +55,16 @@ course() {
   local name=$1 keys=$2 frames=$3 at presses=() f
   at=$((6420 + 60 * ${#keys} + 20))
   presses=(--press 5420:cross --press 5800:cross $(taps 6420 60 "$keys") --press "$at:cross")
-  for ((f = at + 500; f <= at + 1000; f += 100)); do presses+=(--press "$f:cross:5"); done
+  # the page of tips waits for a cross, and how late it comes differs from course to course; in the race cross is the gas
+  for ((f = at + 500; f <= at + 3000; f += 100)); do presses+=(--press "$f:cross:5"); done
   PS2_AUTOPILOT=1 play "$name" $((at + 1300 + frames)) --load-state "$work/menu.state" "${presses[@]}"
   rode "$name"
 }
-rode() { grep -q '^.autopilot. player 1: driving' "$work/$1/log.txt" || echo "[tour] $1: no race came, see $work/$1/shots"; }
+# a race that came but still stands before its start has 0 to the finish
+rode() {
+  local last; last=$(grep '^.autopilot. player 1: frame' "$work/$1/log.txt" | tail -1)
+  case $last in ''|*', 0 to the finish'*) echo "[tour] $1: no race came, see $work/$1/shots" ;; esac
+}
 # two players at the stadium Javelin; the second one's racer page is up from about frame 6200
 versus() {
   PS2_AUTOPILOT=both play versus 9170 --load-state "$work/menu.state" --press p2:5420:circle --press 5460:down --press 5550:cross \
