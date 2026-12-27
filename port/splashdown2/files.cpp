@@ -17,10 +17,12 @@
 // Nothing in the game reaches ReadSectorsAsync: its one caller (0x002E6040, once a frame) looks at a list at +A8 of the
 // user interface manager that only the constructor writes, with 0. Checked with a list put there for a test: 3300 reads
 // of all files at varied positions, in menus and a race, gave the disc image's sectors, with either code.
-// The folder: PS2_NATIVE_DISC=<folder>, else the --disc folder when the disc is one, else <game folder>/files.
+// The folder: PS2_NATIVE_DISC=<folder>, else the --disc folder when the disc is one, else <game folder>/files. Without one the same
+// bytes come straight from the disc image.
 
 #include "disc_files.hpp"
 
+#include "ps2/disc.hpp"
 #include "ps2/memory.hpp"
 #include "ps2/native.hpp"
 #include "ps2/os.hpp"
@@ -46,6 +48,7 @@ struct DiscFile {
     std::uint32_t size = 0;
     std::string name;  // as in the program's table: \APPSTART\LOADING.RES;1
     std::string path;
+    std::uint64_t start = 0;  // where it begins in `path`: 0, or its place in the disc image
     std::FILE *file = nullptr;
 };
 
@@ -77,7 +80,11 @@ bool read_file(DiscFile &f, std::uint32_t offset, std::uint8_t *out, std::uint32
     if (std::uint64_t{offset} + size > f.size) return false;
     if (!f.file) f.file = os::open(f.path, "rb");
     if (!f.file) return false;
-    if (std::fseek(f.file, static_cast<long>(offset), SEEK_SET) != 0) return false;
+#ifdef _WIN32
+    if (_fseeki64(f.file, static_cast<long long>(f.start + offset), SEEK_SET) != 0) return false;
+#else
+    if (fseeko(f.file, static_cast<off_t>(f.start + offset), SEEK_SET) != 0) return false;
+#endif
     return std::fread(out, 1, size, f.file) == size;
 }
 
@@ -355,6 +362,7 @@ std::string files_root() {
         if (fs::is_directory(layer, error)) return os::utf8(layer);
         if (fs::is_directory(os::path(dir), error)) return dir;
     }
+    if (fs::is_regular_file(os::path(g_options.disc_path), error) && disc::is_open()) return g_options.disc_path;
     std::string list;
     for (const std::string &dir : tries) list += (list.empty() ? "" : ", ") + dir;
     std::fprintf(stderr, "[native] files: no folder with the disc's files (looked at: %s). Make one with scripts/extract_disc.py extract <disc image> <folder> "
@@ -371,6 +379,7 @@ bool start(const std::string &mode) {
     }
     const std::string root = files_root();
     if (root.empty()) return false;
+    const bool image = root == g_options.disc_path && !std::filesystem::is_directory(os::path(root));
     for (DiscFile &f : g_files)
         if (f.file) std::fclose(f.file);
     g_files.clear();
@@ -390,6 +399,18 @@ bool start(const std::string &mode) {
         std::replace(rel.begin(), rel.end(), '\\', '/');
         while (!rel.empty() && rel.front() == '/') rel.erase(rel.begin());
         const std::filesystem::path path = os::path(root) / os::path(rel);
+        if (image) {
+            const auto entry = disc::find(rel);
+            if (!entry || entry->sector != f.lba || entry->size != f.size) {
+                std::fprintf(stderr, "[native] files: %s is not in the disc image where the program's table says\n", rel.c_str());
+                g_files.clear();
+                return false;
+            }
+            f.path = root;
+            f.start = std::uint64_t{f.lba} * kSector;
+            g_files.push_back(std::move(f));
+            continue;
+        }
         f.path = os::utf8(path);
         const std::uintmax_t size = std::filesystem::file_size(path, error);
         if (error || size != f.size) {
