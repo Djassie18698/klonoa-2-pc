@@ -1,8 +1,10 @@
 // Splashdown: Rides Gone Wild's own Direct3D 11 renderer (native_backend.hpp). One thread: every call comes on the drawing thread.
 #include "native_backend.hpp"
+#include "texture_pack.hpp"
 
 #include "../gs.hpp"
 #include "ps2/os.hpp"
+#include "ps2/video.hpp"
 
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
@@ -83,6 +85,11 @@ struct Options {
     bool stats = false;      // PS2_NATIVE_STATS=1: the counters every 600 frames and at the end
 } g_opt;
 
+// What a PC can draw better than the console (docs/texture_packs.md). All off, or at 1x, the picture is the console's.
+u32 g_aniso = 0;           // PS2_ANISO=2..16: the most samples along the longer side of a slanted texture (0: as the console does)
+bool g_lod_scale = true;   // PS2_LOD=console: the smaller levels of a texture come in where they do at 640x448, whatever the resolution
+bool g_fine = false;       // the shaders have the finer way to read a texture: there is a pack, or PS2_ANISO is set
+
 bool g_narrow_1x = true;
 std::map<std::array<u64, 2>, u64> g_read_what;  // PS2_NATIVE_STATS: what the game reads back, by buffer, format and size
 bool g_runs = true;  // PS2_NATIVE_RUNS=0: PACKED vertex runs go one quadword at a time (packed_triangles)
@@ -113,6 +120,9 @@ void read_options() {
     g_narrow_1x = flag("PS2_NATIVE_WAKE_1X", true);
     g_runs = flag("PS2_NATIVE_RUNS", true);
     g_opt.fast_down = flag("PS2_NATIVE_DOWNLOAD", true);
+    g_aniso = static_cast<u32>(std::clamp(std::atoi(os::env("PS2_ANISO").c_str()), 0, 16));
+    if (g_aniso < 2) g_aniso = 0;
+    g_lod_scale = os::env("PS2_LOD") != "console";
     if (const std::string v = os::env("PS2_NATIVE_SW_PRIMS"); !v.empty()) g_opt.sw_prims = static_cast<u32>(std::atoi(v.c_str()));
 }
 
@@ -158,6 +168,7 @@ ID3D11RenderTargetView *g_back = nullptr;
 HWND g_hwnd = nullptr;
 u32 g_win_w = 0, g_win_h = 0;
 bool g_wide = false;
+LARGE_INTEGER g_freq{};
 
 ID3D11VertexShader *g_vs = nullptr, *g_vs_quad = nullptr, *g_vs_whole = nullptr;  // g_vs: of the path in use
 ID3D11PixelShader *g_ps_down = nullptr, *g_ps_up = nullptr;
@@ -179,7 +190,7 @@ u32 g_draw_s = 1;  // of the buffers the batch being drawn goes to
 // read back by the game: they stay one to one, so the wakes and what the game reads are the same at every scale.
 
 u32 scale_for(u32 bp, u32 bw) { return g_narrow_1x && bw <= 4 && bp >= 0x16C0 && bp < 0x24C0 ? 1 : g_s; }
-constexpr u32 kMaxScale = 4;
+constexpr u32 kMaxScale = 6;
 ID3D11Texture2D *g_stage_rgba = nullptr, *g_stage_u32 = nullptr;                  // read back from here
 ID3D11Texture2D *g_zscratch = nullptr;                                             // R32_UINT: a depth buffer's rows on the way out or in
 ID3D11RenderTargetView *g_zscratch_rtv = nullptr;
@@ -242,7 +253,7 @@ constexpr KindField kKindFields[] = {{"K_TFX", 0, 13, 2, "f_tfx"},       {"K_ATS
                                      {"K_ZWRITE", 0, 26, 1, "f_zwrite"}, {"K_ZFORMAT", 0, 27, 2, "f_zformat"},   {"K_RECT", 0, 29, 1, "f_rect"},   {"K_Q1", 0, 30, 1, "0"},             {"K_CFLAT", 0, 31, 1, "0"},
                                      {"K_ABCD", 1, 0, 9, "f_abcd"},      {"K_FRAMEKIND", 1, 9, 2, "f_framekind"}, {"K_WMS", 1, 11, 2, "f_wms"},     {"K_WMT", 1, 13, 2, "f_wmt"},        {"K_KEEP", 1, 15, 2, "2"},
                                      {"K_ZFLAT", 1, 17, 1, "0"},         {"K_TEXSCALE", 1, 18, 2, "2"},          {"K_MMIN", 1, 20, 3, "f_mmin"},   {"K_MMAG", 1, 23, 1, "f_mmag"},      {"K_LODL", 1, 24, 2, "f_lodl"},
-                                     {"K_SCALE", 1, 26, 3, "f_scale"}};
+                                     {"K_SCALE", 1, 26, 3, "f_scale"},     {"K_FINETEX", 1, 29, 1, "f_finetex"}};
 // The ways to draw a group (native_shaders.hlsl has the explanation)
 enum : u32 { kWayOrdered, kWayAlone, kWayCollect, kWayResolve };
 constexpr struct {
@@ -287,10 +298,12 @@ struct Target;
 Target *g_group_colour = nullptr, *g_group_depth = nullptr;  // whose views they are
 
 // The textures of the ordered path lie in one buffer, so that batches with different ones can share a draw. Offsets and sizes in texels.
-constexpr u32 kHeapTexels = 32u << 20;
+constexpr u32 kHeapOwn = 32u << 20;  // the game's own textures
+u32 g_heap_texels = kHeapOwn;        // and with a texture pack, its pictures
 ID3D11Buffer *g_heap = nullptr;
 ID3D11ShaderResourceView *g_heap_srv = nullptr;
 std::map<u32, u32> g_heap_free;  // offset, size
+u32 g_pack_texels = 0;           // what of it the pack's pictures take
 u32 heap_take(u32 texels) {      // ~0: no room
     texels = (texels + 63u) & ~63u;
     for (auto it = g_heap_free.begin(); it != g_heap_free.end(); ++it) {
@@ -507,9 +520,12 @@ template <typename Make> bool shader_code(const char *entry, const char *profile
     static const std::string sample = os::env("PS2_NATIVE_SAMPLE");  // "x,y", a test (native_shaders.hlsl, within)
     static const std::string sample_x = sample.substr(0, sample.find(',')), sample_y = sample.substr(sample.find(',') + 1);
     std::vector<D3D_SHADER_MACRO> with;
-    if (!sample.empty()) {
+    const std::string aniso = std::to_string(g_aniso ? g_aniso : 8u);  // (a pack's pictures without PS2_ANISO: 8)
+    if (!sample.empty() || g_fine) {
         for (const D3D_SHADER_MACRO *m = macros; m && m->Name; ++m) with.push_back(*m);
-        with.push_back({"SAMPLE_X", sample_x.c_str()}), with.push_back({"SAMPLE_Y", sample_y.c_str()}), with.push_back({nullptr, nullptr});
+        if (!sample.empty()) with.push_back({"SAMPLE_X", sample_x.c_str()}), with.push_back({"SAMPLE_Y", sample_y.c_str()});
+        if (g_fine) with.push_back({"FINE", aniso.c_str()});
+        with.push_back({nullptr, nullptr});
         macros = with.data();
     }
     std::string file;
@@ -730,6 +746,9 @@ bool open_device() {
     }
     g_lists = !g_ord && g_opt.lists;
     if (g_lists) g_ord = true;
+    pack::open();
+    if (!g_ord && (pack::any() || g_aniso)) std::fprintf(stderr, "[native] PS2_NATIVE_ROV=old draws without texture packs and PS2_ANISO\n");
+    g_fine = g_ord && (pack::any() || g_aniso);
     if (g_lists && (g_opt.log || g_opt.stats)) std::fprintf(stderr, "[native] no rasterizer ordered views: the order is kept with lists\n");
     if (!make_shaders()) return false;
     D3D11_BUFFER_DESC bd{};
@@ -748,14 +767,25 @@ bool open_device() {
         d.ByteWidth = kBatchRing * sizeof(BatchConst), d.BindFlags = D3D11_BIND_SHADER_RESOURCE, d.MiscFlags = D3D11_RESOURCE_MISC_BUFFER_STRUCTURED, d.StructureByteStride = sizeof(BatchConst);
         g_dev->CreateBuffer(&d, nullptr, &g_batch_buf);
         if (g_batch_buf) g_dev->CreateShaderResourceView(g_batch_buf, nullptr, &g_batch_srv);
-        d.ByteWidth = kHeapTexels * 4, d.Usage = D3D11_USAGE_DEFAULT, d.CPUAccessFlags = 0, d.MiscFlags = D3D11_RESOURCE_MISC_BUFFER_ALLOW_RAW_VIEWS, d.StructureByteStride = 0;
-        g_dev->CreateBuffer(&d, nullptr, &g_heap);
+        d.ByteWidth = kHeapOwn * 4, d.Usage = D3D11_USAGE_DEFAULT, d.CPUAccessFlags = 0, d.MiscFlags = D3D11_RESOURCE_MISC_BUFFER_ALLOW_RAW_VIEWS, d.StructureByteStride = 0;
+        g_heap_texels = kHeapOwn;
+        if (pack::any()) {
+            // PS2_TEXTURES_VRAM: how many MB of the card the pack may take (1024 without it, less where the card does not give that)
+            const int mb = std::atoi(os::env("PS2_TEXTURES_VRAM").c_str());
+            for (u32 more = static_cast<u32>(std::clamp(mb > 0 ? mb : 1024, 64, 1900)) << 18; !g_heap && more >= (64u << 18); more /= 2) {
+                d.ByteWidth = (kHeapOwn + more) * 4;
+                if (SUCCEEDED(g_dev->CreateBuffer(&d, nullptr, &g_heap))) g_heap_texels = kHeapOwn + more;
+            }
+            d.ByteWidth = kHeapOwn * 4;
+        }
+        if (!g_heap) g_dev->CreateBuffer(&d, nullptr, &g_heap);
+        g_pack_texels = 0;
         if (g_heap) {
             D3D11_SHADER_RESOURCE_VIEW_DESC vd{};
-            vd.Format = DXGI_FORMAT_R32_TYPELESS, vd.ViewDimension = D3D11_SRV_DIMENSION_BUFFEREX, vd.BufferEx.NumElements = kHeapTexels, vd.BufferEx.Flags = D3D11_BUFFEREX_SRV_FLAG_RAW;
+            vd.Format = DXGI_FORMAT_R32_TYPELESS, vd.ViewDimension = D3D11_SRV_DIMENSION_BUFFEREX, vd.BufferEx.NumElements = g_heap_texels, vd.BufferEx.Flags = D3D11_BUFFEREX_SRV_FLAG_RAW;
             g_dev->CreateShaderResourceView(g_heap, &vd, &g_heap_srv);
         }
-        g_heap_free = {{0u, kHeapTexels}};
+        g_heap_free = {{0u, g_heap_texels}};
         if (!g_batch_srv || !g_heap_srv) return false;
         if (g_lists) {
             d.ByteWidth = kEntries * 16, d.BindFlags = D3D11_BIND_UNORDERED_ACCESS, d.MiscFlags = D3D11_RESOURCE_MISC_BUFFER_STRUCTURED, d.StructureByteStride = 16;
@@ -1517,6 +1547,13 @@ struct TexEntry {
     u32 levels = 1;
     u32 max_alpha = 255;  // the largest alpha any of its texels has
     u64 used = 0;
+    // for texture packs
+    bool named = false;
+    u64 name = 0;
+    pack::File *file = nullptr;  // what is drawn in its place
+    u64 seen_at = 0;             // for the dump: the frame it was last drawn in, while its texels wait to be written
+    u32 psm = 0, bp = 0, full_w = 0, full_h = 0;
+    std::vector<u32> texels_kept;
 };
 std::unordered_map<u64, TexEntry> g_textures;  // by what they were made from, contents included
 
@@ -1534,7 +1571,9 @@ u32 expand16(u32 c, u32 ta0, u32 ta1, bool aem) {
 }
 
 // One level of a texture out of graphics memory, as the colours the pixel pipeline starts from (raster.cpp, fetch).
+void leave_card(pack::File &f);
 void free_texture(TexEntry &t) {
+    if (!t.texels_kept.empty()) pack::dump_left_out(t.psm, t.full_w, t.full_h, t.bp, "gone after a few frames (a film, or made anew all the time)");
     if (t.texels) {
         flush_group();
         heap_give(t.heap, t.texels);
@@ -1543,6 +1582,7 @@ void free_texture(TexEntry &t) {
     release(t.srv), release(t.tex);
 }
 void drop_textures() {
+    pack::for_all([](pack::File &f) { leave_card(f); });
     for (auto &t : g_textures) free_texture(t.second);
     g_textures.clear();
     g_bindings.clear();
@@ -1610,7 +1650,116 @@ std::vector<u32> blocks_of(const TexSource &src) {
     return out;
 }
 
-const TexEntry *memory_texture(const TexSource &src) {
+// ---- texture packs and the dump (texture_pack.hpp)
+// What was sent to an address last: a texture whose size is no power of two is given to the GS as the next larger one, and what lies in the
+// rest of that is something else. {width, height, buffer width, format}
+std::unordered_map<u32, std::array<u32, 4>> g_sent;
+void note_sent(u32 psm, u32 bp, u32 bw, u32 x, u32 y, u32 w, u32 h) {
+    std::array<u32, 4> &s = g_sent[bp];
+    if (x || y) {
+        if (s[2] == bw && s[3] == psm) s[0] = std::max(s[0], x + w), s[1] = std::max(s[1], y + h);  // more of the same
+        return;
+    }
+    s = {w, h, bw, psm};
+}
+void sent_size(const TexSource &src, u32 &w, u32 &h) {
+    w = std::min<u32>(1u << src.tw, bwp(src.bw[0]) * 64), h = 1u << src.th;
+    const auto it = g_sent.find(src.bp[0]);
+    if (it == g_sent.end()) return;
+    auto [sw, sh, sbw, spsm] = it->second;
+    const u32 store = storage_psm(src.psm);
+    if (storage_psm(spsm) != store) {
+        // sent as 32-bit pixels, which is quicker for the console: a page of them is 64 x 32, one of 8 bits 128 x 64, one of 4 bits 128 x 128
+        if (storage_psm(spsm) != PSMCT32 || (store != PSMT8 && store != PSMT4) || sbw * 2 != src.bw[0]) return;
+        sw *= 2, sh *= store == PSMT8 ? 2 : 4;
+    } else if (sbw != src.bw[0]) return;
+    if (sw >= 8 && sh >= 8) w = std::min(w, sw), h = std::min(h, sh);
+}
+// Finds out what a texture is called, and with it what the pack has in its place. The name is made of the whole texture, also when the game reads
+// only some rows of it. Not for anything that lies where the card draws: that is a picture of the game's own making.
+void name_texture(TexEntry &e, const TexSource &src) {
+    e.named = true;
+    u32 w, h, a, b;
+    sent_size(src, w, h);
+    e.psm = src.psm, e.bp = src.bp[0], e.full_w = w, e.full_h = h;
+    rect_bytes(storage_psm(src.psm), src.bp[0], src.bw[0], 0, 0, w, h, a, b);
+    for (const auto &t : g_targets)
+        if (rows_touching(*t, a, b) & t->have) return pack::dump_left_out(src.psm, w, h, src.bp[0], "a buffer the game draws into");
+    static std::vector<u32> all;
+    const u32 *texels = g_decoded.data();
+    if (w != src.w || h != src.h) {
+        all.resize(static_cast<std::size_t>(w) * h);
+        decode_level(src.psm, src.bp[0], src.bw[0], w, h, src.cpsm, src.csa, all.data());
+        texels = all.data();
+    }
+    e.name = pack::name_of(texels, w, h, src.psm);
+    if (pack::File *f = pack::find(e.name)) {
+        if (f->w == w && f->h == h) e.file = f;
+        else {
+            static int said = 0;
+            if (said++ < 8) std::fprintf(stderr, "[textures] %016llx is %ux%u and not %ux%u as the file's name says; the game's own is used\n", static_cast<unsigned long long>(e.name), w, h, f->w, f->h);
+        }
+    }
+    if (pack::dumping()) e.texels_kept.assign(texels, texels + static_cast<std::size_t>(w) * h);
+}
+void leave_card(pack::File &f) {
+    if (!f.on_card) return;
+    flush_group();
+    heap_give(f.heap, f.on_card);
+    g_pack_texels -= f.on_card;
+    f.on_card = 0;
+}
+u32 g_pack_sent = 0;  // texels brought to the card in this frame
+double g_pack_ms = 0, g_pack_worst_ms = 0;
+u64 g_pack_uploads = 0;
+// The replacement on the card; false: not (yet), the game's own is drawn.
+bool on_card(pack::File &f) {
+    f.used = g_frame;
+    if (f.on_card) return true;
+    constexpr u32 kPerFrame = 16u << 20;  // 64 MB, some milliseconds
+    if (g_pack_sent >= kPerFrame || !pack::want(f)) return false;
+    const u32 texels = static_cast<u32>(f.texels.size()), room = g_heap_texels - kHeapOwn;
+    if (texels > room) return false;
+    static bool said = false;
+    const auto make_place = [&] {
+        // the one that was not drawn with for the longest time goes; none that this frame or the last one had
+        pack::File *oldest = nullptr;
+        static pack::File **best = nullptr;
+        best = &oldest;
+        pack::for_all([](pack::File &o) {
+            if (o.on_card && o.used + 1 < g_frame && (!*best || o.used < (*best)->used)) *best = &o;
+        });
+        if (oldest) leave_card(*oldest);
+        else if (!said) said = true, std::fprintf(stderr, "[textures] the pack's pictures for this place do not fit into %u MB on the card (PS2_TEXTURES_VRAM); the game's own are used for the rest\n", room >> 18);
+        return oldest != nullptr;
+    };
+    while (g_pack_texels + texels > room)
+        if (!make_place()) return false;
+    u32 at;
+    while ((at = heap_take(texels)) == ~0u)
+        if (!make_place()) return false;
+    LARGE_INTEGER t0, t1;
+    QueryPerformanceCounter(&t0);
+    const D3D11_BOX box{at * 4, 0, 0, (at + texels) * 4, 1, 1};
+    g_ctx->UpdateSubresource(g_heap, 0, &box, f.texels.data(), 0, 0);
+    QueryPerformanceCounter(&t1);
+    const double ms = static_cast<double>(t1.QuadPart - t0.QuadPart) * 1000.0 / static_cast<double>(g_freq.QuadPart);
+    g_pack_ms += ms, g_pack_worst_ms = std::max(g_pack_worst_ms, ms), ++g_pack_uploads;
+    f.heap = at, f.on_card = texels;
+    g_pack_texels += texels, g_pack_sent += texels;
+    pack::loaded_on_card(f);
+    return true;
+}
+void count_for_dump(TexEntry &e) {
+    if (e.texels_kept.empty() || e.seen_at == g_frame + 1) return;
+    e.seen_at = g_frame + 1;
+    static std::unordered_map<u64, u32> seen;  // by name: a texture may come and go
+    if (++seen[e.name] < (indexed(e.psm) ? pack::kDumpAfterIndexed : pack::kDumpAfter)) return;
+    pack::dump(e.name, e.psm, e.full_w, e.full_h, std::move(e.texels_kept));
+    std::vector<u32>().swap(e.texels_kept);
+}
+
+TexEntry *memory_texture(const TexSource &src) {
     u64 sig = 0x5D2;
     sig = mix(sig, src.psm | (src.tw << 8) | (src.th << 12) | (src.cpsm << 16) | (src.csa << 20) | (src.levels << 26));
     sig = mix(sig, src.w | (static_cast<u64>(src.h) << 32));
@@ -1661,7 +1810,14 @@ const TexEntry *memory_texture(const TexSource &src) {
             at += static_cast<std::size_t>(w) * hh;
         }
         TexEntry e;
+        e.max_alpha = 0;
+        for (const u32 c : g_decoded) e.max_alpha = std::max(e.max_alpha, c >> 24);
         if (g_ord) {
+            if (pack::any() || pack::dumping()) name_texture(e, src);
+            if (g_aniso && src.levels == 1) {  // smaller levels for the slanted view, which the game has not made
+                e.levels = pack::add_levels(g_decoded, src.w, src.h, 7);
+                total = g_decoded.size();
+            }
             const u32 texels = static_cast<u32>(total);
             e.heap = heap_take(texels);
             if (e.heap == ~0u) {
@@ -1681,10 +1837,8 @@ const TexEntry *memory_texture(const TexSource &src) {
         if (FAILED(g_dev->CreateTexture2D(&d, init, &e.tex))) return nullptr;
         g_dev->CreateShaderResourceView(e.tex, nullptr, &e.srv);
         }
-        e.levels = src.levels;
-        e.max_alpha = 0;
-        for (const u32 c : g_decoded) e.max_alpha = std::max(e.max_alpha, c >> 24);
-        it = g_textures.emplace(h, e).first;
+        e.levels = std::max(e.levels, src.levels);
+        it = g_textures.emplace(h, std::move(e)).first;
         NLOG("texture %X bw %u psm %02X %ux%u levels %u from memory", src.bp[0], src.bw[0], src.psm, src.w, src.h, src.levels);
     } else {
         g_n.tex_hits++;
@@ -1825,6 +1979,7 @@ void start_transfer(u64 value) {
         u32 bp, bw, psm, x, y, w, h;
         transfer_rect(true, bp, bw, psm, x, y, w, h);
         claim_rect(psm, bp, bw, x, y, w, h);
+        if (pack::any() || pack::dumping()) note_sent(psm, bp, bw, x, y, w, h);
         g_n.uploads++, g_n.upload_pixels += static_cast<u64>(w) * h;
     } else if (dir == 1) {
         g_xfer.active = true;
@@ -2188,6 +2343,7 @@ struct TexUse {
     ID3D11ShaderResourceView *srv = nullptr;
     u32 kind = 0, levels = 1, max_alpha = 255, scale = 1;
     u32 heap = 0, w = 0, h = 0;  // of a texture from memory on the ordered path
+    bool pack = false;           // it is a replacement, `scale` times as large; w and h are the game's
 };
 
 bool resolve_texture(const Context &c, const Target *drawn, const Target *drawn_depth, TexUse &out) {
@@ -2288,9 +2444,22 @@ bool resolve_texture(const Context &c, const Target *drawn, const Target *drawn_
         src.h = std::min<u32>(src.h, (static_cast<u32>(yhi) + 8) & ~7u);
     }
     out.kind = 0;
-    const TexEntry *e = memory_texture(src);
+    TexEntry *e = memory_texture(src);
     if (!e) return false;
     out.srv = e->srv, out.levels = e->levels, out.max_alpha = e->max_alpha, out.heap = e->heap, out.w = src.w, out.h = src.h;
+    if (e->named) {
+        count_for_dump(*e);
+        if (pack::File *f = e->file; f && ps2::tex_pack_on() && on_card(f->large ? *f->large : *f)) {
+            const pack::File &of = f->large ? *f->large : *f;
+            out.pack = true, out.heap = of.heap, out.levels = of.levels, out.scale = of.times * (of.w / f->w), out.w = f->w, out.h = f->h;
+            // of a texture's smaller size the picture is that many times larger: more than 16 is of no use far away
+            for (; out.scale > 16 && !(out.scale & 1u) && out.levels > 1; --out.levels, out.scale /= 2) {
+                const u32 size = out.w * out.scale * out.h * out.scale;
+                out.heap += size;
+            }
+            if (out.scale > 31) out.pack = false, out.heap = e->heap, out.levels = e->levels, out.scale = 1, out.w = src.w, out.h = src.h;
+        }
+    }
     return true;
 }
 
@@ -2506,6 +2675,13 @@ void add_to_group(const Context &c, u32 attr, Target *tc, Target *tz, const TexU
     const auto bit = [](bool on, u32 at) { return on ? 1u << at : 0u; };
     const u32 flags = bit(tme && colour, 0) | bit((c.tex0 >> 34) & 1u, 1) | bit((attr >> 5) & 1u, 2) | bit(!mip && mmag, 3) | bit((c.fba & 1u) && framekind != 1, 4) | bit((R.dthe & 1u) && g_opt.dither, 5) |
                       bit(R.colclamp & 1u, 6) | bit((c.test >> 14) & 1u, 7) | bit((c.test >> 15) & 1u, 8) | bit((R.texa >> 15) & 1u, 9) | bit(mip, 10) | bit(c.tex1 & 1u, 11) | bit(R.pabe & 1u, 12);
+    // The finer way to read a texture: for a pack's always; with PS2_ANISO for the game's own where it filters, but not for what lies flat before
+    // the eye (menus, texts, the panel), which has no slant.
+    bool fine = tex.pack;
+    if (g_aniso && !fine && (flags & 1u) && !tex.kind && g_bvpp == 3 && (mmag || mmin == 1 || mmin >= 4)) {
+        const float q0 = g_bv[0].q;
+        for (std::size_t k = 0; k < g_bv.size() && !fine; ++k) fine = g_bv[k].q != q0;
+    }
     const u32 zformat = zpsm == PSMZ24 ? 1u : zpsm == PSMZ16 || zpsm == PSMZ16S ? 2u : 0u;
     // What kind is it, and is it large enough for a shader of its own?
     Kind kind;
@@ -2523,14 +2699,14 @@ void add_to_group(const Context &c, u32 attr, Target *tc, Target *tz, const TexU
         }
         area *= static_cast<float>(size_of.s * size_of.s);
         const bool texture = flags & 1u, depth = tz && (ztst >= 2 || wz), write = colour && keep != 0xFFFFFFFFu;
-        const u32 ts = !tex.kind || tex.scale == 1 ? 0u : tex.scale == size_of.s ? 1u : 2u;
+        const u32 ts = tex.scale == 1 ? 0u : tex.scale == size_of.s ? 1u : 2u;
         Kind &k = kind;
         k.a = (texture ? flags : flags & ~(1u | 2u | 8u | 512u | 1024u | 2048u)) | (test << 15) | (test ? (static_cast<u32>(c.test >> 12) & 3u) << 19 : 0u) | bit(depth && wz, 26) | bit(g_bvpp != 3, 29) | bit(cflat, 31);
         if (texture) k.a |= ((static_cast<u32>(c.tex0 >> 35) & 3u) << 13) | (tex.kind << 21) | bit(q1, 30);
         k.a |= (depth ? ztst : 1u) << 24;
         if (depth) k.a |= zformat << 27;
         k.b = (write && ((attr >> 6) & 1u) ? static_cast<u32>(c.alpha) & 0xFFu : 256u) | (framekind << 9) | ((!write ? 1u : keep ? 2u : 0u) << 15) | bit(zflat, 17) | (size_of.s << 26);
-        if (texture) k.b |= ((static_cast<u32>(c.clamp) & 3u) << 11) | ((static_cast<u32>(c.clamp >> 2) & 3u) << 13) | (ts << 18) | (mip ? (mmin << 20) | (mmag << 23) | ((static_cast<u32>(c.tex1 >> 19) & 3u) << 24) : 0u);
+        if (texture) k.b |= ((static_cast<u32>(c.clamp) & 3u) << 11) | ((static_cast<u32>(c.clamp >> 2) & 3u) << 13) | (ts << 18) | (mip ? (mmin << 20) | (mmag << 23) | ((static_cast<u32>(c.tex1 >> 19) & 3u) << 24) : 0u) | bit(fine, 29);
 }
     Group &g = g_group;
     if (g.count && g_lists && g_group_pieces + pieces > kEntries) flush_group();
@@ -2589,13 +2765,15 @@ void add_to_group(const Context &c, u32 attr, Target *tc, Target *tz, const TexU
     q.a[0] = flags | ((static_cast<u32>(c.tex0 >> 35) & 3u) << 15) | (test << 17) | ((static_cast<u32>(c.test >> 4) & 0xFFu) << 21) | ((static_cast<u32>(c.test >> 12) & 3u) << 29);
     q.a[1] = colour ? keep : 0xFFFFFFFFu;
     q.a[2] = (static_cast<u32>(c.alpha) & 0xFFu) | bit(!((attr >> 6) & 1u), 8) | ((static_cast<u32>(c.alpha >> 32) & 0xFFu) << 9) | (framekind << 17) | (tex.kind << 19) | ((tz ? ztst : 1u) << 22) | bit(tz && wz, 24) | (zformat << 25) |
-             bit(g_bvpp != 3, 27) | bit(early, 28);
+             bit(g_bvpp != 3, 27) | bit(early, 28) | bit(fine, 29);
     q.a[3] = tex.heap;
     q.b[0] = (static_cast<u32>(R.fogcol) & 0xFFFFFFu) | ((static_cast<u32>(R.texa) & 0xFFu) << 24);
     q.b[1] = (static_cast<u32>(R.texa >> 32) & 0xFFu) | (std::min<u32>(static_cast<u32>(c.tex0 >> 26) & 0xFu, 10u) << 8) | (std::min<u32>(static_cast<u32>(c.tex0 >> 30) & 0xFu, 10u) << 12) |
              ((static_cast<u32>(c.clamp) & 3u) << 16) | ((static_cast<u32>(c.clamp >> 2) & 3u) << 18) | (mxl << 20) | (mmin << 23) | (mmag << 26) | ((static_cast<u32>(c.tex1 >> 19) & 3u) << 27) | (size_of.s << 29);
-    q.b[2] = tex.w | (tex.h << 12) | (std::min(tex.levels, 7u) << 24) | ((tex.kind ? tex.scale : 1u) << 27);
-    q.b[3] = static_cast<u32>(static_cast<s32>(static_cast<u32>(c.tex1 >> 32) << 20) >> 20);
+    q.b[2] = tex.w | (tex.h << 12) | (std::min(tex.levels, 7u) << 24) | ((tex.kind || tex.pack ? tex.scale : 1u) << 27);
+    // The GS picks the smaller levels for its own number of pixels; with more of them each level comes in that much further away.
+    static constexpr s32 kFiner[8] = {0, 0, 16, 25, 32, 37, 41, 45};  // 16 * log2(scale)
+    q.b[3] = static_cast<u32>((static_cast<s32>(static_cast<u32>(c.tex1 >> 32) << 20) >> 20) - (g_lod_scale ? kFiner[size_of.s] : 0));
     q.c[0] = (static_cast<u32>(c.clamp >> 4) & 0x3FFu) | ((static_cast<u32>(c.clamp >> 14) & 0x3FFu) << 16);
     q.c[1] = (static_cast<u32>(c.clamp >> 24) & 0x3FFu) | ((static_cast<u32>(c.clamp >> 34) & 0x3FFu) << 16);
     q.c[2] = static_cast<u32>(R.dimx), q.c[3] = static_cast<u32>(R.dimx >> 32);
@@ -3504,7 +3682,6 @@ void gif_transfer(int path, const u8 *data, u32 qwc) {
 PrivRegs g_regs{};
 bool g_have_regs = false;
 u64 g_presented = 0;
-LARGE_INTEGER g_freq{};
 double g_busy_ms = 0.0, g_xsync_ms = 0.0;
 double g_busy_part[4] = {};  // GIF data, downloads, vertical blank, picture
 
@@ -3697,6 +3874,23 @@ void present() {
                            {0, 0, static_cast<float>(g_overlay_w), static_cast<float>(g_overlay_h)}};
         quad_pass(g_back, nullptr, g_win_w, g_win_h, g_ps_overlay, g_overlay_srv, qc, g_blend_over, g_ds_off);
     }
+    // a test: PS2_NATIVE_PRESENT_DUMP=<file.ppm>: the 100th picture as it goes to the window
+    static const std::string keep = os::env("PS2_NATIVE_PRESENT_DUMP");
+    if (!keep.empty() && g_presented == 100) {
+        ID3D11Texture2D *from = nullptr, *to = make_texture(g_win_w, g_win_h, DXGI_FORMAT_R8G8B8A8_UNORM, 0, D3D11_USAGE_STAGING, D3D11_CPU_ACCESS_READ);
+        D3D11_MAPPED_SUBRESOURCE m{};
+        if (to && SUCCEEDED(g_swap->GetBuffer(0, __uuidof(ID3D11Texture2D), reinterpret_cast<void **>(&from)))) {
+            g_ctx->CopyResource(to, from);
+            if (SUCCEEDED(g_ctx->Map(to, 0, D3D11_MAP_READ, 0, &m))) {
+                std::ofstream out(os::path(keep), std::ios::binary);
+                out << "P6\n" << g_win_w << ' ' << g_win_h << "\n255\n";
+                for (u32 y = 0; y < g_win_h; ++y)
+                    for (u32 x = 0; x < g_win_w; ++x) out.write(static_cast<const char *>(m.pData) + static_cast<std::size_t>(y) * m.RowPitch + x * 4, 3);
+                g_ctx->Unmap(to, 0);
+            }
+        }
+        release(from), release(to);
+    }
     const HRESULT hr = g_swap->Present(0, 0);
     if (FAILED(hr) || (test && g_presented == 100)) {
         static int said = 0;
@@ -3749,6 +3943,9 @@ void print_stats(const char *when) {
                  when, u(g_frame), u(n.batches), u(n.draws), u(n.prims), u(n.readbacks), u(n.readback_pixels), u(n.loads), u(n.load_pixels), u(n.dead_rows), u(n.clears), u(n.decodes),
                  u(n.decode_pixels), u(n.tex_hits), u(n.direct), u(n.feedback), u(n.uploads), u(n.upload_pixels), u(n.downloads), u(n.sw_batches), u(n.sw_inexact), u(n.two_pass), u(n.over_batches), u(n.unsupported), u(n.shuffles), u(n.moved_rows), u(n.converted_pages), u(n.gone_pages), u(n.partial_rows),
                  u(g_lines), u(g_points), g_targets.size(), g_textures.size());
+    if (g_pack_uploads)
+        std::fprintf(stderr, "[textures] %llu pictures brought to the card, %.1f ms in all, the longest %.2f ms; %u MB there now, room for %u MB\n", static_cast<unsigned long long>(g_pack_uploads), g_pack_ms, g_pack_worst_ms,
+                     g_pack_texels >> 18, (g_heap_texels - kHeapOwn) >> 18);
     std::fprintf(stderr, "[native]   ms a frame: all %.2f", g_busy_ms / static_cast<double>(std::max<u64>(g_frame, 1)));
     for (int i = 0; i < kTimes; ++i) std::fprintf(stderr, ", %s %.2f", kTimeNames[i], g_time[i] / static_cast<double>(std::max<u64>(g_frame, 1)));
     const double fr = static_cast<double>(std::max<u64>(g_frame, 1));
@@ -3946,6 +4143,7 @@ void b_vsync(const PrivRegs &regs) {
         }
     }
     ++g_frame;
+    g_pack_sent = 0;
     age_textures();
     // a buffer nothing drew into for a while gives its memory back
     if (g_frame % 64 == 0)
@@ -4043,9 +4241,14 @@ u32 fitting_scale() {
     // What a picture of a heavy race then costs, fitted to two cards at 1x to 4x (a small integrated one: 5.42 ms here, 14 34 63 99 ms a picture;
     // a large one: 0.06 and 1.4 2.4 5.9 8.7): the sums of the pixels, and what grows with the size of the buffers. Two thirds of a
     // refresh may go to it, for the card also waits for the game now and then.
-    constexpr double sums[kMaxScale] = {1.0, 2.3, 4.4, 6.9};
+    constexpr double sums[kMaxScale] = {1.0, 2.3, 4.4, 6.9, 10.2, 14.0};  // (5x and 6x carried on from these)
+    // no more than the display can show (448 lines each), but up to 4x on any: that much still smooths the edges
+    MONITORINFO mi{};
+    mi.cbSize = sizeof mi;
+    const HMONITOR screen = MonitorFromWindow(g_hwnd, MONITOR_DEFAULTTOPRIMARY);
+    const u32 lines = GetMonitorInfoW(screen, &mi) ? static_cast<u32>(mi.rcMonitor.bottom - mi.rcMonitor.top) : 1080u, most = std::clamp((lines + 447) / 448, 4u, kMaxScale);
     u32 fits = 1;
-    for (u32 s = 2; s <= kMaxScale; ++s)
+    for (u32 s = 2; s <= most; ++s)
         if (best * 2.64 * sums[s - 1] + 0.9 + 0.5 * s * s <= 11.0) fits = s;
     std::fprintf(stderr, "[native] the card takes %.2f ms over the measure: internal resolution %ux (%.0f ms spent)\n", best, fits, spent());
     return fits;
@@ -4164,7 +4367,11 @@ double b_busy_ms() { return g_busy_ms; }
 void b_close() {
     if (!g_dev) return;
     if (g_opt.stats) print_stats("end,");
+    if (g_pack_uploads)
+        std::fprintf(stderr, "[textures] %llu pictures brought to the card, %.1f ms in all, the longest %.2f ms; %u MB there at the end, room for %u MB\n", static_cast<unsigned long long>(g_pack_uploads), g_pack_ms, g_pack_worst_ms,
+                     g_pack_texels >> 18, (g_heap_texels - kHeapOwn) >> 18);
     close_device();
+    pack::close();
 }
 
 const Backend kBackend = {

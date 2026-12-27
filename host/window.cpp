@@ -1301,7 +1301,7 @@ void open_menu(const char *why) {
     g_menu.set_renderer_entry(ps2::gs::offered_backend() && g_gpu_present);
     {
         const std::string pack = ps2::os::env("PS2_TEX_PACK");
-        g_menu.set_tex_pack_row(!pack.empty() && pack != "0");
+        g_menu.set_tex_pack_row((!pack.empty() && pack != "0") || ps2::tex_pack_loaded());  // (the native renderer has a folder of its own for them)
     }
     g_menu.set_tex_pack_usable(ps2::tex_pack_loaded());
     g_menu.set_key_rows(keymap::kChangeableCount);

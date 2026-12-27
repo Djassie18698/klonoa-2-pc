@@ -217,9 +217,9 @@ std::string entry_text(int i, const Values &v, bool quit_armed, bool usable) {
     case Command::load: return "Quick load";
     case Command::look: return "Picture look:  < " + v.look + " >";
     case Command::scale: {
-        static const char *const kSize[] = {" (480p)", " (720p)", " (1080p)", " (4K)"};
+        static const char *const kSize[] = {" (480p)", " (720p)", " (1080p)", " (1440p)", " (4K)"};
         const int n = std::max(v.scale_next, 1);
-        return "Resolution:  < " + std::to_string(n) + "x" + (n <= 4 ? kSize[n - 1] : "") + " >";
+        return "Resolution:  < " + std::to_string(n) + "x" + (n <= 5 ? kSize[n - 1] : "") + " >";
     }
     case Command::tex_pack:
         if (!v.tex_pack_loaded) return "Texture pack: no usable files found";

@@ -1182,7 +1182,12 @@ if(WIN32 AND NOT EMSCRIPTEN)
         COMMAND ${CMAKE_COMMAND} -DSRC=${CMAKE_SOURCE_DIR}/runtime/src/gs/native/native_shaders.hlsl -DOUT=${PS2_NATIVE_HLSL} -DNAME=kNativeHlsl -P ${CMAKE_SOURCE_DIR}/cmake/embed.cmake
         DEPENDS runtime/src/gs/native/native_shaders.hlsl cmake/embed.cmake VERBATIM)
     if(NOT PS2_PREBUILT)
-        target_sources(ps2runtime PRIVATE runtime/src/gs/native/native_backend.cpp "${PS2_NATIVE_HLSL}")
+        target_sources(ps2runtime PRIVATE runtime/src/gs/native/native_backend.cpp runtime/src/gs/native/texture_pack.cpp "${PS2_NATIVE_HLSL}")
+        # the PNG reader of its texture packs, where the painter has not brought it along
+        get_target_property(PS2_RUNTIME_FILES ps2runtime SOURCES)
+        if(NOT "runtime/src/gs/gpu/pcsx2tex.cpp" IN_LIST PS2_RUNTIME_FILES)
+            target_sources(ps2runtime PRIVATE runtime/src/gs/gpu/pcsx2tex.cpp)
+        endif()
     endif()
     target_compile_definitions(ps2runtime ${PS2_API} PS2_GS_NATIVE)
     target_link_libraries(ps2runtime ${PS2_API} d3d11 dxgi dxguid d3dcompiler)
