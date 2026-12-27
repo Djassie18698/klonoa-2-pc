@@ -14,7 +14,8 @@
 // section starts; after the last section the program ends.
 //
 // The numbers are the program's bit for bit, the EFU's lengths included (vu1_simd.hpp); `PS2_VU1_NATIVE=water=verify` checks that.
-// The first start of a frame (MSCAL, through the prologue the strip modules share) sets up the constants and stays the program's.
+// The first start of a frame (MSCAL, through the stub behind the prologue the strip modules share) moves the constants to where they stay,
+// fills the fixed quadwords of the vertices in the three buffers and does the first row.
 
 #include "vu1_simd.hpp"
 
@@ -22,7 +23,7 @@ namespace {
 
 using namespace sd2vu;
 
-constexpr std::uint32_t kResume = 0x22E8, kEnd = 0x2390;
+constexpr std::uint32_t kStub = 0x1530, kResume = 0x22E8, kEnd = 0x2390;
 constexpr std::uint32_t kPoints = 78, kDepths = 98, kDepthFloats = 103, kRow = 20;  // quadwords of data memory; points in a row
 constexpr unsigned kLanes = 24, kStored = 21;  // the program works one point past the row (its loop is pipelined) and stores it
 constexpr std::uint32_t kLayer = 138, kBuffer = 276;
@@ -177,33 +178,68 @@ __attribute__((noinline)) void row(Call &c, const Out &out) {
 // The next section: 19 columns on.
 __attribute__((noinline)) std::uint32_t next_section(std::uint32_t column) { return as_bits(_mm_cvtss_f32(_mm_add_ss(_mm_set_ss(_mm256_cvtss_f32(splat(column))), _mm_set_ss(19.0f)))); }
 
-bool run_water(Call &c) {
-    if (c.pc != kResume) return false;
+// The constants of a frame, from the packet (58-75) to their places.
+void set_up(Call &c) {
     Vu0Regs &r = c.r;
-    // the buffers are used in turn
-    std::uint32_t current = word(c, 68, 0) & 0xFFFFu, following = word(c, 69, 0) & 0xFFFFu, last = word(c, 67, 0) & 0xFFFFu;
-    for (const std::uint32_t b : {current, following, last})
-        if (b < kDepthFloats + kLanes || b + kBuffer > kQwords) return false;  // not the layout this was written for: the program itself
-    const std::uint32_t rows = (r.vi[3] - 1u) & 0xFFFFu;
-    std::uint32_t first_at = 8, second_at = 5;
-    store_u32(at(c, 67), current), store_u32(at(c, 68), following), store_u32(at(c, 69), last);
+    std::uint8_t in[18][16];
+    std::memcpy(in, at(c, 58), sizeof in);
+    const auto from = [&](std::uint32_t q) { return in[q - 58]; };
+    const auto lanes = [&](unsigned reg, std::uint32_t q, unsigned first, unsigned count) { std::memcpy(&r.vf[reg].w[first], from(q) + first * 4, count * 4); };
+    lanes(1, 62, 1, 1), lanes(2, 64, 0, 3), lanes(3, 65, 0, 4), lanes(6, 75, 1, 2);
+    std::memcpy(at(c, 65), from(72), 12), std::memcpy(at(c, 72), from(71), 12), std::memcpy(at(c, 77), from(70), 12);
+    std::memcpy(at(c, 70), from(73), 16), std::memcpy(at(c, 71), from(74), 16);
+    std::memcpy(at(c, 60), from(67), 16), std::memcpy(at(c, 61), from(68), 16), std::memcpy(at(c, 62), from(69), 16);
+    for (unsigned i = 0; i < 4; ++i) std::memcpy(at(c, 73 + i), from(58 + i), 16);
+    std::memcpy(at(c, 58), from(65), 4), std::memcpy(at(c, 58) + 8, from(65) + 8, 8);
+    std::memcpy(at(c, 59), from(66), 16);
+    store_u32(at(c, 59) + 8, static_cast<std::uint32_t>(_mm_extract_epi32(to_int(_mm_loadu_ps(reinterpret_cast<const float *>(from(66)))), 2)));
+    store_u32(at(c, 66) + 4, load_u32(from(63) + 4) & 0xFFFFu);
+    // the colours, which stay the same
+    for (std::uint32_t q = 190; q < 190 + 40 * 3; q += 3)
+        for (std::uint32_t b = 0; b < 3 * kBuffer; b += kBuffer) std::memcpy(at(c, q + b), from(73), 16), std::memcpy(at(c, q + b + kLayer), from(74), 16);
+    for (unsigned i = 0; i < 4; ++i) r.vf[7].w[i] = i < 3 ? 0xBF800000u : 0u;
+}
+
+bool run_water(Call &c) {
+    Vu0Regs &r = c.r;
+    if (c.pc == kEnd) {  // started again after the last section: it only counts that
+        r.vi[1] = static_cast<std::uint16_t>(r.vi[1] + 1u);
+        store_u32(at(c, 0), r.vi[1]);
+        r.tpc = kEnd;
+        return true;
+    }
+    const bool first = c.pc == kStub || c.pc == 0x1580;
+    if (!first && c.pc != kResume) return false;
+    std::uint32_t current = 0, following = 0, last = 0, first_at = 8, second_at = 5, rows = 0;
+    if (first) {
+        set_up(c);
+    } else {
+        // the buffers are used in turn
+        current = word(c, 68, 0) & 0xFFFFu, following = word(c, 69, 0) & 0xFFFFu, last = word(c, 67, 0) & 0xFFFFu;
+        for (const std::uint32_t b : {current, following, last})
+            if (b < kDepthFloats + kLanes || b + kBuffer > kQwords) return false;  // not the layout this was written for: the program itself
+        rows = (r.vi[3] - 1u) & 0xFFFFu;
+        store_u32(at(c, 67), current), store_u32(at(c, 68), following), store_u32(at(c, 69), last);
+    }
     if (rows) {
         r.vi[3] = static_cast<std::uint16_t>(rows);
     } else {
-        // the last row of a section is out
-        const std::uint32_t sections = (word(c, 66, 1) - 1u) & 0xFFFFu;
-        ps2::vu1native::kick(c, 62);
-        ps2::vu1native::kick(c, 62);
-        {
-            const VuFloat mode;
-            r.vf[7].w[0] = next_section(r.vf[7].w[0]);
-        }
-        store_u32(at(c, 66) + 4, sections);
-        if (!sections) {
-            r.vi[3] = 0;
-            r.vi[1] = 0;
-            r.tpc = kEnd;
-            return true;
+        if (!first) {
+            // the last row of a section is out
+            const std::uint32_t sections = (word(c, 66, 1) - 1u) & 0xFFFFu;
+            ps2::vu1native::kick(c, 62);
+            ps2::vu1native::kick(c, 62);
+            {
+                const VuFloat mode;
+                r.vf[7].w[0] = next_section(r.vf[7].w[0]);
+            }
+            store_u32(at(c, 66) + 4, sections);
+            if (!sections) {
+                r.vi[3] = 0;
+                r.vi[1] = 0;
+                r.tpc = kEnd;
+                return true;
+            }
         }
         // tags and fixed quadwords of the three buffers
         current = 184, following = current + kBuffer, last = following + kBuffer;
@@ -233,6 +269,6 @@ bool run_water(Call &c) {
 
 // what lives across a resume: the eye, the scales, the row and the column
 const ps2::vu1native::Register g_water({"water", "SLUS-20686", 0x1580, 453 * 8, 0x412A0DC2F2470CD5ull, run_water, true, 1u << 7,
-                                        "vf1.y vf2.xyz vf3.y vf4.y vf6.yz vi3"});
+                                        "@22E8 vf1.y vf2.xyz vf3.y vf4.y vf6.yz vi3 @2390 vi1", kStub});
 
 }

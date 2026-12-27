@@ -231,6 +231,12 @@ inline void store_xyz(std::uint8_t *p, __m128 v) {
     _mm_storeu_ps(f, _mm_blend_ps(v, _mm_loadu_ps(f), 8));
 }
 
+// The clipper (vu1_clipper.cpp) for a strip module that has a triangle to cut: it reads qwords 74 to 79 as the program's own caller
+// leaves them and the triangle's three packet entries, and kicks what is left. VuFloat must hold. Where the program's caller keeps its registers during the
+// call (kSaveArea up to kSaveEnd) nothing is written: only the clipper itself reads them back.
+void clip_triangle(Call &c);
+constexpr std::uint32_t kSaveArea = 80, kSaveEnd = 99;
+
 // One quadword at a time.
 using V = __m128;
 
@@ -247,6 +253,14 @@ inline float divide(float a, float b) {
     if ((as_bits(b) & 0x7F800000u) == 0) return as_float(((as_bits(a) ^ as_bits(b)) & 0x80000000u) | 0x7F7FFFFFu);
     const float q = a / b;
     return (as_bits(q) & 0x7F800000u) == 0x7F800000u ? as_float((as_bits(q) & 0x80000000u) | 0x7F7FFFFFu) : q;
+}
+
+// CLIPw: six more bits in the flag, +x -x +y -y +z -z from bit 0.
+inline std::uint32_t outside(V v) {
+    const V w = _mm_andnot_ps(_mm_set1_ps(-0.0f), www(v));
+    const unsigned more = static_cast<unsigned>(_mm_movemask_ps(_mm_cmpgt_ps(v, w))), less = static_cast<unsigned>(_mm_movemask_ps(_mm_cmplt_ps(v, _mm_sub_ps(_mm_setzero_ps(), w))));
+    const auto spread = [](unsigned m) { return (m & 1u) | (m & 2u) << 1 | (m & 4u) << 2; };
+    return spread(more) | spread(less) << 1;
 }
 
 }

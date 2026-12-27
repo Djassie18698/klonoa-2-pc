@@ -2469,6 +2469,10 @@ void vu0_vi_written(unsigned reg) {
     run_reference(0, g_cpu.vu0.tpc);
 }
 
+void native_report() {
+    if (g_vu1_native) g_vu1_native->report();
+}
+
 void run(int n, std::uint32_t address) {
     if (n == 0) {
         if (vu0_polling()) return;

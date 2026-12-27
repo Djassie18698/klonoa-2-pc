@@ -51,6 +51,8 @@ struct Module {
     std::uint32_t entry = 0;    // one more place the module is started at, outside its own code (a stub that jumps to it); 0: none
     bool inner = false;         // a subroutine of other programs (JALR to `address`), which goes back through a register: the handler takes
                                 // its place in the middle of a program, and sets `tpc` to where that goes on
+    std::uint32_t scratch = 0, scratch_end = 0;  // quadwords of data memory in which the program only keeps something for itself while it
+                                                 // runs: not compared, and in strict mode overwritten before each run like the registers
 };
 
 struct Register {
@@ -89,6 +91,7 @@ struct Hook {
     bool (*inner)(std::uint32_t pc);
     std::uint32_t (*returns_to)();  // where the module asked last goes back to, when it is compared
     bool (*dispatch_inner)(Vu0Regs &r, std::uint8_t *mem, const std::uint8_t *code, std::uint32_t generation, std::uint32_t pc, std::uint32_t top, std::uint32_t itop);
+    void (*report)();  // the counts, at the end of a run (a run with threads ends without its exit handlers)
 };
 void set_hook(const Hook *hook);  // defined in vu_micro.cpp
 
