@@ -17,6 +17,11 @@
 //   a craft: +0x30 it has finished, +0x5C0 the player's number (-1: the game's own rider), +0x840 where it is,
 //            +0x1054 the driver of the game's own riders (+0xD80 what it does: 0 nothing, 2 and 3 it races)
 //            +0x994 its lap, +0x1004 its place on the course: segment, point, how far to the next point (0..1)
+//            +0x7E8 its rider, +0x270 the way it points, +0x88 -> +0x30 it is in the air
+//   in Training the event has +0x3B0 the lesson, +0x3B4 what it does (1 shows the demo, 3 the player tries, 4 passed, 5 not passed), +0x3B8 the
+//            lessons, 0xA0 bytes each (+0x00 the name, +0x64 the names and +0x70 the numbers of the stunts to do, +0x88 the stunt off a ramp:
+//            0 flat spin, 1 barrel roll, 2 flip, +0x8C how full the meter has to be, +0x90 hydroplane), +0x3CC and +0x3D0 which craft is
+//            the player's and which the demo's
 //   a segment: +0x00 flags (closed for), +0x08 flags (open for), +0x1C its first point, +0x24 how many segments follow,
 //              +0x30 -> pointers to them
 //   a point: +0x10 the middle of the course there, +0x60 the length to the next one, +0x90 the next one (0: the segment ends)
@@ -198,6 +203,161 @@ bool target(std::uint32_t event, const Place &place, std::uint32_t lap, float x,
     return true;
 }
 
+void press(native::Pad &pad, int button) {
+    pad.buttons = static_cast<std::uint16_t>(pad.buttons | 1u << button);
+    pad.pressure[button] = 0xFF;
+}
+
+// ---- Training: every lesson shows how it is done first. The driver watches the demo's craft and then rides the same way at the same speed,
+// leaning as it did; for the stunts it enters what the lesson says.
+
+struct Seen {
+    float x, y, z, speed, nose;
+};
+
+struct Lesson {
+    static constexpr std::size_t kMost = 60 * 180;
+    Seen way[kMost];
+    std::size_t count = 0, at = 0;
+    std::uint32_t state = 0, lesson = ~0u;
+    std::uint64_t frame = 0, stunt_from = 0;
+    float x = 0, z = 0, dx = 0, dz = 0, turning = 0;
+    int tries = 0, stunts = 0, ramp = 0;
+    bool in_air = false;
+    const char *keys = "";
+} g_lesson;
+
+std::string text(std::uint32_t at) {
+    std::string s;
+    if (at >= 0x00100000u && at < 0x02000000u)
+        for (std::uint32_t i = 0; i < 40; ++i) {
+            const char c = static_cast<char>(ld8(at + i));
+            if (c < ' ') break;
+            s += c;
+        }
+    return s;
+}
+
+// the arrows of a chain of stunts, after its first one
+const char *chain(std::uint32_t stunt) {
+    switch (stunt) {
+    case 42: return "uu";  // handlebar handstand
+    case 20: return "du";  // lightning rod
+    case 21: return "rr";  // body variable
+    case 54: return "lr";  // metronome
+    case 74: return "ll";  // whirlybird
+    default: return "";
+    }
+}
+
+// True while a lesson is on.
+bool lesson(std::uint32_t event, native::Pad &pad) {
+    Lesson &l = g_lesson;
+    const std::uint32_t state = ld32(event + 0x3B4u), number = ld32(event + 0x3B0u), lessons = ld32(event + 0x3B8u);
+    if (!pointer(lessons) || number >= ld32(event + 0x3BCu) || state == 0 || state > 5) return false;
+    const std::uint32_t entry = lessons + number * 0xA0u;
+    const std::uint32_t craft = ld32(event + 0x1B8u + 4u * (ld32(event + (state == 1 ? 0x3D0u : 0x3CCu)) & 7u));
+    if (!pointer(craft)) return false;
+    const std::uint64_t now = frames_run();
+    if (state != l.state || number != l.lesson) {
+        if (number != l.lesson) l.tries = 0;
+        if (state == 1) l.count = 0;
+        if (state == 3) ++l.tries;
+        if (state >= 3)
+            std::fprintf(stderr, "[autopilot] lesson %u (%s): %s at frame %llu\n", number + 1u, text(ld32(entry)).c_str(), state == 3 ? "trying it" : state == 4 ? "PASSED" : "not passed",
+                         static_cast<unsigned long long>(now));
+        l.state = state;
+        l.lesson = number;
+        l.at = 0;
+        l.dx = l.dz = l.turning = 0;
+        l.x = f32(craft + 0x840u);
+        l.z = f32(craft + 0x848u);
+        l.in_air = false;
+        l.keys = "";
+        l.ramp = 0;
+        l.frame = now;
+    }
+    if (state != 1 && state != 3) return true;
+    const float x = f32(craft + 0x840u), y = f32(craft + 0x844u), z = f32(craft + 0x848u), nose = f32(craft + 0x274u);
+    static int steer = 0, lean = 0;
+    static bool gas = false;
+    if (now != l.frame) {
+        const float was_x = l.dx, was_z = l.dz;
+        l.dx = l.dx * 0.6f + (x - l.x) * 0.4f;
+        l.dz = l.dz * 0.6f + (z - l.z) * 0.4f;
+        l.x = x;
+        l.z = z;
+        l.frame = now;
+        const float speed = std::hypot(l.dx, l.dz);
+        if (state == 1) {
+            if (l.count < Lesson::kMost) l.way[l.count++] = {x, y, z, speed, nose};
+            return true;
+        }
+        float nearest = 1e30f;
+        const std::size_t from = l.at;
+        for (std::size_t i = from; i < l.count && i < from + 90; ++i)
+            if (const float off = std::hypot(l.way[i].x - x, l.way[i].z - z); off < nearest) nearest = off, l.at = i;
+        steer = lean = 0;
+        gas = l.count == 0 || l.at + 1 >= l.count;  // no demo: just on
+        if (l.at + 1 < l.count) {
+            std::size_t to = l.at;
+            while (to + 1 < l.count && std::hypot(l.way[to].x - x, l.way[to].z - z) < 10 + speed * 14) ++to;
+            const float wx = l.way[to].x - x, wz = l.way[to].z - z;
+            const float hx = speed > 0.1f ? l.dx : f32(craft + 0x270u), hz = speed > 0.1f ? l.dz : f32(craft + 0x278u);
+            const float angle = std::atan2(hx * wz - hz * wx, hx * wx + hz * wz);
+            l.turning = l.turning * 0.8f + (speed > 0.1f ? std::atan2(was_x * l.dz - was_z * l.dx, was_x * l.dx + was_z * l.dz) : 0) * 0.2f;
+            const float amount = (angle * 2 - l.turning * 20) * (speed < 0.6f ? 0.6f : speed);
+            steer = static_cast<int>(127.0f * (amount > 1 ? 1 : amount < -1 ? -1 : amount));
+            const Seen &there = l.way[l.at + 25 < l.count ? l.at + 25 : l.count - 1], &here = l.way[l.at + 3 < l.count ? l.at + 3 : l.count - 1];
+            gas = there.speed > 0.15f && speed < there.speed + 0.05f;
+            float push = (here.nose - nose) * 5;                       // up with the nose: lean back
+            if (here.y < y - 0.6f) push += (here.y - y) * 0.35f;       // the demo dives there
+            if (std::fabs(push) < 0.3f) push = 0;
+            lean = static_cast<int>(127.0f * (push > 1 ? 1 : push < -1 ? -1 : push));
+        }
+        if (ld32(entry + 0x90u) && speed > 1.2f) lean = 127;
+        // stunts
+        const std::uint32_t body = ld32(craft + 0x88u);
+        const bool air = pointer(body) && ld32(body + 0x30u) != 0;
+        const std::uint32_t off_ramp = ld32(entry + 0x88u);
+        l.ramp = !air && nose > 0.2f && speed > 0.6f ? l.ramp + 1 : 0;
+        if (off_ramp <= 2u && l.ramp == 3 && now - l.stunt_from > 60) {
+            l.keys = off_ramp == 0 ? "2ul" : off_ramp == 1 ? "2lr" : "2ud";
+            l.stunt_from = now;
+        }
+        if (air && !l.in_air && off_ramp > 2u && y > 0) {
+            static std::string keys;
+            const bool fill = f32(entry + 0x8Cu) > 0;
+            static const char *const kFirst[] = {"1l", "1r", "1u", "1d", "3l", "3r", "3u", "3d"};
+            keys = fill ? kFirst[l.stunts % 8] : "";
+            if (ld32(entry + 0x70u) == 5u) keys = std::string("1l") + chain(ld32(entry + 0x78u)) + chain(ld32(entry + 0x80u));
+            l.keys = keys.c_str();
+            l.stunt_from = now;
+            ++l.stunts;
+        }
+        l.in_air = air;
+    }
+    if (state == 1) return true;
+    if (gas) press(pad, 14);
+    pad.axes[2] = static_cast<std::uint8_t>(128 - steer);
+    pad.axes[3] = static_cast<std::uint8_t>(128 + lean);
+    // the shoulder button first, then the arrows one after the other
+    if (const std::uint64_t since = now - l.stunt_from; *l.keys) {
+        constexpr std::uint64_t kEach = 8;
+        const std::string keys = l.keys;
+        const std::uint64_t last = 4 + kEach * (keys.size() - 1) + 6;
+        if (since < last) {
+            pad.axes[2] = pad.axes[3] = 128;
+            press(pad, keys[0] == '1' ? 10 : keys[0] == '2' ? 8 : 11);
+            if (since >= 4 && (since - 4) / kEach < keys.size() - 1 && (since - 4) % kEach < 5) {
+                const char arrow = keys[1 + (since - 4) / kEach];
+                press(pad, arrow == 'u' ? 4 : arrow == 'r' ? 5 : arrow == 'd' ? 6 : 7);
+            }
+        }
+    }
+    return true;
+}
+
 }
 
 void autopilot(int player, native::Pad &pad) {
@@ -216,6 +376,10 @@ void autopilot(int player, native::Pad &pad) {
     if (setting.empty() || setting == "0" || player < 0 || player > 1 || (player == 1 && setting != "both")) return;
     Driver &d = g_driver[player];
     std::uint32_t event = 0;
+    if (const std::uint32_t game = ld32(kGame); player == 0 && pointer(game) && pointer(ld32(game + 0x300u)) && pointer(ld32(game + 0x30Cu)) && ld32(ld32(game + 0x30Cu) + 0x30u) == 6u) {
+        if (!lesson(ld32(game + 0x300u), pad)) menu();
+        return;
+    }
     const std::uint32_t craft = craft_of(player, event);
     if (!craft) {
         d = Driver{};
@@ -294,7 +458,7 @@ void autopilot(int player, native::Pad &pad) {
                          static_cast<double>(z), static_cast<double>(speed), d.steer, static_cast<double>(f32(craft + 0x980u)), ld32(craft + 0x990u) + 1u,
                          d.stunts, static_cast<double>(f32(craft + 0x618u)));
         const float left = f32(craft + 0x980u);
-        if (d.gain_since == 0 || lap != d.lap || left < d.left - 15.0f) {  // the way left is counted anew every lap
+        if (d.gain_since == 0 || lap != d.lap || left < d.left - 15.0f || left > d.left + 2000.0f) {  // the way left is counted anew every lap, some frames after the lap
             d.lap = lap;
             d.left = left;
             d.gain_since = now;
