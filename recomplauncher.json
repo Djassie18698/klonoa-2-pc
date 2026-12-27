@@ -7,7 +7,7 @@
     {
       "id": "game",
       "label": "Your disc image (.iso or .chd) of the USA PlayStation 2 release, serial SLUS-20686.",
-      "help": "Other versions of the game are not supported. The game is built from this copy on your PC, which takes about half an hour the first time.",
+      "help": "Other versions of the game are not supported. The game is built from this copy on your PC, which takes a few minutes.",
       "role": "game",
       "formats": [
         {

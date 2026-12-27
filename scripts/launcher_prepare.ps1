@@ -177,7 +177,7 @@ try {
     if ($check -ne 0 -or -not (Test-Path -LiteralPath (Join-Path $portable 'env.ps1'))) {
         $code = Run $powershell "-NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -File `"$script_file`" -ForApp" {
             param($line)
-            if ($line -match '^@app download (\d+) (\d+)') {
+            if ($line -match '^@app download (\d+) (\d{7,})') {
                 $script:stage.Text = 'Downloading the build tools: {0} of {1} MB' -f [int]($Matches[1] / 1MB), [int]($Matches[2] / 1MB)
                 Tick
             }

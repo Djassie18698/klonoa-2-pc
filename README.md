@@ -52,7 +52,7 @@ The numbers come from [`port/splashdown2/progress.json`](port/splashdown2/progre
 
 The release zip works with [RecompLauncher](https://recomplauncher.com): pick your own disc image of the USA version
 (SLUS-20686, `.iso` or `.chd`), and the launcher builds the game from it and starts it. Git is not needed. The first
-setup downloads the build tools (about 350 MB) into the game's folder and takes about half an hour. The resolution,
+setup downloads the build tools (about 350 MB) into the game's folder and takes a few minutes. The resolution,
 the window and the renderer can be set on the game's page. Saves, `keys.ini`, logs and caches are in `recompdata` in
 the game's folder.
 
@@ -67,10 +67,11 @@ of your own US disc.
 2. Drag your ISO onto **`Build Splashdown.cmd`**.
 3. When it says *Done*, start **`Play Splashdown.cmd`**.
 
-The build downloads its compiler and tools the first time (about 1 GB, into the `tools` folder, nothing is installed
-on the PC), checks that the image is the right disc, translates the game, lets it play by itself without a window up to
-a race and then on a tour of the other courses to find the code and vector programs they use, and compiles the result. Expect about half an hour (`SPLASHDOWN_TOUR=0` skips the tour: quicker, but most courses then run slowly until their programs are compiled during play). From
-Git Bash it is one line:
+The build downloads its compiler and tools the first time (about 350 MB, 1.2 GB unpacked, into the `tools` and
+`third_party` folders, nothing is installed on the PC), checks that the image is the right disc, translates the game and
+compiles the result. That took 3 minutes on an 8-core PC (Ryzen 7 9800X3D), downloads included; older PCs need longer.
+With `--tour` the game also plays by itself for about half an hour, to find and compile the vector programs of the
+courses: only useful for running with the native VU1 code off (`PS2_VU1_NATIVE=0`). From Git Bash it is one line:
 
 ```sh
 bash scripts/splashdown.sh /path/to/your/disc.iso
