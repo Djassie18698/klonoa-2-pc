@@ -149,6 +149,9 @@ struct Generator {
         default: // BLTZAL, BGEZAL and likely variants
             code[24] = 0x04100000 | (reg() << 21) | ((n % 4) << 16) | (((g_helper - entry(n) - 25 * 4) >> 2) & 0xFFFF);
         }
+        // CFC2 of the clip register directly behind a VCLIP: in line, as the target of the branch above, and behind its delay slot.
+        const Word clip = n % 4 == 1 ? 20 : n % 4 == 2 ? 21 : 19;
+        if (n % 4) code[clip] = 0x4BC001FF | random(32) << 16 | random(32) << 11, code[clip + 1] = 0x48409000 | reg() << 16;
         code[29] = 0x0360F82D; // daddu ra,r27,zero
         code[30] = kReturn;
         if (n == 30) code[30] = 0x42000018; // ERET

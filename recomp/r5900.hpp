@@ -106,6 +106,9 @@ std::string disassemble(const Insn &insn);
 enum class Vu0Flags { Sets, Keeps, Reads };
 Vu0Flags vu0_flag_effect(const Insn &insn);
 
+// CFC2 of the clip register (control register 18) without the interlock bit.
+constexpr bool reads_clip(const Insn &i) { return i.op == Op::Cfc2 && i.fs() == 18u && !(i.word & 1u); }
+
 // True when the flags that the instruction at `pc` sets cannot be seen by anything: on the straight line after it
 // another instruction sets them again, with nothing but Keeps instructions in between. `next(pc, insn)` fills in the
 // instruction at an address and answers false where the straight line ends (a label, a branch, the end of the code).

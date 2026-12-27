@@ -11,7 +11,9 @@ the translator made-up programs (no game data) and reads F back from the C++ it 
     interlock bit, a branch, a label (something jumps in there), a delay slot, the end of the function;
   * a program with every macro instruction compiles (with clang++ on the PATH), so every call the translator writes
     exists in vu.hpp with those arguments;
-  * PS2_VU0_HELPERS=old writes the one-lane calls as before.
+  * PS2_VU0_HELPERS=old writes the one-lane calls as before;
+  * a CFC2 of the clip register directly behind a VCLIP is written in front of it (the console's VCLIP takes four cycles, the
+    CFC2 reads the results before it), and in its place everywhere else.
 """
 from pathlib import Path
 import argparse
@@ -128,6 +130,22 @@ with tempfile.TemporaryDirectory(prefix='ps2-vu0-flags-test-') as temp:
     if sum(flag == '0' for _, flag in calls(text)) == 0:
         problems.append('every instruction: no flags were left out in the row without readers')
     problems += [f'every instruction: clang++: {e.split("error:")[-1].strip()}' for e in compile_errors(out)]
+
+    # CFC2 of the clip register: what each program reads and clips, in the order it is written
+    VCLIP, CLIP = special2(0x1F), 18
+    order = lambda text: re.findall(r'vu::(clip)\(|(cfc2)\(c, 18u\)', text)
+    for name, words, expected in [
+        ('directly behind', [VCLIP, cfc2(T0, CLIP)] + END, ['cfc2', 'clip']),
+        ('one instruction later', [VCLIP, NOP, cfc2(T0, CLIP)] + END, ['clip', 'cfc2']),
+        ('the last of a row', [VCLIP, VADD, VADD, VADD, VADD, VCLIP, cfc2(T0, CLIP), cfc2(T0, CLIP)] + END, ['clip', 'cfc2', 'clip', 'cfc2']),
+        ('with the interlock bit', [VCLIP, cfc2(T0, CLIP) | 1] + END, ['clip', 'cfc2']),
+        ('something jumps to it', [beq(T0, 0, 2), NOP, VCLIP, cfc2(T0, CLIP)] + END, ['clip', 'cfc2']),
+    ]:
+        out, text = translate(work, 'clip-' + name.replace(' ', '-'), words)
+        found = [a or b for a, b in order(text)]
+        if found != expected:
+            problems.append(f'clip register, {name}: written as {found}, expected {expected}')
+        problems += [f'clip register, {name}: clang++: {e.split("error:")[-1].strip()}' for e in compile_errors(out)]
 
     # the switch back to the one-lane helpers
     out, text = translate(work, 'old', [VADD, VSUB, VMOVE, VMULAX] + END, env={'PS2_VU0_HELPERS': 'old'})
