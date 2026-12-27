@@ -17,13 +17,20 @@
 #include <cstdlib>
 #include <cstring>
 #include <array>
+#include <atomic>
+#include <bit>
+#include <climits>
+#include <condition_variable>
+#include <deque>
 #include <filesystem>
 #include <fstream>
 #include <iterator>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <thread>
+#include <tuple>
 #include <unordered_map>
 #include <vector>
 
@@ -66,7 +73,7 @@ struct Options {
     bool overlap = false;    // PS2_NATIVE_OVERLAP=1: count where primitives of one batch lie over each other in the two blends done batch by batch
     // PS2_NATIVE_ROV=0: not the ordered path (rasterizer ordered views: tests, blends and depth in the shader, exact), but the card's own
     // blending and depth buffer, which round where the GS cuts off and take some batches all at once. That is what a card without them gets.
-    bool rov = true;
+    bool rov = true, lists = true;
     // PS2_NATIVE_MERGE: what the display's first read circuit adds to the second's picture. 0: nothing. 1: another picture is laid over it
     // as PMODE says. 2: also the same picture moved by a pixel and a line, half and half: the game's filter against the flicker of a
     // television's interlaced lines, which it turns on when its options set the screen to 480i. In a window that is only a blur.
@@ -80,6 +87,8 @@ int g_xskip = 0;  // experiments
 bool g_narrow_1x = true;
 std::map<std::array<u64, 2>, u64> g_read_what;  // PS2_NATIVE_STATS: what the game reads back, by buffer, format and size
 bool g_runs = true;  // PS2_NATIVE_RUNS=0: PACKED vertex runs go one quadword at a time (packed_triangles)
+int g_kind_mode = 1;     // PS2_NATIVE_KINDS: 0 none, 1 beside the game, 2 the game waits for them (for comparisons)
+u32 g_kind_area = 4096;  // PS2_NATIVE_KIND_AREA: from how many of the card's pixels on a batch is large
 void read_options() {
     const auto flag = [](const char *name, bool def) {
         const std::string v = os::env(name);
@@ -95,7 +104,10 @@ void read_options() {
     g_opt.shuffle = flag("PS2_NATIVE_SHUFFLE", true);
     g_opt.pages = flag("PS2_NATIVE_PAGES", true);
     if (const std::string v = os::env("PS2_NATIVE_MERGE"); !v.empty()) g_opt.merge = std::atoi(v.c_str());
-    g_opt.rov = flag("PS2_NATIVE_ROV", true);
+    if (const std::string v = os::env("PS2_NATIVE_KINDS"); !v.empty()) g_kind_mode = std::atoi(v.c_str());
+    if (const std::string v = os::env("PS2_NATIVE_KIND_AREA"); !v.empty()) g_kind_area = static_cast<u32>(std::atoi(v.c_str()));
+    // PS2_NATIVE_ROV: 0 = as on a card without ordered views (lists for every pixel), "old" = the card's own test and blending, which is not exact
+    if (const std::string v = os::env("PS2_NATIVE_ROV"); !v.empty()) g_opt.rov = v != "0" && v != "old", g_opt.lists = v != "old";
     g_opt.over3 = flag("PS2_NATIVE_OVER3", true);
     g_opt.overlap = flag("PS2_NATIVE_OVERLAP", false);
     g_opt.exact_small = flag("PS2_NATIVE_EXACT_SMALL", false);
@@ -149,9 +161,9 @@ HWND g_hwnd = nullptr;
 u32 g_win_w = 0, g_win_h = 0;
 bool g_wide = false;
 
-ID3D11VertexShader *g_vs = nullptr, *g_vs_quad = nullptr;  // g_vs: of the path in use
+ID3D11VertexShader *g_vs = nullptr, *g_vs_quad = nullptr, *g_vs_whole = nullptr;  // g_vs: of the path in use
 ID3D11PixelShader *g_ps_down = nullptr, *g_ps_up = nullptr;
-ID3D11PixelShader *g_ps_ordered = nullptr, *g_ps_point_down = nullptr, *g_ps_number_as_colour = nullptr;  // null: the card has no rasterizer ordered views, or PS2_NATIVE_ROV=0
+ID3D11PixelShader *g_ps_ways[4] = {}, *g_ps_point_down = nullptr, *g_ps_number_as_colour = nullptr, *g_ps_pages = nullptr, *g_ps_measure = nullptr;
 ID3D11PixelShader *g_ps = nullptr, *g_ps_shuffle = nullptr, *g_ps_depth_as_colour = nullptr, *g_ps_depth_out = nullptr, *g_ps_depth_in = nullptr, *g_ps_show = nullptr, *g_ps_overlay = nullptr;
 ID3D11ShaderResourceView *g_vb_srv = nullptr;  // the batches' vertices, as vs_main reads them
 ID3D11Buffer *g_vb = nullptr, *g_cb_vs = nullptr, *g_cb_ps = nullptr, *g_cb_quad = nullptr;
@@ -197,13 +209,61 @@ constexpr u32 kVbBytes = 16u << 20;
 // thousand batches and some twenty such draws; between two draws that write the same unordered view Direct3D 11 makes the card run dry,
 // which made the shader's blending slow when each batch was a draw.
 bool g_ord = false;
+bool g_lists = false;  // ... and keeps the order itself with a list for every pixel: the card has no ordered views
 struct BatchConst {
     u32 a[4], b[4], c[4];  // native_shaders.hlsl, load_batch
 };
 static_assert(sizeof(BatchConst) == 48);
-constexpr u32 kBatchRing = 16384;
+constexpr u32 kBatchRing = 16384;  // (the lists have 14 bits for it)
+constexpr u32 kEntries = 8u << 20;  // of the lists, 16 bytes each: the pieces of primitives that one draw may have
+ID3D11UnorderedAccessView *g_entries = nullptr, *g_heads = nullptr;
+u32 g_heads_w = 0, g_heads_h = 0;
 ID3D11Buffer *g_batch_buf = nullptr;
 ID3D11ShaderResourceView *g_batch_srv = nullptr;
+// ---- shaders for one kind of batch
+// The general shader decides for every pixel how to sample, test and blend, which costs a small card most of its time. What decides is the
+// same for a whole batch, and a frame has only some fifty different settings: a kind. A large batch is drawn with a shader for its kind alone
+// (the K_ names in native_shaders.hlsl); many small ones go in one draw, with a shader in which all is fixed that they have in common.
+// The sums are the same ones, so the picture is. Such a shader is compiled beside the game the first time it is wanted, and kept in the cache
+// folder; until it is there, one that fixes less draws, or the general one.
+struct Kind {
+    u32 a = 0, b = 0;    // the settings, packed (add_to_group; the places are those of kKindFields)
+    u32 va = 0, vb = 0;  // the ones that differ within the group: all bits of the setting (they are 0 in a and b then)
+    u32 way = 0;         // which of the shaders: kWays
+    bool operator<(const Kind &o) const { return std::tie(way, a, b, va, vb) < std::tie(o.way, o.a, o.b, o.va, o.vb); }
+    bool operator==(const Kind &o) const { return a == o.a && b == o.b && va == o.va && vb == o.vb; }
+    // whether a shader made for this kind is right for o as well: it fixes nothing that o has otherwise
+    bool serves(const Kind &o) const { return way == o.way && ((a ^ o.a) & ~va) == 0 && ((b ^ o.b) & ~vb) == 0 && (o.va & ~va) == 0 && (o.vb & ~vb) == 0; }
+};
+struct KindField {
+    const char *name;
+    u32 word, at, bits;
+    const char *differs;  // what the name stands for in a group in which the setting differs
+};
+constexpr KindField kKindFields[] = {{"K_TFX", 0, 13, 2, "f_tfx"},       {"K_ATST", 0, 15, 4, "f_atst"},         {"K_AFAIL", 0, 19, 2, "f_afail"}, {"K_TEXKIND", 0, 21, 3, "f_texkind"}, {"K_ZTST", 0, 24, 2, "f_ztst"},
+                                     {"K_ZWRITE", 0, 26, 1, "f_zwrite"}, {"K_ZFORMAT", 0, 27, 2, "f_zformat"},   {"K_RECT", 0, 29, 1, "f_rect"},   {"K_Q1", 0, 30, 1, "0"},             {"K_CFLAT", 0, 31, 1, "0"},
+                                     {"K_ABCD", 1, 0, 9, "f_abcd"},      {"K_FRAMEKIND", 1, 9, 2, "f_framekind"}, {"K_WMS", 1, 11, 2, "f_wms"},     {"K_WMT", 1, 13, 2, "f_wmt"},        {"K_KEEP", 1, 15, 2, "2"},
+                                     {"K_ZFLAT", 1, 17, 1, "0"},         {"K_TEXSCALE", 1, 18, 2, "2"},          {"K_MMIN", 1, 20, 3, "f_mmin"},   {"K_MMAG", 1, 23, 1, "f_mmag"},      {"K_LODL", 1, 24, 2, "f_lodl"},
+                                     {"K_SCALE", 1, 26, 3, "f_scale"}};
+// The ways to draw a group (native_shaders.hlsl has the explanation)
+enum : u32 { kWayOrdered, kWayAlone, kWayCollect, kWayResolve };
+constexpr struct {
+    const char *entry, *macro;
+} kWays[] = {{"ps_ordered", nullptr}, {"ps_ordered", "ALONE"}, {"ps_collect", "LISTS"}, {"ps_resolve", "LISTS"}};
+constexpr u32 kKindFlags = 0x1FFFu;  // the low bits of `a`: the shader's f_flags, each a setting of its own
+// k and one more batch in the same group
+void kind_join(Kind &k, const Kind &with) {
+    u32 da = (k.a ^ with.a) & ~k.va, db = (k.b ^ with.b) & ~k.vb;
+    if (!(da | db)) return;
+    for (const KindField &f : kKindFields) {
+        const u32 all = ((1u << f.bits) - 1u) << f.at;
+        u32 &d = f.word ? db : da;
+        if (d & all) d |= all;
+    }
+    k.va |= da, k.vb |= db;
+    k.a &= ~k.va, k.b &= ~k.vb;
+}
+
 struct Group {
     u32 count = 0, first = 0;                              // vertices
     ID3D11UnorderedAccessView *colour = nullptr, *depth = nullptr;
@@ -211,6 +271,16 @@ struct Group {
     u32 w = 0, h = 0, s = 1;
     s32 sc[4] = {};
 } g_group;
+Kind g_group_kind;          // what its batches have in common
+bool g_group_large = false;  // it holds a batch large enough for a shader of its own kind: only the same kind may join
+float g_group_area = 0;     // of the card's pixels, at most
+double g_area_own = 0, g_area_general = 0;  // all groups' so far, drawn with a shader of their kind and with the general one
+// for the lists only
+double g_group_pieces = 0;  // how many entries it can bring, at most
+bool g_group_untested = false;                   // it has a batch that writes depths without a test
+s32 g_group_box[4] = {};                         // what it covers, in GS pixels
+std::vector<std::array<s32, 6>> g_group_tris;    // its triangles in 1/16 pixels, up to kAloneMost + 1
+constexpr std::size_t kAloneMost = 96;
 u8 *g_vb_map = nullptr;                                    // both stay mapped while a group is open
 BatchConst *g_batch_map = nullptr;
 u32 g_batch_at = 0;
@@ -433,70 +503,174 @@ void name_adapter() {
     release(adapter), release(dxgi);
 }
 
+// A shader's code from the cache folder, or compiled and kept there; make() gives it to Direct3D. The file's name is made of everything the code
+// comes from. A file that is damaged is not taken: Direct3D checks the code's own sum. Runs on several threads at once.
+template <typename Make> bool shader_code(const char *entry, const char *profile, const D3D_SHADER_MACRO *macros, Make make) {
+    std::string file;
+    std::vector<u8> code;
+    HRESULT hr = E_FAIL;
+    if (!g_cache.empty()) {
+        u64 h = 0xCBF29CE484222325ull;
+        const auto mix = [&h](const char *t) {
+            do h = (h ^ static_cast<u8>(*t)) * 0x100000001B3ull;
+            while (*t++);
+        };
+        mix(kNativeHlsl);
+        for (const D3D_SHADER_MACRO *m = macros; m && m->Name; ++m) mix(m->Name), mix(m->Definition);
+        char name[96];
+        std::snprintf(name, sizeof name, "/native_%s_%d_%016llx.bin", entry, D3D_COMPILER_VERSION, static_cast<unsigned long long>(h));
+        file = g_cache + name;
+        std::ifstream in(os::path(file), std::ios::binary);
+        code.assign(std::istreambuf_iterator<char>(in), {});
+        if (!code.empty()) hr = make(code);
+        if (SUCCEEDED(hr)) return true;
+        if (!code.empty()) std::fprintf(stderr, "[native] a file in the shader cache is damaged (%s), compiled again\n", entry);
+    }
+    if (!compile(entry, profile, code, macros)) return false;
+    hr = make(code);
+    if (FAILED(hr)) {
+        std::fprintf(stderr, "[native] shader %s: %08lX\n", entry, static_cast<unsigned long>(hr));
+        return false;
+    }
+    if (!file.empty()) {
+        // through a name of its own: another copy of the game may start at the same time
+        const std::string part = file + "." + std::to_string(GetCurrentProcessId());
+        std::error_code error;
+        bool whole;
+        {
+            std::ofstream out(os::path(part), std::ios::binary);
+            out.write(reinterpret_cast<const char *>(code.data()), static_cast<std::streamsize>(code.size()));
+            out.close();
+            whole = !out.fail();  // (the disk may be full, the folder read-only: then without a cache)
+        }
+        if (whole) std::filesystem::rename(os::path(part), os::path(file), error);
+        if (!whole || error) std::filesystem::remove(os::path(part), error);
+    }
+    return true;
+}
+
 bool make_shaders() {
-    const D3D_SHADER_MACRO batch_vs[] = {{"PSC_AT", "b1"}, {nullptr, nullptr}}, ordered[] = {{"ORDERED", "1"}, {nullptr, nullptr}}, cards_depth[] = {{"CARDS_DEPTH", "1"}, {nullptr, nullptr}};
+    const D3D_SHADER_MACRO batch_vs[] = {{"PSC_AT", "b1"}, {nullptr, nullptr}}, ordered[] = {{"ORDERED", "1"}, {nullptr, nullptr}}, cards_depth[] = {{"CARDS_DEPTH", "1"}, {nullptr, nullptr}},
+                           alone[] = {{"ORDERED", "1"}, {"ALONE", "1"}, {nullptr, nullptr}}, lists[] = {{"ORDERED", "1"}, {"LISTS", "1"}, {nullptr, nullptr}};
     const struct {
         const char *entry;
         ID3D11VertexShader **vs;
         ID3D11PixelShader **ps;
         const D3D_SHADER_MACRO *macros;
-        int when;  // 0 always, 1 the ordered path, 2 the other one
+        int when;  // 0 always, 1 the ordered path, 2 the other one, 3 the ordered path with ordered views, 4 with lists
     } all[] = {{"vs_main", &g_vs, nullptr, g_ord ? ordered : batch_vs, 0}, {"vs_quad", &g_vs_quad, nullptr, nullptr, 0},
-               {"ps_ordered", nullptr, &g_ps_ordered, ordered, 1}, {"ps_point_down", nullptr, &g_ps_point_down, nullptr, 1}, {"ps_number_as_colour", nullptr, &g_ps_number_as_colour, nullptr, 1},
+               {"ps_ordered", nullptr, &g_ps_ways[kWayOrdered], ordered, 3}, {"ps_ordered", nullptr, &g_ps_ways[kWayAlone], alone, 4}, {"ps_collect", nullptr, &g_ps_ways[kWayCollect], lists, 4},
+               {"ps_resolve", nullptr, &g_ps_ways[kWayResolve], lists, 4}, {"vs_whole", &g_vs_whole, nullptr, lists, 4}, {"ps_point_down", nullptr, &g_ps_point_down, nullptr, 1}, {"ps_number_as_colour", nullptr, &g_ps_number_as_colour, nullptr, 1}, {"ps_pages", nullptr, &g_ps_pages, nullptr, 1},
                {"ps_main", nullptr, &g_ps, g_vendor == 0x1002 ? cards_depth : nullptr, 2}, {"ps_depth_as_colour", nullptr, &g_ps_depth_as_colour, nullptr, 2}, {"ps_depth_out", nullptr, &g_ps_depth_out, nullptr, 2}, {"ps_depth_in", nullptr, &g_ps_depth_in, nullptr, 2},
-               {"ps_shuffle", nullptr, &g_ps_shuffle, nullptr, 0}, {"ps_down", nullptr, &g_ps_down, nullptr, 0}, {"ps_up", nullptr, &g_ps_up, nullptr, 0}, {"ps_show", nullptr, &g_ps_show, nullptr, 0}, {"ps_overlay", nullptr, &g_ps_overlay, nullptr, 0}};
-    // Compiled side by side, and kept in the cache folder under a name made of everything they are compiled from.
+               {"ps_measure", nullptr, &g_ps_measure, nullptr, 0}, {"ps_shuffle", nullptr, &g_ps_shuffle, nullptr, 0}, {"ps_down", nullptr, &g_ps_down, nullptr, 0}, {"ps_up", nullptr, &g_ps_up, nullptr, 0}, {"ps_show", nullptr, &g_ps_show, nullptr, 0}, {"ps_overlay", nullptr, &g_ps_overlay, nullptr, 0}};
+    // side by side
     constexpr std::size_t n = std::size(all);
-    std::vector<u8> code[n];
-    bool kept[n] = {};
-    std::string file[n];
+    bool ok[n];
     std::vector<std::thread> work;
     for (std::size_t k = 0; k < n; ++k) {
         const auto &p = all[k];
-        if (p.when && (p.when == 1) != g_ord) continue;
-        if (!g_cache.empty()) {
-            u64 h = 0xCBF29CE484222325ull;
-            const auto mix = [&h](const char *t) {
-                do h = (h ^ static_cast<u8>(*t)) * 0x100000001B3ull;
-                while (*t++);
-            };
-            mix(kNativeHlsl);
-            for (const D3D_SHADER_MACRO *m = p.macros; m && m->Name; ++m) mix(m->Name), mix(m->Definition);
-            char name[96];
-            std::snprintf(name, sizeof name, "/native_%s_%d_%016llx.bin", p.entry, D3D_COMPILER_VERSION, static_cast<unsigned long long>(h));
-            file[k] = g_cache + name;
-            std::ifstream in(os::path(file[k]), std::ios::binary);
-            code[k].assign(std::istreambuf_iterator<char>(in), {});
-            kept[k] = !code[k].empty();
-        }
-        if (!kept[k]) work.emplace_back([&p, &out = code[k]] { compile(p.entry, p.vs ? "vs_5_0" : "ps_5_0", out, p.macros); });
+        ok[k] = true;
+        if (p.when && !(p.when == 1 ? g_ord : p.when == 2 ? !g_ord : p.when == 3 ? g_ord && !g_lists : g_lists)) continue;
+        work.emplace_back([&p, &ok = ok[k]] {
+            ok = shader_code(p.entry, p.vs ? "vs_5_0" : "ps_5_0", p.macros, [&p](const std::vector<u8> &code) {
+                return p.vs ? g_dev->CreateVertexShader(code.data(), code.size(), nullptr, p.vs) : g_dev->CreatePixelShader(code.data(), code.size(), nullptr, p.ps);
+            });
+        });
     }
     for (std::thread &t : work) t.join();
-    for (std::size_t k = 0; k < n; ++k) {
-        const auto &p = all[k];
-        if (p.when && (p.when == 1) != g_ord) continue;
-        const auto make = [&] { return p.vs ? g_dev->CreateVertexShader(code[k].data(), code[k].size(), nullptr, p.vs) : g_dev->CreatePixelShader(code[k].data(), code[k].size(), nullptr, p.ps); };
-        if (code[k].empty()) return false;
-        HRESULT hr = make();
-        if (FAILED(hr) && kept[k]) {  // a damaged file (Direct3D checks the code's own sum)
-            kept[k] = false;
-            if (!compile(p.entry, p.vs ? "vs_5_0" : "ps_5_0", code[k], p.macros)) return false;
-            hr = make();
-        }
-        if (FAILED(hr)) {
-            std::fprintf(stderr, "[native] shader %s: %08lX\n", p.entry, static_cast<unsigned long>(hr));
-            return false;
-        }
-        if (!kept[k] && !file[k].empty()) {
-            // through a name of its own: another copy of the game may start at the same time
-            const std::string part = file[k] + "." + std::to_string(GetCurrentProcessId());
-            std::ofstream(os::path(part), std::ios::binary).write(reinterpret_cast<const char *>(code[k].data()), static_cast<std::streamsize>(code[k].size()));
-            std::error_code error;
-            std::filesystem::rename(os::path(part), os::path(file[k]), error);
-            if (error) std::filesystem::remove(os::path(part), error);
-        }
-    }
+    for (const bool one : ok)
+        if (!one) return false;
     return true;
+}
+
+// The shaders for the kinds (Kind).
+struct KindShader {
+    std::atomic<ID3D11PixelShader *> ps{nullptr};
+    u32 wanted = 0;  // how often, until it was asked for
+};
+std::map<Kind, KindShader> g_kinds;  // the drawing thread's; the workers only write into an entry, which does not move
+std::deque<std::pair<Kind, KindShader *>> g_kind_queue;
+std::mutex g_kind_lock;
+std::condition_variable g_kind_wake;
+std::vector<std::thread> g_kind_workers;
+bool g_kind_stop = false;
+ID3D11PixelShader *make_kind(const Kind &k) {
+    std::vector<std::pair<std::string, std::string>> names = {{"ORDERED", "1"}, {"K_FLAGS", std::to_string(k.a & kKindFlags)}, {"K_VARY", std::to_string(k.va & kKindFlags)}};
+    for (const KindField &f : kKindFields) {
+        const u32 all = (1u << f.bits) - 1u, value = ((f.word ? k.b : k.a) >> f.at) & all;
+        const bool differs = ((f.word ? k.vb : k.va) >> f.at) & all;
+        std::string is = differs ? f.differs : std::to_string(value);
+        if (!std::strcmp(f.name, "K_ABCD")) {
+            if (!differs && (value & 256u)) is = "0xFFFFFFFFu";  // no blending
+            names.emplace_back("K_CSEL", differs ? "f_csel" : std::to_string((value >> 4) & 3u));
+        }
+        names.emplace_back(f.name, is);
+    }
+    if (kWays[k.way].macro) names.emplace_back(kWays[k.way].macro, "1");
+    std::vector<D3D_SHADER_MACRO> macros;
+    for (const auto &n : names) macros.push_back({n.first.c_str(), n.second.c_str()});
+    macros.push_back({nullptr, nullptr});
+    ID3D11PixelShader *ps = nullptr;
+    shader_code(kWays[k.way].entry, "ps_5_0", macros.data(), [&](const std::vector<u8> &code) { return g_dev->CreatePixelShader(code.data(), code.size(), nullptr, &ps); });
+    return ps;
+}
+void kind_worker() {
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+    for (;;) {
+        std::pair<Kind, KindShader *> job;
+        {
+            std::unique_lock lock(g_kind_lock);
+            g_kind_wake.wait(lock, [] { return g_kind_stop || !g_kind_queue.empty(); });
+            if (g_kind_stop) return;
+            job = g_kind_queue.front();
+            g_kind_queue.pop_front();
+        }
+        job.second->ps.store(make_kind(job.first), std::memory_order_release);
+    }
+}
+// The shader for a group of this kind; null: the general one.
+ID3D11PixelShader *kind_shader(const Kind &k) {
+    const auto [it, fresh] = g_kinds.try_emplace(k);
+    KindShader &e = it->second;
+    if (ID3D11PixelShader *ps = e.ps.load(std::memory_order_acquire)) return ps;
+    // groups of small batches come together by chance: only one that comes back is worth a shader
+    if (const u32 often = k.va | k.vb ? 30u : 1u; g_kind_mode == 2) {
+        ID3D11PixelShader *ps = make_kind(k);
+        e.ps.store(ps);
+        return ps;
+    }
+    else if (++e.wanted == often) {
+        if (g_kind_workers.empty())
+            for (u32 i = 0; i < std::clamp(std::thread::hardware_concurrency() / 4u, 1u, 4u); ++i) g_kind_workers.emplace_back(kind_worker);
+        {
+            std::lock_guard lock(g_kind_lock);
+            g_kind_queue.emplace_back(k, &e);
+        }
+        g_kind_wake.notify_one();
+    }
+    ID3D11PixelShader *best = nullptr;
+    int least = 99;
+    for (auto &o : g_kinds) {
+        if (!o.first.serves(k)) continue;
+        const int open = std::popcount(o.first.va) + std::popcount(o.first.vb);
+        if (open < least)
+            if (ID3D11PixelShader *ps = o.second.ps.load(std::memory_order_acquire)) best = ps, least = open;
+    }
+    return best;
+}
+void close_kinds() {
+    {
+        std::lock_guard lock(g_kind_lock);
+        g_kind_stop = true;
+        g_kind_queue.clear();
+    }
+    g_kind_wake.notify_all();
+    for (std::thread &t : g_kind_workers) t.join();
+    g_kind_workers.clear();
+    for (auto &k : g_kinds)
+        if (ID3D11PixelShader *ps = k.second.ps.exchange(nullptr)) ps->Release();
+    g_kinds.clear();
+    g_kind_stop = false;
 }
 
 bool open_device() {
@@ -545,8 +719,10 @@ bool open_device() {
         D3D11_FEATURE_DATA_D3D11_OPTIONS o{};
         g_ord = SUCCEEDED(g_dev->CheckFeatureSupport(static_cast<D3D11_FEATURE>(14), &o2, sizeof o2)) && o2.rovs && SUCCEEDED(g_dev->CheckFeatureSupport(D3D11_FEATURE_D3D11_OPTIONS, &o, sizeof o)) &&
                 o.MapNoOverwriteOnDynamicBufferSRV;
-        if (!g_ord) std::fprintf(stderr, "[native] the card has no rasterizer ordered views: blends are rounded as the card does it\n");
     }
+    g_lists = !g_ord && g_opt.lists;
+    if (g_lists) g_ord = true;
+    if (g_lists && (g_opt.log || g_opt.stats)) std::fprintf(stderr, "[native] no rasterizer ordered views: the order is kept with lists\n");
     if (!make_shaders()) return false;
     D3D11_BUFFER_DESC bd{};
     bd.ByteWidth = kVbBytes, bd.Usage = D3D11_USAGE_DYNAMIC, bd.BindFlags = D3D11_BIND_SHADER_RESOURCE, bd.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE, bd.MiscFlags = D3D11_RESOURCE_MISC_BUFFER_ALLOW_RAW_VIEWS;
@@ -573,6 +749,16 @@ bool open_device() {
         }
         g_heap_free = {{0u, kHeapTexels}};
         if (!g_batch_srv || !g_heap_srv) return false;
+        if (g_lists) {
+            d.ByteWidth = kEntries * 16, d.BindFlags = D3D11_BIND_UNORDERED_ACCESS, d.MiscFlags = D3D11_RESOURCE_MISC_BUFFER_STRUCTURED, d.StructureByteStride = 16;
+            ID3D11Buffer *b = nullptr;
+            g_dev->CreateBuffer(&d, nullptr, &b);
+            D3D11_UNORDERED_ACCESS_VIEW_DESC ud{};
+            ud.ViewDimension = D3D11_UAV_DIMENSION_BUFFER, ud.Buffer.NumElements = kEntries, ud.Buffer.Flags = D3D11_BUFFER_UAV_FLAG_COUNTER;
+            if (b) g_dev->CreateUnorderedAccessView(b, &ud, &g_entries);
+            release(b);
+            if (!g_entries) return false;
+        }
     }
     bd.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
     bd.ByteWidth = 16;
@@ -1023,6 +1209,18 @@ u64 move_rows(Target &t, u64 rows) {
     if (t.depth || !g_opt.moves) return rows;
     const u32 rh = t.row_height(), bw = bwp(t.bw);
     u64 left = rows;
+    Target *run_of = nullptr;
+    s32 run_from = 0, run_to = 0;
+    const auto send = [&] {
+        if (!run_of) return;
+        const Target &o = *run_of;
+        const float fh = static_cast<float>(t.h);
+        const QuadConst qc{{-1.0f, 1.0f - 2.0f * static_cast<float>(static_cast<u32>(run_from) * rh) / fh, -1.0f + 2.0f * static_cast<float>(bw * 64) / static_cast<float>(t.w), 1.0f - 2.0f * static_cast<float>(static_cast<u32>(run_to) * rh) / fh},
+                           {static_cast<float>((static_cast<s32>(t.base()) - static_cast<s32>(o.base())) / 8192), static_cast<float>(bw + 64 * bwp(o.bw)), static_cast<float>(t.s + 16 * o.s), o.depth ? 1.0f : rh == 64 ? 2.0f : 0.0f}};
+        quad_pass(t.rtv, nullptr, t.w * t.s, t.h * t.s, g_ps_pages, o.srv, qc, g_blend_off, g_ds_off, g_lut_srv);
+        if (o.depth) g_n.converted_pages += static_cast<u64>(run_to - run_from) * bw;
+        run_of = nullptr;
+    };
     for (s32 r = 0; r < 64; ++r) {
         if (!((rows >> r) & 1)) continue;
         struct Source {
@@ -1036,11 +1234,22 @@ u64 move_rows(Target &t, u64 rows) {
             all = from[k].o != nullptr;
         }
         if (!all) continue;
-        for (u32 k = 0; k < bw; ++k) move_page(t, r, k, *from[k].o, from[k].x, from[k].y);
+        bool one = g_ord && !((t.bp ^ from[0].o->bp) & 31u);
+        for (u32 k = 1; k < bw && one; ++k) one = from[k].o == from[0].o;
+        // rows that come from one buffer: together, and in one pass
+        if (one && run_of == from[0].o && run_to == r) {
+            ++run_to;
+        } else {
+            send();
+            if (one) run_of = from[0].o, run_from = r, run_to = r + 1;
+            else
+                for (u32 k = 0; k < bw; ++k) move_page(t, r, k, *from[k].o, from[k].x, from[k].y);
+        }
         g_n.moved_rows++;
         t.have |= 1ull << r;
         left &= ~(1ull << r);
     }
+    send();
     return left;
 }
 
@@ -2069,14 +2278,16 @@ bool resolve_texture(const Context &c, const Target *drawn, const Target *drawn_
     mip_levels(c, src.bp, src.bw);
     src.psm = psm, src.tw = tw, src.th = th;
     src.cpsm = static_cast<u32>(c.tex0 >> 51) & 0xFu, src.csa = static_cast<u32>(c.tex0 >> 56) & 0x1Fu;
-    src.w = std::min<u32>(1u << tw, bwp(tbw) * 64);
-    src.h = 1u << th;
-    src.h = std::min<u32>(src.h, (static_cast<u32>(yhi) + 8) & ~7u);
     const u32 mxl = std::min<u32>(static_cast<u32>(c.tex1 >> 2) & 7u, 6u), mmag = static_cast<u32>(c.tex1 >> 5) & 1u, mmin = static_cast<u32>(c.tex1 >> 6) & 7u;
     const bool min_linear = mmin == 1 || mmin >= 4;
     const bool mip = mmag != static_cast<u32>(min_linear) || (mxl > 0 && mmin >= 2);
-    src.levels = 1;
-    if (mip && mmin >= 2 && src.w == (1u << tw) && src.h == (1u << th)) src.levels = std::min(mxl, std::min(tw, th)) + 1;
+    src.w = 1u << tw, src.h = 1u << th, src.levels = 1;
+    if (mip && mmin >= 2) {
+        src.levels = std::min(mxl, std::max(tw, th)) + 1;  // with its smaller levels: whole, whatever part of the largest is used
+    } else {
+        src.w = std::min<u32>(src.w, bwp(tbw) * 64);
+        src.h = std::min<u32>(src.h, (static_cast<u32>(yhi) + 8) & ~7u);
+    }
     out.kind = 0;
     const TexEntry *e = memory_texture(src);
     if (!e) return false;
@@ -2149,6 +2360,44 @@ bool try_shuffle(const Context &c) {
 }
 
 // ---- the ordered path's draws
+// Whether no two of the triangles have a pixel in common: some edge of one has the other wholly on its far side. (On a line both share, the
+// card's rule for edges gives a pixel to one of them only.)
+bool apart(const std::array<s32, 6> &a, const std::array<s32, 6> &b) {
+    for (int turn = 0; turn < 2; ++turn) {
+        const auto &p = turn ? b : a, &q = turn ? a : b;
+        for (int e = 0; e < 3; ++e) {
+            const std::int64_t x0 = p[e * 2], y0 = p[e * 2 + 1], dx = p[(e * 2 + 2) % 6] - x0, dy = p[(e * 2 + 3) % 6] - y0;
+            const auto side = [&](const std::array<s32, 6> &t, int c) { return dx * (t[c * 2 + 1] - y0) - dy * (t[c * 2] - x0); };
+            const std::int64_t own = side(p, (e + 2) % 3);
+            if (!own) return true;  // covers nothing
+            bool beyond = true;
+            for (int c = 0; c < 3; ++c) beyond &= own > 0 ? side(q, c) <= 0 : side(q, c) >= 0;
+            if (beyond) return true;
+        }
+    }
+    return false;
+}
+bool none_overlap(const std::vector<std::array<s32, 6>> &t) {
+    if (t.size() > kAloneMost) return false;
+    for (std::size_t i = 1; i < t.size(); ++i)
+        for (std::size_t k = 0; k < i; ++k)
+            if (!apart(t[i], t[k])) return false;
+    return true;
+}
+// The first entry of each pixel's list, at least this large and empty (ps_resolve empties what it has read).
+bool heads_for(u32 w, u32 h) {
+    if (g_heads && w <= g_heads_w && h <= g_heads_h) return true;
+    release(g_heads);
+    g_heads_w = std::max(w, g_heads_w), g_heads_h = std::max(h, g_heads_h);
+    ID3D11Texture2D *t = make_texture(g_heads_w, g_heads_h, DXGI_FORMAT_R32_UINT, D3D11_BIND_UNORDERED_ACCESS);
+    if (t) g_dev->CreateUnorderedAccessView(t, nullptr, &g_heads);
+    release(t);
+    const UINT zero[4] = {0, 0, 0, 0};
+    if (g_heads) g_ctx->ClearUnorderedAccessViewUint(g_heads, zero);
+    else g_heads_w = g_heads_h = 0;
+    return g_heads != nullptr;
+}
+
 void flush_group() {
     if (g_vb_map) g_ctx->Unmap(g_vb, 0), g_vb_map = nullptr;
     if (g_batch_map) g_ctx->Unmap(g_batch_buf, 0), g_batch_map = nullptr;
@@ -2159,8 +2408,11 @@ void flush_group() {
     g_bound.valid = false;
     ID3D11ShaderResourceView *none[2] = {nullptr, nullptr};
     g_ctx->PSSetShaderResources(0, 2, none);
-    ID3D11UnorderedAccessView *const uavs[2] = {g.colour, g.depth};
-    g_ctx->OMSetRenderTargetsAndUnorderedAccessViews(0, nullptr, nullptr, 0, 2, uavs, nullptr);
+    const u32 way = !g_lists ? kWayOrdered : none_overlap(g_group_tris) ? kWayAlone : kWayCollect;
+    if (way == kWayCollect && !heads_for(g.w * g.s, g.h * g.s)) return;
+    ID3D11UnorderedAccessView *const uavs[4] = {g.colour, g.depth, g_heads, g_entries};
+    const UINT from_zero[4] = {0, 0, 0, 0};
+    g_ctx->OMSetRenderTargetsAndUnorderedAccessViews(0, nullptr, nullptr, 0, way == kWayCollect ? 4 : 2, uavs, way == kWayCollect ? from_zero : nullptr);
     g_ctx->IASetInputLayout(nullptr);
     g_ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
     D3D11_MAPPED_SUBRESOURCE m{};
@@ -2170,10 +2422,20 @@ void flush_group() {
         std::memcpy(m.pData, scale, sizeof scale);
         g_ctx->Unmap(g_cb_vs, 0);
     }
+    const auto shader = [](u32 for_way) {
+        ID3D11PixelShader *own = nullptr;
+        if (g_kind_mode && g_group_area >= static_cast<float>(g_kind_area)) {
+            Kind k = g_group_kind;
+            k.way = for_way;
+            own = kind_shader(k);
+        }
+        if (for_way != kWayResolve) (own ? g_area_own : g_area_general) += g_group_area;
+        return own ? own : g_ps_ways[for_way];
+    };
     g_ctx->VSSetShader(g_vs, nullptr, 0);
     g_ctx->VSSetConstantBuffers(0, 1, &g_cb_vs);
     g_ctx->VSSetShaderResources(2, 1, &g_vb_srv);
-    g_ctx->PSSetShader(g_ps_ordered, nullptr, 0);
+    g_ctx->PSSetShader(shader(way), nullptr, 0);
     ID3D11ShaderResourceView *const lists[2] = {g_batch_srv, g_heap_srv};
     g_ctx->PSSetShaderResources(3, 2, lists);
     g_ctx->PSSetShaderResources(0, 1, &g.tex);
@@ -2187,6 +2449,23 @@ void flush_group() {
     g_ctx->OMSetDepthStencilState(g_ds_off, 0);
     g_ctx->Draw(count, g.first);
     g_n.draws++;
+    static const double xpx = os::env("PS2_NATIVE_XPX").empty() ? 150000.0 : std::atof(os::env("PS2_NATIVE_XPX").c_str());
+    static double since = 0;
+    since += g_group_area + count * 20.0;
+    const bool send = xpx > 0 && since >= xpx;
+    if (send) since = 0;
+    if (way == kWayCollect) {
+        // and now each pixel's list, where there can be one
+        const D3D11_RECT box{std::max<LONG>(rect.left, g_group_box[0] * k), std::max<LONG>(rect.top, g_group_box[1] * k), std::min<LONG>(rect.right, g_group_box[2] * k), std::min<LONG>(rect.bottom, g_group_box[3] * k)};
+        if (box.right > box.left && box.bottom > box.top) {
+            g_ctx->RSSetScissorRects(1, &box);
+            g_ctx->VSSetShader(g_vs_whole, nullptr, 0);
+            g_ctx->PSSetShader(shader(kWayResolve), nullptr, 0);
+            g_ctx->Draw(3, 0);
+            g_n.draws++;
+        }
+    }
+    if (send) g_ctx->Flush();
 }
 
 // The batch goes behind those that wait, or, when it draws into other buffers or reads another one, they are drawn first.
@@ -2196,8 +2475,67 @@ void add_to_group(const Context &c, u32 attr, Target *tc, Target *tz, const TexU
                        std::min(static_cast<s32>((c.scissor >> 48) & 0x7FFu) + 1, static_cast<s32>(size_of.h))};
     ID3D11UnorderedAccessView *const cu = tc ? tc->uav : nullptr, *const zu = tz ? tz->uav : nullptr;
     ID3D11ShaderResourceView *const from = tex.kind ? tex.srv : nullptr;
+    // How many pieces for the lists this can be: a triangle covers no more pixels than its area, half its edges and one.
+    double pieces = 0;
+    if (g_lists) {
+        const double s = size_of.s;
+        for (std::size_t k = 0; k + 2 < g_bv.size(); k += 3) {
+            const GpuVertex &v0 = g_bv[k], &v1 = g_bv[k + 1], &v2 = g_bv[k + 2];
+            const double w = std::min<double>(std::max({v0.x, v1.x, v2.x}), sc[2]) - std::max<double>(std::min({v0.x, v1.x, v2.x}), sc[0]), h = std::min<double>(std::max({v0.y, v1.y, v2.y}), sc[3]) - std::max<double>(std::min({v0.y, v1.y, v2.y}), sc[1]);
+            if (w < 0 || h < 0) continue;
+            const double tri = std::abs((double(v1.x) - v0.x) * (double(v2.y) - v0.y) - (double(v2.x) - v0.x) * (double(v1.y) - v0.y)) * 0.5;
+            const double edges = std::hypot(v1.x - v0.x, v1.y - v0.y) + std::hypot(v2.x - v1.x, v2.y - v1.y) + std::hypot(v0.x - v2.x, v0.y - v2.y);
+            const double one = std::min((w * s + 1) * (h * s + 1), tri * s * s + edges * s * 0.5 + 1);
+            if (pieces + one > kEntries && k > 0) {
+                // too many for one draw: the batch in parts
+                const std::vector<GpuVertex> rest(g_bv.begin() + k, g_bv.end());
+                const u32 prims = g_bprims;
+                g_bv.n = k, g_bprims = 0;
+                add_to_group(c, attr, tc, tz, tex, framekind, zpsm, keep, test, colour, wz, ztst);
+                std::copy(rest.begin(), rest.end(), g_bv.begin());
+                g_bv.n = rest.size(), g_bprims = prims;
+                add_to_group(c, attr, tc, tz, tex, framekind, zpsm, keep, test, colour, wz, ztst);
+                return;
+            }
+            pieces += one;
+        }
+    }
     const u32 n = static_cast<u32>(g_bv.size()), bytes = n * static_cast<u32>(sizeof(GpuVertex));
+    const u32 tme = (attr >> 4) & 1u, mmag = static_cast<u32>(c.tex1 >> 5) & 1u, mmin = static_cast<u32>(c.tex1 >> 6) & 7u, mxl = std::min<u32>(static_cast<u32>(c.tex1 >> 2) & 7u, 6u);
+    const bool mip = mmag != static_cast<u32>(mmin == 1 || mmin >= 4) || (mxl > 0 && mmin >= 2);
+    const auto bit = [](bool on, u32 at) { return on ? 1u << at : 0u; };
+    const u32 flags = bit(tme && colour, 0) | bit((c.tex0 >> 34) & 1u, 1) | bit((attr >> 5) & 1u, 2) | bit(!mip && mmag, 3) | bit((c.fba & 1u) && framekind != 1, 4) | bit((R.dthe & 1u) && g_opt.dither, 5) |
+                      bit(R.colclamp & 1u, 6) | bit((c.test >> 14) & 1u, 7) | bit((c.test >> 15) & 1u, 8) | bit((R.texa >> 15) & 1u, 9) | bit(mip, 10) | bit(c.tex1 & 1u, 11) | bit(R.pabe & 1u, 12);
+    const u32 zformat = zpsm == PSMZ24 ? 1u : zpsm == PSMZ16 || zpsm == PSMZ16S ? 2u : 0u;
+    // What kind is it, and is it large enough for a shader of its own?
+    Kind kind;
+    float area = 0;
+    if (g_kind_mode) {
+        const float cx0 = static_cast<float>(sc[0]), cy0 = static_cast<float>(sc[1]), cx1 = static_cast<float>(sc[2]), cy1 = static_cast<float>(sc[3]);
+        bool zflat = true, cflat = true, q1 = g_bvpp != 3;  // (between corners that all have Q = 1 the sum of the weights may be a hair off 1, and counts)
+        for (u32 k = 0; k + 2 < n; k += 3) {
+            const GpuVertex &v0 = g_bv[k], &v1 = g_bv[k + 1], &v2 = g_bv[k + 2];
+            const float bw = std::min(std::max({v0.x, v1.x, v2.x}), cx1) - std::max(std::min({v0.x, v1.x, v2.x}), cx0), bh = std::min(std::max({v0.y, v1.y, v2.y}), cy1) - std::max(std::min({v0.y, v1.y, v2.y}), cy0);
+            if (bw > 0 && bh > 0) area += std::min(bw * bh, std::abs((v1.x - v0.x) * (v2.y - v0.y) - (v2.x - v0.x) * (v1.y - v0.y)) * 0.5f);
+            zflat &= v0.z == v1.z && v0.z == v2.z;
+            cflat &= v0.rgba == v1.rgba && v0.rgba == v2.rgba;
+            q1 &= v0.q == 1.0f && v1.q == 1.0f && v2.q == 1.0f;
+        }
+        area *= static_cast<float>(size_of.s * size_of.s);
+        const bool texture = flags & 1u, depth = tz && (ztst >= 2 || wz), write = colour && keep != 0xFFFFFFFFu;
+        const u32 ts = !tex.kind || tex.scale == 1 ? 0u : tex.scale == size_of.s ? 1u : 2u;
+        Kind &k = kind;
+        k.a = (texture ? flags : flags & ~(1u | 2u | 8u | 512u | 1024u | 2048u)) | (test << 15) | (test ? (static_cast<u32>(c.test >> 12) & 3u) << 19 : 0u) | bit(depth && wz, 26) | bit(g_bvpp != 3, 29) | bit(cflat, 31);
+        if (texture) k.a |= ((static_cast<u32>(c.tex0 >> 35) & 3u) << 13) | (tex.kind << 21) | bit(q1, 30);
+        k.a |= (depth ? ztst : 1u) << 24;
+        if (depth) k.a |= zformat << 27;
+        k.b = (write && ((attr >> 6) & 1u) ? static_cast<u32>(c.alpha) & 0xFFu : 256u) | (framekind << 9) | ((!write ? 1u : keep ? 2u : 0u) << 15) | bit(zflat, 17) | (size_of.s << 26);
+        if (texture) k.b |= ((static_cast<u32>(c.clamp) & 3u) << 11) | ((static_cast<u32>(c.clamp >> 2) & 3u) << 13) | (ts << 18) | (mip ? (mmin << 20) | (mmag << 23) | ((static_cast<u32>(c.tex1 >> 19) & 3u) << 24) : 0u);
+}
     Group &g = g_group;
+    if (g.count && g_lists && g_group_pieces + pieces > kEntries) flush_group();
+    const bool large = area >= static_cast<float>(g_kind_area * size_of.s);
+    if (g.count && g_kind_mode && (large || g_group_large) && !(kind == g_group_kind)) flush_group();
     if (g.count && ((cu && g.colour && cu != g.colour) || (zu && g.depth && zu != g.depth) || (from && g.tex && from != g.tex) || g.w != size_of.w || g.h != size_of.h || g.s != size_of.s || std::memcmp(g.sc, sc, sizeof sc)))
         flush_group();
     // a buffer that waits to be written and is read now, or the other way round
@@ -2205,6 +2543,7 @@ void add_to_group(const Context &c, u32 attr, Target *tc, Target *tz, const TexU
     D3D11_MAP how = D3D11_MAP_WRITE_NO_OVERWRITE, how_b = D3D11_MAP_WRITE_NO_OVERWRITE;
     if (g_vb_at + bytes > kVbBytes) flush_group(), g_vb_at = 0, how = D3D11_MAP_WRITE_DISCARD;
     if (g_batch_at >= kBatchRing) flush_group(), g_batch_at = 0, how_b = D3D11_MAP_WRITE_DISCARD;
+    if (!g_append && !g.count) g_vb_at = g_batch_at = 0, how = how_b = D3D11_MAP_WRITE_DISCARD;
     D3D11_MAPPED_SUBRESOURCE m{};
     if (!g_vb_map) {
         if (FAILED(g_ctx->Map(g_vb, 0, how, 0, &m))) return map_failed("vertices");
@@ -2217,27 +2556,41 @@ void add_to_group(const Context &c, u32 attr, Target *tc, Target *tz, const TexU
     if (!g.count) {
         g = Group{};
         g.first = g_vb_at / sizeof(GpuVertex), g.w = size_of.w, g.h = size_of.h, g.s = size_of.s;
+        g_group_kind = kind, g_group_large = false, g_group_area = 0;
+        g_group_pieces = 0, g_group_untested = false, g_group_box[0] = g_group_box[1] = INT_MAX, g_group_box[2] = g_group_box[3] = INT_MIN;
+        g_group_tris.clear();
         std::memcpy(g.sc, sc, sizeof sc);
         g_group_colour = g_group_depth = nullptr;
     }
+    kind_join(g_group_kind, kind), g_group_large |= large, g_group_area += area;
+    static const u32 xgroup = os::env("PS2_NATIVE_XGROUP").empty() ? 0xFFFFFFFu : static_cast<u32>(std::atoi(os::env("PS2_NATIVE_XGROUP").c_str()));
     if (cu) g.colour = cu, g_group_colour = tc;
     if (zu) g.depth = zu, g_group_depth = tz;
     if (from) g.tex = from;
+    const bool early = g_lists && tz && !g_group_untested;
+    if (g_lists) {
+        g_group_pieces += pieces;
+        g_group_untested |= tz && wz && ztst < 2;
+        for (u32 k = 0; k + 2 < n; k += 3) {
+            std::array<s32, 6> t;
+            for (u32 v = 0; v < 3; ++v) {
+                const float x = g_bv[k + v].x, y = g_bv[k + v].y;
+                t[v * 2] = static_cast<s32>(x * 16.0f), t[v * 2 + 1] = static_cast<s32>(y * 16.0f);
+                g_group_box[0] = std::min(g_group_box[0], static_cast<s32>(std::floor(x)) - 1), g_group_box[1] = std::min(g_group_box[1], static_cast<s32>(std::floor(y)) - 1);
+                g_group_box[2] = std::max(g_group_box[2], static_cast<s32>(std::ceil(x)) + 1), g_group_box[3] = std::max(g_group_box[3], static_cast<s32>(std::ceil(y)) + 1);
+            }
+            if (g_group_tris.size() <= kAloneMost) g_group_tris.push_back(t);
+        }
+    }
     for (u32 k = 2; k < n; k += 3) g_bv[k].fog = (g_bv[k].fog & 0xFFFFu) | (g_batch_at << 16);
     std::memcpy(g_vb_map + g_vb_at, g_bv.data(), bytes);
     g_vb_at += bytes, g.count += n;
 
-    const u32 tme = (attr >> 4) & 1u, mmag = static_cast<u32>(c.tex1 >> 5) & 1u, mmin = static_cast<u32>(c.tex1 >> 6) & 7u, mxl = std::min<u32>(static_cast<u32>(c.tex1 >> 2) & 7u, 6u);
-    const bool mip = mmag != static_cast<u32>(mmin == 1 || mmin >= 4) || (mxl > 0 && mmin >= 2);
-    const auto bit = [](bool on, u32 at) { return on ? 1u << at : 0u; };
-    const u32 flags = bit(tme && colour, 0) | bit((c.tex0 >> 34) & 1u, 1) | bit((attr >> 5) & 1u, 2) | bit(!mip && mmag, 3) | bit((c.fba & 1u) && framekind != 1, 4) | bit((R.dthe & 1u) && g_opt.dither, 5) |
-                      bit(R.colclamp & 1u, 6) | bit((c.test >> 14) & 1u, 7) | bit((c.test >> 15) & 1u, 8) | bit((R.texa >> 15) & 1u, 9) | bit(mip, 10) | bit(c.tex1 & 1u, 11) | bit(R.pabe & 1u, 12);
-    const u32 zformat = zpsm == PSMZ24 ? 1u : zpsm == PSMZ16 || zpsm == PSMZ16S ? 2u : 0u;
     BatchConst q;
     q.a[0] = flags | ((static_cast<u32>(c.tex0 >> 35) & 3u) << 15) | (test << 17) | ((static_cast<u32>(c.test >> 4) & 0xFFu) << 21) | ((static_cast<u32>(c.test >> 12) & 3u) << 29);
     q.a[1] = colour ? keep : 0xFFFFFFFFu;
     q.a[2] = (static_cast<u32>(c.alpha) & 0xFFu) | bit(!((attr >> 6) & 1u), 8) | ((static_cast<u32>(c.alpha >> 32) & 0xFFu) << 9) | (framekind << 17) | (tex.kind << 19) | ((tz ? ztst : 1u) << 22) | bit(tz && wz, 24) | (zformat << 25) |
-             bit(g_bvpp != 3, 27);
+             bit(g_bvpp != 3, 27) | bit(early, 28);
     q.a[3] = tex.heap;
     q.b[0] = (static_cast<u32>(R.fogcol) & 0xFFFFFFu) | ((static_cast<u32>(R.texa) & 0xFFu) << 24);
     q.b[1] = (static_cast<u32>(R.texa >> 32) & 0xFFu) | (std::min<u32>(static_cast<u32>(c.tex0 >> 26) & 0xFu, 10u) << 8) | (std::min<u32>(static_cast<u32>(c.tex0 >> 30) & 0xFu, 10u) << 12) |
@@ -2249,6 +2602,24 @@ void add_to_group(const Context &c, u32 attr, Target *tc, Target *tz, const TexU
     q.c[2] = static_cast<u32>(R.dimx), q.c[3] = static_cast<u32>(R.dimx >> 32);
     g_batch_map[g_batch_at++] = q;
     g_n.batches++, g_n.prims += g_bprims;
+    if (g.count >= xgroup * 3ull) flush_group();
+}
+
+// Whether the batch's sprites lie side by side over the whole width; y0 to y1 become the lines that all of them reach.
+bool strips_cover(s32 width, s32 &y0, s32 &y1) {
+    if (g_bvpp != 6 || g_bprims > 64) return false;
+    std::array<std::pair<s32, s32>, 64> x;
+    for (u32 k = 0; k < g_bprims; ++k) {
+        const GpuVertex *v = &g_bv[k * 6];
+        const auto [l, r] = std::minmax({v[0].x, v[1].x, v[2].x});
+        const auto [t, b] = std::minmax({v[0].y, v[1].y, v[2].y});
+        x[k] = {static_cast<s32>(std::ceil(l)), static_cast<s32>(std::ceil(r))};
+        y0 = std::max(y0, static_cast<s32>(std::ceil(t))), y1 = std::min(y1, static_cast<s32>(std::ceil(b)));
+    }
+    std::sort(x.begin(), x.begin() + g_bprims);
+    s32 to = 0;
+    for (u32 k = 0; k < g_bprims && x[k].first <= to; ++k) to = std::max(to, x[k].second);
+    return to >= width && y1 > y0;
 }
 
 void draw_batch() {
@@ -2395,16 +2766,17 @@ void draw_batch() {
              v0.x, v0.y, v0.s, v0.t, v0.q, v5.x, v5.y, v5.s, v5.t, v0.rgba, l0.x, l0.y, l0.s, l0.t, l5.x, l5.y, l5.s, l5.t);
     }
 
-    // rows, and the ones a single sprite writes whole
+    // rows, and the ones a sprite writes whole, or several side by side (the game copies pictures in strips)
     u64 cover_c = 0, cover_z = 0;
-    if (g_bprims == 1 && g_bsprite && x0 <= 0 && x1 >= tex_w && static_cast<u32>(R.scanmsk & 3u) < 2 && ztst == 1 && !date) {
+    s32 whole_y0 = y0, whole_y1 = y1;
+    if (g_bsprite && x0 <= 0 && x1 >= tex_w && (g_bprims == 1 || strips_cover(tex_w, whole_y0, whole_y1)) && static_cast<u32>(R.scanmsk & 3u) < 2 && ztst == 1 && !date) {
         if (tc && framekind != 1 && mask == 0 && !need_dst && (!abe || !blending || (ba != 1 && bb != 1 && bd != 1 && bc != 1)) && (at_always || afail == 1)) {
             const s32 rh = static_cast<s32>(tc->row_height());
-            cover_c = row_mask((y0 + rh - 1) / rh, y1 / rh - 1);
+            cover_c = row_mask((whole_y0 + rh - 1) / rh, whole_y1 / rh - 1);
         }
         if (tz && wz && zpsm != PSMZ24 && (at_always || afail == 2)) {
             const s32 rh = static_cast<s32>(tz->row_height());
-            cover_z = row_mask((y0 + rh - 1) / rh, y1 / rh - 1);
+            cover_z = row_mask((whole_y0 + rh - 1) / rh, whole_y1 / rh - 1);
         }
         if (cover_c || cover_z) g_n.clears++;
     }
@@ -3382,6 +3754,11 @@ void card_clock() {
 }
 
 void print_stats(const char *when) {
+    if (g_kind_mode && g_ord) {
+        std::size_t made = 0, waiting = 0;
+        for (auto &k : g_kinds) made += k.second.ps.load() != nullptr, waiting += !k.second.ps.load();
+        std::fprintf(stderr, "[native] shaders for one kind of batch: %zu made, %zu kinds without; %.1f%% of the pixels drawn with them\n", made, waiting, 100.0 * g_area_own / std::max(1.0, g_area_own + g_area_general));
+    }
     const Counters &n = g_n;
     const auto u = [](u64 v) { return static_cast<unsigned long long>(v); };
     std::fprintf(stderr,
@@ -3591,8 +3968,47 @@ void b_overlay(const u32 *rgba, u32 width, u32 height, u32 x, u32 y) {
     g_overlay_x = x, g_overlay_y = y;
 }
 
+// PS2_SCALE=auto: the largest internal resolution at which the card should hold 60 pictures a second, from how long it takes over a known piece
+// of work. A few milliseconds, the fastest of some tries (a card that slept needs a moment to get up to speed).
+u32 fitting_scale() {
+    constexpr u32 side = 1024;
+    ID3D11Query *q[3] = {};
+    const D3D11_QUERY_DESC stamp{D3D11_QUERY_TIMESTAMP, 0}, steady{D3D11_QUERY_TIMESTAMP_DISJOINT, 0};
+    g_dev->CreateQuery(&stamp, &q[0]), g_dev->CreateQuery(&stamp, &q[1]), g_dev->CreateQuery(&steady, &q[2]);
+    double best = 1e9;
+    const auto start = std::chrono::steady_clock::now();
+    const auto spent = [&] { return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count(); };
+    for (int k = 0; k < 12 && q[0] && q[1] && q[2] && spent() < 40.0; ++k) {
+        const QuadConst qc{{-1.0f, 1.0f, 1.0f, -1.0f}, {0.0f, 0.0f, 1.0f, 1.0f}};
+        g_ctx->Begin(q[2]), g_ctx->End(q[0]);
+        for (int n = 0; n < 4; ++n) quad_pass(g_one_rtv, nullptr, side, side, g_ps_measure, g_one_srv, qc, g_blend_off, g_ds_off);
+        g_ctx->End(q[1]), g_ctx->End(q[2]);
+        D3D11_QUERY_DATA_TIMESTAMP_DISJOINT rate{};
+        u64 t0 = 0, t1 = 0;
+        const auto get = [&](ID3D11Query *one, void *to, UINT bytes) {
+            HRESULT hr;
+            while ((hr = g_ctx->GetData(one, to, bytes, 0)) == S_FALSE && spent() < 500.0) Sleep(0);
+            return hr == S_OK;
+        };
+        if (!get(q[2], &rate, sizeof rate) || !get(q[0], &t0, sizeof t0) || !get(q[1], &t1, sizeof t1)) break;
+        if (!rate.Disjoint && rate.Frequency && t1 > t0) best = std::min(best, static_cast<double>(t1 - t0) * 1000.0 / static_cast<double>(rate.Frequency));
+    }
+    for (ID3D11Query *one : q)
+        if (one) one->Release();
+    // What a picture of a heavy race then costs, fitted to two cards at 1x to 4x (a small integrated one: 5.42 ms here, 14 34 63 99 ms a picture;
+    // a large one: 0.06 and 1.4 2.4 5.9 8.7): the sums of the pixels, and what grows with the size of the buffers. Two thirds of a
+    // refresh may go to it, for the card also waits for the game now and then.
+    constexpr double sums[kMaxScale] = {1.0, 2.3, 4.4, 6.9};
+    u32 fits = 1;
+    for (u32 s = 2; s <= kMaxScale; ++s)
+        if (best * 2.64 * sums[s - 1] + 0.9 + 0.5 * s * s <= 11.0) fits = s;
+    std::fprintf(stderr, "[native] the card takes %.2f ms over the measure: internal resolution %ux (%.0f ms spent)\n", best, fits, spent());
+    return fits;
+}
+
 // The internal resolution: what the card holds goes back to graphics memory (one to one) and is taken up again at the new size.
 u32 b_set_scale(u32 scale) {
+    if (!scale && g_dev) scale = fitting_scale();
     scale = std::clamp<u32>(scale, 1u, kMaxScale);
     if (scale == g_s || !g_dev) return g_s;
     flush_batch();
@@ -3701,6 +4117,7 @@ BackendStats b_stats() {
 double b_busy_ms() { return g_busy_ms; }
 
 void b_close() {
+    close_kinds();
     if (!g_dev) return;
     if (g_opt.stats) print_stats("end,");
     drop_targets();

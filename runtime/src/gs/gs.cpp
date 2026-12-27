@@ -698,6 +698,11 @@ static bool open_offered(std::uint32_t scale) {
     const auto start = std::chrono::steady_clock::now();
     if (b->open(options)) {
         g_backend_open = true;
+        // PS2_SCALE=auto: a port's own renderer measures what the card can do
+        if (b == g_offered && std::string_view(b->name) == "native" && os::env("PS2_SCALE") == "auto") {
+            g_backend_scale = b->set_scale(0);
+            options.scale = static_cast<float>(g_backend_scale);
+        }
         set_video_scale(g_backend_scale);
         std::fprintf(stderr, "[gs] drawing with %s's renderer (%s, %gx), opened in %.0f ms\n", b->name, options.api.c_str(), static_cast<double>(options.scale),
                      std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count());
