@@ -283,6 +283,13 @@ struct Finer {
         const float base = depth_base / depth_scale;  // what is in proportion to the ray is base + depth
         return d + (d + base) * (step[1] * (at_column - static_cast<float>(column)) + down[1] * (at_row - static_cast<float>(row))) / ray;
     }
+    // The same for a point that is drawn. Close to the horizon the ray is next to level, and what it says of its neighbours means nothing: the
+    // point could land right before the eye or behind it, and the cell would lie across the picture. From one point to the next the water
+    // comes at most to half its distance there.
+    float drawn_level(int row, int column, float at_row, float at_column) const {
+        const float d = depth[row][column];
+        return std::clamp(level(row, column, at_row, at_column), 0.0f, 2.0f * d + depth_base / depth_scale);
+    }
     bool together(int row, int column, int other_row, int other_column) const {
         const float a = depth[row][column], b = depth[other_row][other_column];
         return std::fabs(level(row, column, static_cast<float>(other_row), static_cast<float>(other_column)) - b) <= kJump * std::max(a, b);
@@ -416,7 +423,7 @@ struct Finer {
                 const float left = depth[r][i], right = depth[r][i + 1];
                 const float place = left > right ? static_cast<float>(reach[0][r][i]) / 255.0f : 1.0f - static_cast<float>(reach[1][r][i + 1]) / 255.0f;
                 if (place + (left > right ? 0.75f : 0.25f) < 1.0f) continue;
-                depth[r][i + 1] = left > 0.0f ? std::max(level(r, i, static_cast<float>(r), static_cast<float>(i + 1)), 0.0f) : 0.0f;
+                depth[r][i + 1] = left > 0.0f ? drawn_level(r, i, static_cast<float>(r), static_cast<float>(i + 1)) : 0.0f;
                 x[r][i + 1] = x[r][i], z[r][i + 1] = z[r][i], height[r][i + 1] = height[r][i], made[r][i + 1] = left > 0.0f, flat[r][i + 1] = left > 0.0f;
             }
         }
@@ -487,7 +494,7 @@ struct Finer {
             alignas(32) float line[8], column[8], under[8], deep[8], nx[8], nz[8], h[8];
             int n = 0;
             const auto add = [&](int like, float at_row, float at_column) {
-                line[n] = at_row, column[n] = at_column, under[n] = static_cast<float>(columns[like] - made[rows[like]][columns[like]]), deep[n] = std::max(level(rows[like], columns[like], at_row, at_column), 0.0f);
+                line[n] = at_row, column[n] = at_column, under[n] = static_cast<float>(columns[like] - made[rows[like]][columns[like]]), deep[n] = drawn_level(rows[like], columns[like], at_row, at_column);
                 nx[n] = x[rows[like]][columns[like]], nz[n] = z[rows[like]][columns[like]], h[n] = height[rows[like]][columns[like]];
                 ++n;
             };

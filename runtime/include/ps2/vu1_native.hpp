@@ -72,7 +72,7 @@ bool comparing();
 // For the runtime (vu_micro.cpp). `generation` changes when micro memory is written.
 bool any();
 bool dispatch(Vu0Regs &r, std::uint8_t *mem, const std::uint8_t *code, std::uint32_t generation, std::uint32_t pc, std::uint32_t top, std::uint32_t itop);
-bool verifying();    // the last dispatch asked for a comparison after the program
+bool verifying();    // this dispatch, or the last one, is compared with the program
 bool program_dry();  // and the program's own packets must not go out (shadow)
 void compare(Vu0Regs &r, std::uint8_t *mem);
 void program_packet(const std::uint8_t *mem, std::uint32_t address, std::uint32_t start, std::uint32_t count, bool first);
