@@ -1,5 +1,7 @@
 # Splashdown: Rides Gone Wild, PC recompilation (work in progress)
 
+<a href="https://recomplauncher.com"><picture><source media="(prefers-color-scheme: dark)" srcset="https://recomplauncher.com/assets/press/launcher/badge-light.svg"><img alt="Get it on RecompLauncher" src="https://recomplauncher.com/assets/press/launcher/badge-dark.svg" height="48"></picture></a>
+
 An unofficial static recompilation of *Splashdown: Rides Gone Wild* (PS2, 2003, USA version SLUS-20686) for Windows.
 **You give it the ISO of your own disc, and it builds the PC game from it**: the game's PS2 code is translated to C++
 and compiled for x86-64, and the PS2 hardware around it is replaced by PC code one layer at a time: renderer, sound,
@@ -45,6 +47,16 @@ The numbers come from [`port/splashdown2/progress.json`](port/splashdown2/progre
 - The 53 vertex program modules are PC code that runs on the processor, not GPU shaders. 16 of them never started in any scene tried and are only checked with made-up input.
 - Nobody has played the port through by hand yet. Scripted runs cover every Arcade course, Training, the start of Career and Versus; later Career races and the ending are unchecked.
 - Windows only so far. Only the US disc (SLUS-20686) is supported.
+
+## Installing it with RecompLauncher
+
+The release zip works with [RecompLauncher](https://recomplauncher.com): pick your own disc image of the USA version
+(SLUS-20686, `.iso` or `.chd`), and the launcher builds the game from it and starts it. Git is not needed. The first
+setup downloads the build tools (about 330 MB) into the game's folder and takes about half an hour. The resolution,
+the window and the renderer can be set on the game's page. Saves, `keys.ini`, logs and caches are in `recompdata` in
+the game's folder.
+
+This works on Windows only: the setup step needs Windows PowerShell, so Linux and the Steam Deck (Proton) are not supported.
 
 ## Building it from your disc
 
