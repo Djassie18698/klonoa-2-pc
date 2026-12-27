@@ -91,6 +91,7 @@ struct Hook {
     bool (*inner)(std::uint32_t pc);
     std::uint32_t (*returns_to)();  // where the module asked last goes back to, when it is compared
     bool (*dispatch_inner)(Vu0Regs &r, std::uint8_t *mem, const std::uint8_t *code, std::uint32_t generation, std::uint32_t pc, std::uint32_t top, std::uint32_t itop);
+    void (*report)();  // the counts, at the end of a run (a run with threads ends without its exit handlers)
 };
 void set_hook(const Hook *hook);  // defined in vu_micro.cpp
 

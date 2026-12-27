@@ -25,10 +25,10 @@ ones.
 | Second processor (IOP) | 100% | `██████████` | None of the game's six PS2 modules are loaded. The emulated IOP runs 0 cycles of module code; it only passes sound output on. |
 | Sound | 98% | `██████████` | Own sound engine. The chip's echo is ported and matches the emulated effect unit sample for sample (the game itself never makes it audible: a bug on the disc reads its strength as 0, and the port keeps that). Results screen and menu music are identical to the emulated chip; in races a few samples at the end of some sounds differ. Nobody has listened to it yet. |
 | Renderer | 96% | `██████████` | Direct3D 11 renderer made for this game, 2x to 4x resolution, 60 fps, window open in about 0.3 s. At 1x every pixel matches the exact software renderer in 20 captures (menus, races, split screen, film) on an NVIDIA card; spot checks on an integrated AMD chip and Microsoft's software adapter match too. No vendor-specific driver calls. It still takes PS2-style draw commands, and weak integrated chips do not reach 60 fps (about 23 fps on the one tried). Intel cards are untested. |
-| Vertex programs (VU1) | 80% | `████████░░` | 35 of the game's 53 modules run as PC code (C++ with AVX2) by default, among them the triangle clipper and the setup of every object, with 0 differences in about 152 million compared calls over boot, menus, 47 race starts, Versus, Training and the Warehouse. 7 more are written but stay off because no scene uses them; 11 that no scene was seen to use are not ported. Batches with a cut triangle still go through translated code, and none are GPU shaders. |
+| Vertex programs (VU1) | 95% | `██████████` | All 53 of the game's modules run as PC code (C++ with AVX2); in 176 saved scenes no program start fell back to translated code. 0 differences against the PS2 code in about 150 million compared calls over boot, menus, 47 race starts, Versus, Training and the Warehouse, and in whole 3-lap races. 16 of the modules never started in the game and are only checked with made-up input. They run on the processor, not as GPU shaders. |
 | Films | 95% | `██████████` | Own film player: all 18 films were started from their real places in the game (boot, attract, Options > Videos) and the sampled pictures match the game's player, except one near the start of the attract film. Film sound starts 5 to 16 ms earlier than the old path. Skipping and film end leave the game in the same state. The Credits screen is unchecked; not yet watched by a person. |
 | Played and checked | 40% | `████░░░░░░` | By scripted runs without a window: a full 3-lap race to the results, pause menu, all 47 Arcade choices, all 14 Training lessons, a Career win saved and resumed, Warehouse, Options, Versus, and 10 game minutes without a halt. Nobody has played it through by hand; later Career races, the ending and finishing other event types are not checked. |
-| **Total** | **91%** | `█████████░` | Plain average of the rows above. |
+| **Total** | **92%** | `█████████░` | Plain average of the rows above. |
 <!-- progress:end -->
 
 The numbers come from [`port/splashdown2/progress.json`](port/splashdown2/progress.json);
@@ -42,7 +42,7 @@ The numbers come from [`port/splashdown2/progress.json`](port/splashdown2/progre
 
 ## What does not
 
-- 18 of the 53 vertex program modules, none of them seen in use so far, are still translated PS2 vector-unit code, as is every batch in which a triangle has to be cut; the ones rewritten as PC code run on the processor, not as GPU shaders.
+- The 53 vertex program modules are PC code that runs on the processor, not GPU shaders. 16 of them never started in any scene tried and are only checked with made-up input.
 - Nobody has played the port through by hand yet. Scripted runs cover every Arcade course, Training, the start of Career and Versus; later Career races and the ending are unchecked.
 - Windows only so far. Only the US disc (SLUS-20686) is supported.
 

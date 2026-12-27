@@ -86,6 +86,7 @@ void record(std::vector<Packet> &to, const std::uint8_t *mem, std::uint32_t addr
     }
 }
 
+bool g_report = false;  // the counts were asked for
 unsigned long long g_program_start = 0, g_kick_ticks = 0;
 unsigned long long ticks() {
 #if defined(__x86_64__)
@@ -102,6 +103,22 @@ struct KickTime {
     }
 };
 
+// A handler calculates as the vector unit does (rounding toward zero, no denormals) and may send a packet in the middle of that. What takes the
+// packet, the renderer on a run with one thread, must not calculate like that: it gets the caller's mode, as from a program's XGKICK
+// (vu_ops.hpp, vkick). No comparison with the program shows a mistake here, since nothing is sent while the handler is compared.
+struct SenderFloat {
+#if defined(__x86_64__)
+    unsigned old = __builtin_ia32_stmxcsr();
+    SenderFloat() { __builtin_ia32_ldmxcsr(old & ~0xE040u); }
+    ~SenderFloat() { __builtin_ia32_ldmxcsr(old); }
+#else
+    SenderFloat() {}
+    ~SenderFloat() {}
+#endif
+    SenderFloat(const SenderFloat &) = delete;
+    SenderFloat &operator=(const SenderFloat &) = delete;
+};
+
 std::uint64_t fnv(const std::uint8_t *p, std::size_t n) {
     std::uint64_t h = 0xCBF29CE484222325ull;
     for (std::size_t i = 0; i < n; ++i) h = (h ^ p[i]) * 0x100000001B3ull;
@@ -109,6 +126,9 @@ std::uint64_t fnv(const std::uint8_t *p, std::size_t n) {
 }
 
 void report() {
+    static bool done = false;
+    if (done) return;
+    done = true;
     if (g_stats) {
         unsigned long long left = 0;
         for (const auto &[pc, count] : g_left) left += count;
@@ -177,7 +197,7 @@ void setup() {
     g_dump = os::env("PS2_VU1_NATIVE_DUMP");
     if (const std::string n = os::env("PS2_VU1_NATIVE_DUMP_N"); !n.empty()) g_dump_n = static_cast<unsigned>(std::strtoul(n.c_str(), nullptr, 10));
     g_any = g_any || !g_dump.empty();
-    if (g_any && (g_stats || !text.empty())) os::at_exit(report);
+    if (g_any && (g_stats || !text.empty())) os::at_exit(report), g_report = true;
 }
 
 }
@@ -246,6 +266,7 @@ void kick(Call &c, std::uint32_t address) {
         if (end) record(g_native_packets, c.mem, first, first, end, true);
         if (g_dry) return;
     }
+    const SenderFloat normal;
     if (end) {
         if (first + end <= kQwords) {
             gif::transfer(1, c.mem + first * 16, end);
@@ -263,6 +284,7 @@ void kick(Call &c, std::uint32_t address) {
 void send(Call &, const void *packet, std::uint32_t count) {
     if (g_dry || !count) return;
     const KickTime time;
+    const SenderFloat normal;
     gif::transfer(1, static_cast<const std::uint8_t *>(packet), count);
 }
 
@@ -456,7 +478,10 @@ void compare(Vu0Regs &r, std::uint8_t *mem) {
 }
 
 namespace {
-const Hook kHook{any, dispatch, verifying, program_dry, compare, program_packet, inner, returns_to, dispatch_inner};
+void end_of_run() {
+    if (g_report) report();
+}
+const Hook kHook{any, dispatch, verifying, program_dry, compare, program_packet, inner, returns_to, dispatch_inner, end_of_run};
 const struct HookSetter { HookSetter() { set_hook(&kHook); } } g_hook_setter;
 }
 
