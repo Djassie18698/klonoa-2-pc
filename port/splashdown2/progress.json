@@ -49,8 +49,8 @@
     },
     {
       "name": "Played and checked",
-      "percent": 40,
-      "state": "By scripted runs without a window: a full 3-lap race to the results, pause menu, all 47 Arcade choices, all 14 Training lessons, a Career win saved and resumed, Warehouse, Options, Versus, and 10 game minutes without a halt. Nobody has played it through by hand; later Career races, the ending and finishing other event types are not checked."
+      "percent": 65,
+      "state": "By scripted runs: all six careers to their final standings, ending film and credits (won with the rivals held still by a test switch; the test driver alone finishes 4th or 5th), timed freestyle, time trial, a 2-player Versus race to results, all 12 racers, 6 suits and every watercraft, every option, saves in every failure case, and one hour without a restart. No crash or hang. Training lesson 28 was not passed. Nobody has played it through by hand yet, with a real controller and speakers."
     }
   ]
 }

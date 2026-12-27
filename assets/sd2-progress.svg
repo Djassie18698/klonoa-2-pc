@@ -1,9 +1,9 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 820 150" width="820" height="150" role="img" aria-label="Pc Port Progress: 93%">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 820 150" width="820" height="150" role="img" aria-label="Pc Port Progress: 96%">
 <rect width="820" height="150" rx="6" fill="#0d141c"/>
 <rect width="150" height="6" fill="#29b6f6"/>
 <g font-family="Segoe UI, Helvetica, Arial, sans-serif" font-weight="700">
 <text x="24" y="50" font-size="22" letter-spacing="4" fill="#e8eef4">PC PORT PROGRESS</text>
-<text x="796" y="50" font-size="22" text-anchor="end" fill="#4fc3f7">93%</text>
+<text x="796" y="50" font-size="22" text-anchor="end" fill="#4fc3f7">96%</text>
 <text x="24" y="130" font-size="11" letter-spacing="2" fill="#6f8296">PS2 PARTS REPLACED BY PC CODE, AND HOW MUCH HAS BEEN PLAYED</text>
 </g>
 <rect x="20" y="68" width="780" height="42" rx="6" fill="none" stroke="#2a3948" stroke-width="2"/>
@@ -44,7 +44,7 @@
 <rect x="681.7" y="74" width="16.3" height="30" rx="2" fill="rgb(37,198,239)"/>
 <rect x="701.0" y="74" width="16.3" height="30" rx="2" fill="rgb(37,200,240)"/>
 <rect x="720.3" y="74" width="16.3" height="30" rx="2" fill="rgb(38,203,241)"/>
-<rect x="739.6" y="74" width="16.3" height="30" rx="2" fill="#1d2733"/>
+<rect x="739.6" y="74" width="16.3" height="30" rx="2" fill="rgb(38,205,242)"/>
 <rect x="758.9" y="74" width="16.3" height="30" rx="2" fill="#1d2733"/>
 <rect x="778.2" y="74" width="16.3" height="30" rx="2" fill="#1d2733"/>
 </svg>
