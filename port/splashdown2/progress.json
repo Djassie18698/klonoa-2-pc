@@ -29,13 +29,13 @@
     },
     {
       "name": "Sound",
-      "percent": 95,
-      "state": "Own sound engine, matches the emulated chip in the compared scenes. The echo effect is not ported; menu music after quitting a race starts about 0.15 s late."
+      "percent": 98,
+      "state": "Own sound engine. The chip's echo is ported and matches the emulated effect unit sample for sample (the game itself never makes it audible: a bug on the disc reads its strength as 0, and the port keeps that). Results screen and menu music are identical to the emulated chip; in races a few samples at the end of some sounds differ. Nobody has listened to it yet."
     },
     {
       "name": "Renderer",
-      "percent": 92,
-      "state": "Direct3D 11 renderer made for this game, 2x to 4x resolution, 60 fps. Menus match the exact software renderer in every pixel, races and split screen to within about 0.5% of pixels. It still takes PS2-style draw commands. Its full speed uses an NVIDIA driver call; AMD and Intel cards are untested."
+      "percent": 96,
+      "state": "Direct3D 11 renderer made for this game, 2x to 4x resolution, 60 fps, window open in about 0.3 s. At 1x every pixel matches the exact software renderer in 20 captures (menus, races, split screen, film) on an NVIDIA card; spot checks on an integrated AMD chip and Microsoft's software adapter match too. No vendor-specific driver calls. It still takes PS2-style draw commands, and weak integrated chips do not reach 60 fps (about 23 fps on the one tried). Intel cards are untested."
     },
     {
       "name": "Vertex programs (VU1)",
@@ -44,8 +44,8 @@
     },
     {
       "name": "Films",
-      "percent": 90,
-      "state": "Own film player: all 18 films decode to the same pictures as the game's player, sound in sync, skipping works. Not yet watched and listened to by a person; some clips were only checked outside their own menus."
+      "percent": 95,
+      "state": "Own film player: all 18 films were started from their real places in the game (boot, attract, Options > Videos) and the sampled pictures match the game's player, except one near the start of the attract film. Film sound starts 5 to 16 ms earlier than the old path. Skipping and film end leave the game in the same state. The Credits screen is unchecked; not yet watched by a person."
     },
     {
       "name": "Played and checked",
