@@ -407,9 +407,12 @@ bool cd_stream(Cpu &c) {
     if (resumes(kStream)) return pass_time(c);
     if (!native_now()) return false;
     const std::uint32_t what = c.r[7].w[0];
+    // The call to the drive's module and back. The first one of a film takes 0.24 ms for the three films at the start (whose names the game writes
+    // "AppStart", the attract film's "Appstart") and 0.50 ms for all others: measured, the reason is not known.
+    const double micros = what == 1 ? 504.0 : g_film.name.compare(0, 8, "AppStart") == 0 ? 238.0 : 502.0;
     if (what == 3) close_film();
     answer(c, 1);
-    return take_time(c, kStream, what == 1 ? 504.0 : 238.0);  // the call to the drive's module and back
+    return take_time(c, kStream, micros);
 }
 
 bool demux_pump(Cpu &c) {
