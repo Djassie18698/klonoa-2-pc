@@ -290,6 +290,7 @@ void send(Call &, const void *packet, std::uint32_t count) {
 
 void program_packet(const std::uint8_t *mem, std::uint32_t address, std::uint32_t start, std::uint32_t count, bool first) { record(g_program_packets, mem, address, start, count, first); }
 
+bool comparing() { return g_recording; }
 bool verifying() { return g_pending != nullptr; }
 bool program_dry() { return g_program_dry; }
 

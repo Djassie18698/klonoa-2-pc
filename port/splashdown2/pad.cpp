@@ -15,6 +15,7 @@
 // PS2_NATIVE=pad=watch      off, but what the game's own libpad answers is printed when it changes
 
 #include "autopilot.hpp"
+#include "button_texts.hpp"
 #include "iop/sif.hpp"
 #include "ps2/memory.hpp"
 #include "ps2/native.hpp"
@@ -191,6 +192,7 @@ void report(const native::Pad &p, std::uint8_t id, std::uint8_t *out) {
 }
 
 bool pad_read(Cpu &c) {
+    sd2::button_texts();
     if (g_watch) return false;
     const std::uint32_t port = c.r[4].w[0], slot = c.r[5].w[0], data = c.r[6].w[0];
     if (!valid(port, slot)) return false;

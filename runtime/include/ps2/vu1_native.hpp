@@ -66,6 +66,8 @@ inline std::uint8_t *qword(Call &c, std::uint32_t index) { return c.mem + (index
 void kick(Call &c, std::uint32_t address);
 // The same for a packet that lies somewhere else (a draw in the renderer's own form).
 void send(Call &c, const void *packet, std::uint32_t count);
+// True while a handler runs only to be compared with the program (verify, shadow): it must then send exactly what the program sends.
+bool comparing();
 
 // For the runtime (vu_micro.cpp). `generation` changes when micro memory is written.
 bool any();

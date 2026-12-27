@@ -91,3 +91,11 @@ Test targets in `CMakeLists.txt`:
 - `ps2keymaptest` (`tests/keymap_input_mode.cpp`) — `keys.ini` `input_mode`, `controller_port1_*`, and `pad_*` binding tests (requires `PS2_GENERATED` and SDL2).
 - `ps2quickmenuinputtest` (`tests/quickmenu_input_test.cpp`) — Quick Menu controls page, 3-second countdown capture, Restore Defaults popup, and K+M vs controller isolation tests (requires `PS2_GENERATED` and SDL2).
 - `ps2padtest` (`host/pad_test.cpp`) — virtual controllers through the window's code: remapping, both modes, two controllers of the same model unplugged and plugged in again.
+
+---
+
+## Button Prompts
+
+A port can show the button names of the connected controller in the game's own prompts (so far: Splashdown: Rides Gone Wild). The buttons keep their places: cross is A, circle B, square X, triangle Y, L1/R1 LB/RB, L2/R2 LT/RT.
+
+`PS2_BUTTONS=auto` (default) goes by the controller in Port 1, or the first one connected, and follows it when another is plugged in: PlayStation symbols for PlayStation and Nintendo controllers and with the keyboard alone, Xbox names for all others. `PS2_BUTTONS=xbox` and `PS2_BUTTONS=ps` force one or the other. Rebound buttons are not taken into account.

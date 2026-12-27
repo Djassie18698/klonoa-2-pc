@@ -81,6 +81,7 @@
 #include "mic.hpp"
 #include "quickmenu.hpp"
 #include "slow_hint.hpp"
+#include "ps2/buttons.hpp"
 #include "ps2/card_wait.hpp"
 #include "ps2/crash.hpp"
 #include "ps2/hitch.hpp"
@@ -331,6 +332,26 @@ const char *pad_kind(SDL_GameController *pad) {
     }
 }
 
+// Which button names the game's prompts should show (ps2/buttons.hpp): those of the controller in port 1, or of the first one there is.
+// A pad SDL has no type for is taken for an Xbox one: that is what nearly every other PC pad prints on its buttons. On a Nintendo pad
+// A and B, X and Y are the other way round, so Xbox letters would name the wrong button: the PlayStation shapes stay.
+ps2::PadLabels pad_labels() {
+    for (SDL_GameController *pad : g_pads) {
+        if (!pad) continue;
+        switch (SDL_GameControllerGetType(pad)) {
+        case SDL_CONTROLLER_TYPE_PS3:
+        case SDL_CONTROLLER_TYPE_PS4:
+        case SDL_CONTROLLER_TYPE_PS5:
+        case SDL_CONTROLLER_TYPE_NINTENDO_SWITCH_PRO:
+        case SDL_CONTROLLER_TYPE_NINTENDO_SWITCH_JOYCON_LEFT:
+        case SDL_CONTROLLER_TYPE_NINTENDO_SWITCH_JOYCON_RIGHT:
+        case SDL_CONTROLLER_TYPE_NINTENDO_SWITCH_JOYCON_PAIR: return ps2::PadLabels::PlayStation;
+        default: return ps2::PadLabels::Xbox;
+        }
+    }
+    return ps2::PadLabels::None;
+}
+
 const char *or_unknown(const char *name) { return name ? name : "a controller"; }
 
 struct ControllerDevice {
@@ -500,7 +521,8 @@ void close_pad(SDL_JoystickID id) {
 //
 // PS2_PAD_SCRIPT=<file> plugs in virtual game controllers (SDL's virtual joysticks, which go through the same game controller
 // code as a real pad) and plays a sequence on them, one step per line, at a video frame of the game:
-//   <frame> plug <n>                          plugs in virtual controller n (0 to 3)
+//   <frame> plug <n> [xbox|ps|switch]         plugs in virtual controller n (0 to 3), with the USB ids of an Xbox 360 pad, a DualSense or
+//                                             a Switch Pro pad when one is named
 //   <frame> unplug <n>                        pulls it out again
 //   <frame> button <n> <name> <frames>        holds a button: a b x y back guide start leftstick rightstick leftshoulder
 //                                             rightshoulder dpup dpdown dpleft dpright
@@ -569,7 +591,11 @@ void load_pad_script(const std::string &path) {
         step.pad = pad;
         const std::string w = what;
         bool ok = fields >= 3 && pad >= 0 && pad < 4;
-        if (ok && (w == "plug" || w == "unplug")) step.kind = w == "plug" ? Step::kPlug : Step::kUnplug;
+        if (ok && (w == "plug" || w == "unplug")) {
+            const std::string kind = name;
+            step.kind = w == "plug" ? Step::kPlug : Step::kUnplug;
+            step.value = kind == "xbox" ? 0x045E028E : kind == "ps" ? 0x054C0CE6 : kind == "switch" ? 0x057E2009 : 0;
+        }
         else if (ok && w == "button" && std::sscanf(line, "%*u %*s %*d %*s %llu", &frames) == 1) {
             step.kind = Step::kButton;
             step.control = SDL_GameControllerGetButtonFromString(name);
@@ -592,7 +618,7 @@ void load_pad_script(const std::string &path) {
     std::fprintf(stderr, "[pad] playing %zu steps from %s on virtual controllers\n", g_script.size(), path.c_str());
 }
 
-void plug_virtual(int n, bool on) {
+void plug_virtual(int n, bool on, std::uint32_t usb = 0) {  // usb: vendor and product id
     VirtualPad &v = g_virtual[n];
     if (on == (v.joystick != nullptr)) return;
     if (!on) {
@@ -615,6 +641,8 @@ void plug_virtual(int n, bool on) {
     desc.naxes = SDL_CONTROLLER_AXIS_MAX;
     desc.nbuttons = SDL_CONTROLLER_BUTTON_DPAD_RIGHT + 1;
     desc.name = kNames[n];
+    desc.vendor_id = static_cast<Uint16>(usb >> 16);
+    desc.product_id = static_cast<Uint16>(usb);
     desc.userdata = reinterpret_cast<void *>(static_cast<std::intptr_t>(n));
     desc.Rumble = virtual_rumble;
     const int device = SDL_JoystickAttachVirtualEx(&desc);
@@ -652,7 +680,7 @@ void play_pad_script() {
     for (; g_next_step < g_script.size() && g_script[g_next_step].frame <= now; ++g_next_step) {
         const Step &s = g_script[g_next_step];
         if (s.kind == Step::kPlug || s.kind == Step::kUnplug) {
-            plug_virtual(s.pad, s.kind == Step::kPlug);
+            plug_virtual(s.pad, s.kind == Step::kPlug, static_cast<std::uint32_t>(s.value));
             continue;
         }
         SDL_Joystick *j = g_virtual[s.pad].joystick;
@@ -2027,6 +2055,7 @@ void poll() {
             std::fprintf(stderr, "[pad] %s is not used: SDL knows no button layout for it (docs/sound-pad.md: gamecontrollerdb.txt)\n",
                          or_unknown(SDL_JoystickNameForIndex(e.jdevice.which)));
     }
+    ps2::set_pad_labels(pad_labels());
     if (g_menu.is_open() && g_menu.capturing()) {
         bool timed_out = false;
         if (g_menu.tick_capture(SDL_GetTicks(), timed_out)) {
@@ -2703,6 +2732,7 @@ bool open_window(bool fullscreen) {
     for (int i = 0; i < SDL_NumJoysticks(); ++i)
         if (SDL_IsGameController(i)) open_pad(i);
     match_port1_controller();
+    ps2::set_pad_labels(pad_labels());
     SDL_ShowCursor(SDL_DISABLE);  // no pointer over the game (the title bar and the window's edge still show it)
     g_notice_text = kStartNotice;
     std::fprintf(stderr, "[menu] the quick menu: F1%s on the keyboard, hold Select then press Start (or Guide) on a controller\n",
