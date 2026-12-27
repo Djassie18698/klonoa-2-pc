@@ -101,6 +101,7 @@ std::uint64_t g_next_tick = 0;
 bool g_reverb_off = false;  // PS2_SPU2_REVERB=0 leaves the reverb out (to compare with the sound from before it existed)
 bool g_tick_pending = false;
 std::uint64_t g_first_tick = 0, g_last_tick = 0;
+std::uint64_t g_batches_out = 0;  // batches handed on so far (for the trace below)
 
 // ---- what the problem report (F9) says about the sound (summary() at the end of this file) ----
 // A few relaxed atomics that only the emulation thread writes (the key on/off registers, the DMA and the sound tick all run there) and
@@ -967,8 +968,12 @@ void tick() {
                      static_cast<double>(phases[1]) / ticks, static_cast<double>(phases[2]) / ticks, static_cast<double>(phases[3]) / ticks, static_cast<double>(phases[4]) / ticks);
     if (output) {
         if (g_source) g_source(out, kBatch);
-        if (!g_first_tick) g_first_tick = kernel::now();
+        if (!g_first_tick) {
+            g_first_tick = kernel::now();
+            if (std::getenv("PS2_TRACE_SPU2")) std::fprintf(stderr, "[spu2] first batch at IOP time %llu\n", static_cast<unsigned long long>(g_next_tick));
+        }
         g_last_tick = kernel::now();
+        ++g_batches_out;
         g_chip_wav.write(out, kBatch);
         g_out_wav.write(out, kBatch);
         if (g_sink) g_sink(out, kBatch);
@@ -1196,8 +1201,16 @@ std::uint32_t read_core(int core, std::uint32_t off) {
     }
 }
 
+// PS2_TRACE_SPU2=2: every register write (but sound data) with the number of batches made before it, that is the first batch it is heard in
+bool trace_writes() {
+    static const char *const how = std::getenv("PS2_TRACE_SPU2");
+    static const bool on = how && how[0] == '2';
+    return on && !snapshot::speculating();
+}
+
 void write_core(int core, std::uint32_t off, std::uint32_t value) {
     Core &k = g_cores[core];
+    if (off != 0x1AC && trace_writes()) std::fprintf(stderr, "[spu2-w] %llu %d %X %X\n", static_cast<unsigned long long>(g_batches_out), core, off, value & 0xFFFFu);
     static const bool trace = std::getenv("PS2_TRACE_SPU2") != nullptr;
     if (trace && off >= 0x180u && !(off >= 0x1C0u && off < 0x2E0u) && off != 0x1AC)
         std::fprintf(stderr, "[spu2] %.3f s core %d reg 0x%03X = 0x%04X\n", g_first_tick ? static_cast<double>(kernel::now() - g_first_tick) / 36864000.0 : 0.0, core, off,
@@ -1359,6 +1372,7 @@ void write(std::uint32_t a, std::uint32_t v, unsigned size) {
         else if (at != 0x10 && at != 0x12) {  // the volume as it is now: Tokyo Xtreme Racer Zero writes it, which does nothing (PCSX2)
             if (std::uint16_t *reg = master_reg(static_cast<int>(core), at)) *reg = static_cast<std::uint16_t>(v);
         }
+        if (trace_writes()) std::fprintf(stderr, "[spu2-w] %llu %u %X %X\n", static_cast<unsigned long long>(g_batches_out), (off - 0x760u) / 0x28, 0x1000u + (off - 0x760u) % 0x28, v);
         static const bool trace = std::getenv("PS2_TRACE_SPU2") != nullptr;
         if (trace)
             std::fprintf(stderr, "[spu2] %.3f s core %u master reg 0x%02X = 0x%04X\n", g_first_tick ? static_cast<double>(kernel::now() - g_first_tick) / 36864000.0 : 0.0,

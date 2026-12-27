@@ -5,6 +5,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <memory>
 #include <vector>
 
 namespace sd2snd {
@@ -33,6 +34,10 @@ public:
     }
     template <typename T>
     void pod(T &value) { raw(&value, sizeof value); }
+
+    std::uint32_t version = 0;  // of the state's layout, set by Driver::state
+    // For a state that only this process reads, soon (run-ahead): the sound memory is kept here as it is instead of being copied into the bytes.
+    std::shared_ptr<std::vector<std::uint8_t>> *memory = nullptr;
 
 private:
     std::vector<std::uint8_t> &bytes_;
@@ -63,6 +68,8 @@ struct Host {
     virtual std::uint32_t movie_buffer(std::uint32_t /*slot*/) { return 0; }
     // 1024 bytes of that buffer (512 bytes left then 512 bytes right, 256 frames) as the chip's block transfer took them.
     virtual bool read_iop(std::uint32_t /*address*/, std::uint8_t * /*out*/, std::uint32_t /*bytes*/) { return false; }
+    // A command given with Driver::submit was executed: `reply` is its answer, which the EE has at `at_us` of the driver's time.
+    virtual void answered(std::uint32_t /*ret*/, std::uint32_t /*ret_size*/, const std::uint32_t * /*reply*/, std::uint64_t /*at_us*/) {}
     // The driver's printf lines (IOP console).
     virtual void print(const char * /*text*/) {}
 };

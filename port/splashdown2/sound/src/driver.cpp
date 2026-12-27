@@ -19,13 +19,39 @@ constexpr std::uint32_t kSectorBytes = 2048;
 
 std::uint32_t be32(const std::uint8_t *p) { return static_cast<std::uint32_t>(p[0]) << 24 | p[1] << 16 | p[2] << 8 | p[3]; }
 
-// A loaded sound: the bytes the driver uploaded into sound memory (the file from offset 0x40 on, flags patched).
-struct SoundImage : BlockSource {
-    std::vector<std::uint8_t> data;
-    const std::uint8_t *block(std::uint32_t index) override {
-        return static_cast<std::uint64_t>(index + 1) * 16 <= data.size() ? data.data() + static_cast<std::size_t>(index) * 16 : nullptr;
+constexpr std::uint32_t kSoundMemoryBytes = 0x200000;
+
+}
+
+// The chip's sound memory with the loaded sounds in it, at the addresses the driver gives them. It is one memory and not a buffer a
+// sound, because a voice keeps the loop address of the last looping sound it played: the reader runs on to there behind the last block of a
+// sound that does not loop, and what it reads ahead there is in the last three samples of the sound.
+struct SoundMemory : BlockSource {
+    using Bytes = std::vector<std::uint8_t>;
+    std::shared_ptr<Bytes> data = blank();  // copied before a write when somebody else holds it too (a run-ahead checkpoint)
+    std::uint32_t used = 0;  // nothing was ever written behind it
+    static std::shared_ptr<Bytes> blank() {
+        static const std::shared_ptr<Bytes> one = [] {
+            auto bytes = std::make_shared<Bytes>(kSoundMemoryBytes, std::uint8_t{0});
+            std::fill_n(bytes->begin() + Mixer::kIdleBlock * 16, 16, std::uint8_t{7});
+            return bytes;
+        }();
+        return one;
+    }
+    const std::uint8_t *block(std::uint32_t index) override { return data->data() + static_cast<std::size_t>(index % (kSoundMemoryBytes / 16)) * 16; }
+    void write(std::uint32_t address, const std::uint8_t *from, std::size_t bytes) {
+        if (address >= kSoundMemoryBytes) return;
+        bytes = std::min<std::size_t>(bytes, kSoundMemoryBytes - address);
+        own();
+        std::memcpy(data->data() + address, from, bytes);
+        used = std::max(used, static_cast<std::uint32_t>(address + bytes));
+    }
+    void own() {
+        if (data.use_count() > 1) data = std::make_shared<Bytes>(*data);
     }
 };
+
+namespace {
 
 // The file a stream slot (or a left/right pair of slots) plays, read 12 sectors at a time as the driver did.
 struct StreamFile {
@@ -50,9 +76,9 @@ struct StreamFile {
     }
 };
 
-// What LoadCDFile uploads for a file read whole into `file`: everything behind the first 0x40 bytes, with the loop flags ORed in
+// LoadCDFile's upload of a file read whole into `file`: everything behind the first 0x40 bytes, with the loop flags ORed in
 // (see LoadCDFile for where they land).
-std::shared_ptr<SoundImage> make_image(std::vector<std::uint8_t> &file, std::uint32_t sectors, std::uint32_t bytes, bool loop) {
+void upload(SoundMemory &memory, std::uint32_t address, std::vector<std::uint8_t> &file, std::uint32_t sectors, std::uint32_t bytes, bool loop) {
     if (loop) {
         file[0x41] |= 6;
         const std::uint32_t pieces = (sectors + 38) / 39;
@@ -61,17 +87,14 @@ std::shared_ptr<SoundImage> make_image(std::vector<std::uint8_t> &file, std::uin
         const std::uint32_t flag = pieces == 1 ? bytes - 0x4F : (pieces - 1) * 39 * kSectorBytes + last_piece_bytes - 0xF;
         if (flag < file.size()) file[flag] |= 3;
     }
-    auto image = std::make_shared<SoundImage>();
-    image->data.assign(file.begin() + 0x40, file.begin() + bytes);
-    return image;
+    memory.write(address, file.data() + 0x40, bytes - 0x40);
 }
 
 }
 
 struct Driver::Sound {     // gSounds[i], 0x18 bytes
     std::int32_t group = 0;                // +0x00 (zero until first loaded: the IRX's bss)
-    std::shared_ptr<SoundImage> image;     // +0x04 the SPU2 address of its data
-    std::uint32_t lsn = 0, sectors = 0, bytes = 0;  // (not in the IRX) where `image` was read from, for save states
+    std::uint32_t address = 0;             // +0x04 the SPU2 address of its data, 0 = not loaded
     std::uint32_t duration = 0;            // +0x08 ms
     std::uint8_t dry = 0;                  // +0x0C 1 = not sent to the reverb
     std::int16_t vol_l = 0, vol_r = 0;     // +0x0E, +0x10 (set to 100, never used for loaded sounds)
@@ -87,12 +110,41 @@ struct Driver::Sound {     // gSounds[i], 0x18 bytes
 //  - looping: the last block is replaced by zeros and the flags of the one before it are cleared, then the file starts over
 //    (ReadNextIStreamBufferCD);
 //  - a short file is uploaded as it is, with its own flags.
+// A looping file of one channel is the exception: the driver's code for the end of such a file is faulty (it halves the bytes that are
+// left, which is right for a left/right pair only), so what is heard there is not the file from its start. LoopWindow is that code.
+struct LoopWindow {  // the fields of gStreams[i] it uses, and the driver's buffers
+    std::uint8_t sound[0x6000] = {};    // the slot's window of sound memory
+    std::uint8_t buffer[0x6000] = {};   // +0x95C gStreamingVagBuffer: what goes there next
+    std::uint8_t temp[0x10000] = {};    // gTempReadNextBuffer (one for all streams there; here from 0x1000 on)
+    std::uint8_t saved[0x800] = {};     // +0x140
+    std::int32_t first = 0, last = 0;   // +0x130, +0x134 the file's sectors
+    std::int32_t next = 0;              // +0x138
+    std::int32_t skip = 0;              // +0x13C bytes of the next sector that were used already
+    std::int32_t saved_bytes = 0;       // +0x940
+    std::int32_t bytes = 0;             // +0x944
+    std::uint8_t half = 0;              // +0x950
+    std::uint8_t wanted = 0;            // +0x951 the next half must be read
+    std::uint8_t state = 0;             // +0x955
+
+    bool preload(DiscReader &disc);     // PreLoadStreamCD
+    void transfer();                    // XferNextStreamBuffer
+    bool read_next(DiscReader &disc);   // ReadNextStreamBufferCD
+    void archive(Archive &a);
+};
+
 struct StreamSource : BlockSource {
     std::shared_ptr<StreamFile> file;
     std::uint32_t base = 0, stride = 16, count = 0;
     bool loop = false, small = false;
+    std::shared_ptr<LoopWindow> window;
+    std::shared_ptr<SoundMemory> memory;  // and the slot's window in it, for what a voice reads there when the stream is over
+    std::uint32_t address = 0, halves = 0;  // halves of the window filled so far
     std::uint8_t scratch[16] = {};
     const std::uint8_t *block(std::uint32_t index) override;
+    bool home(std::uint32_t index, SourcePtr &in, std::uint32_t &at) override;
+    std::uint32_t half_start(std::uint32_t half) const { return half * 0x300 - (half >= 2 && stride == 16 ? 4 : 0); }  // a one-channel file starts 0x40 bytes in
+    void fill(std::uint32_t half);
+    void fill_window(const LoopWindow &w) { memory->write(address, w.sound, sizeof w.sound); }
 };
 
 struct Driver::Stream {    // gStreams[i], 0x964 bytes
@@ -107,6 +159,7 @@ struct Driver::Stream {    // gStreams[i], 0x964 bytes
     std::uint8_t playing = 0;              // +0x029
     std::uint16_t pitch = 0x1000;          // +0x02C the file's own
     std::uint32_t lsn = 0xFFFFFFFFu;       // +0x130
+    std::uint32_t last = 0xFFFFFFFFu;      // +0x134
     std::uint32_t bytes = 0;               // +0x944
     std::uint32_t duration = 0;            // +0x94C ms
     std::uint8_t loop = 0;                 // +0x952
@@ -138,8 +191,168 @@ struct Driver::Voice {     // gVoices[core][voice], 0x38 bytes
     Stream *stream = nullptr;                      // +0x34
 };
 
+bool LoopWindow::preload(DiscReader &disc) {
+    std::uint8_t *const b = buffer;
+    if (!disc.read(static_cast<std::uint32_t>(first), 12, b)) return false;
+    b[0x41] |= 6;
+    b[0x5FF1] |= 3;
+    std::memcpy(sound, b + 0x40, 0x5FC0);
+    if (!disc.read(static_cast<std::uint32_t>(first + 12), 12, b)) return false;
+    next = first + 24;
+    std::int32_t end = 0x6000;
+    if (last < next) {
+        end = std::min(bytes - 0x6000, 0x6000);
+        state = end < 0x3000 ? 2 : 3;
+    }
+    b[1] |= 6;
+    if (state == 0) b[end - 0xF] |= 3;
+    else if (end >= 0x20) {
+        b[end - 0x1F] = 1;
+        b[end - 0xF] = 7;
+    }
+    return true;
+}
+
+void LoopWindow::transfer() {
+    const std::uint32_t at = half ? 0x3000 : 0;
+    std::memcpy(sound + at, buffer + at, 0x3000);
+    if (state == 0) wanted = 1;
+    if (state > 1) {
+        --state;
+        half = half ? 0 : 1;
+    }
+}
+
+bool LoopWindow::read_next(DiscReader &disc) {
+    std::uint8_t nothing = 0;
+    const auto t = [&](std::int32_t at) -> std::uint8_t & { return at >= -0x1000 && at < 0xF000 ? temp[0x1000 + at] : nothing = 0; };
+    const auto read = [&](std::int32_t sectors, std::int32_t at) {
+        return sectors > 0 && at >= -0x1000 && at + sectors * 0x800 <= 0xF000 && disc.read(static_cast<std::uint32_t>(next), static_cast<std::uint32_t>(sectors), temp + 0x1000 + at);
+    };
+    const auto halved = [](std::int32_t v) { return (v < 0 ? v + 1 : v) >> 1; };
+    const std::int32_t rest = bytes & 0x7FF;  // bytes of the file in its last sector
+    const bool second = half != 0;
+    std::int32_t to = second ? 0x3000 : 0, size = 0x3000, left = 0;
+    bool exact = false, kept = false;
+    half = second ? 0 : 1;
+    if (saved_bytes < 1) {
+        if (!read(skip < 1 ? 6 : 7, 0)) return false;
+        next += 6;
+    } else {
+        for (std::int32_t i = 0; i < saved_bytes && i < 0x800; ++i) t(i) = saved[i];
+        next = last + 1;
+    }
+    // the rest of this half comes from the file's start again, behind its first 0x40 bytes
+    const auto start_over = [&](std::int32_t missing, std::int32_t read_to, std::int32_t shift_at) {
+        std::int32_t sectors = missing >> 11;
+        left = missing & 0x7FF;
+        if (left > 0) ++sectors;
+        if (sectors <= 0) return true;
+        if (!read(sectors, read_to)) return false;
+        next += sectors;
+        for (std::int32_t i = 0; i < missing; ++i) t(shift_at + i) = t(shift_at + i + 0x40);
+        if (left > 0) --next;
+        if (left > 0x40) left -= 0x40;
+        else if (left < 0x40) {
+            left = 0x800 - (0x40 - left);
+            --next;
+        } else {
+            left = 0;
+            exact = true;
+        }
+        return true;
+    };
+    if (last < next) {
+        size = saved_bytes;
+        if (size < 1) {
+            size = bytes - (skip + (next - 6 - first) * 0x800);
+            next = first;
+            if (size < 1 && skip < 1) {
+                if (!read(12, 0)) return false;
+                next += 12;
+                size = halved(bytes);
+                skip = 0;
+                if (second) {
+                    std::memset(buffer + 0x2FF0, 0, 0x10);
+                    buffer[0x2FE1] = 0;
+                } else {
+                    std::memset(buffer + 0x5FF0, 0, 0x10);
+                    buffer[0x5FE1] = 0;
+                }
+            } else {
+                const std::int32_t from = std::max(skip, 0);
+                for (std::int32_t i = 0; i < 0x10; ++i) t(size + from - 0x10 + i) = 0;
+                t(size + from - 0x1F) = 0;
+                const std::int32_t missing = 0x3000 - size;
+                if (missing > 0) {
+                    if (!start_over(missing, size + from, size + from)) return false;
+                    size += missing;
+                }
+            }
+        } else saved_bytes = 0;
+    } else if (next >= last) {
+        size = halved(bytes - (skip + (next - 6 - first) * 0x800));
+        if (skip > 0) {
+            if (rest - 0x40 < 0x800 - skip) {
+                next = first;
+                size = rest + 0x27C0;
+            } else {
+                const std::int32_t more = rest - 0x40 - (0x800 - skip);
+                size = 0x3000;
+                for (std::int32_t i = 0; i < more; ++i) saved[i] = t(skip + i + 0x3000);
+                for (std::int32_t i = 0; i < 0x10; ++i)
+                    if (more - 0x20 + i >= 0) saved[more - 0x20 + i] = 0;
+                if (more >= 0x1F) saved[more - 0x1F] = 0;
+                saved_bytes = more;
+                kept = true;
+                next = first;
+            }
+        }
+        if (!kept) {
+            const std::int32_t from = skip < 1 ? 0 : rest - 0x40;
+            for (std::int32_t i = 0; i < 0x10; ++i) t(size + from - 0x10 + i) = 0;
+            t(size + from - 0x1F) = 0;
+            const std::int32_t missing = 0x3000 - size;
+            if (missing > 0) {
+                if (!start_over(missing, size + from, size + std::max(skip, 0))) return false;
+                size = 0x3000;
+            }
+        }
+    }
+    for (std::int32_t i = 0; i < size && to + i < 0x6000; ++i) buffer[to + i] = t(skip + i);
+    if (left > 0) skip = left;
+    if (exact) skip = 0;
+    const auto flag = [&](std::int32_t at) -> std::uint8_t & { return at >= 0 && at < 0x6000 ? buffer[at] : nothing = 0; };
+    if (second) {
+        if (state == 0) flag(to + size - 0xF) |= 3;
+        else flag(to + size - 0xF) = 3;
+    } else {
+        flag(to + 1) |= 6;
+        if (state != 0) flag(size < 0x20 ? 0x5FF1 : to + size - 0xF) = 3;
+    }
+    return true;
+}
+
+void LoopWindow::archive(Archive &a) {
+    a.pod(sound);
+    a.pod(buffer);
+    a.pod(temp);
+    a.pod(saved);
+    a.pod(first);
+    a.pod(last);
+    a.pod(next);
+    a.pod(skip);
+    a.pod(saved_bytes);
+    a.pod(bytes);
+    a.pod(half);
+    a.pod(wanted);
+    a.pod(state);
+    if (a.loading() && (saved_bytes < 0 || saved_bytes > 0x800)) saved_bytes = 0;
+}
+
 const std::uint8_t *StreamSource::block(std::uint32_t index) {
     if (!count) return nullptr;
+    const bool at_window = index == 0 || (index >= half_start(2) && (index - half_start(2)) % 0x600 == 0);
     if (loop) index %= count;
     else if (index >= count) return nullptr;
     if (loop && index == count - 1) {
@@ -153,10 +366,36 @@ const std::uint8_t *StreamSource::block(std::uint32_t index) {
         if (index + 1 == count) scratch[1] |= kFlagEnd;
     } else if (index + 2 == count) scratch[1] = kFlagEnd;
     else if (index + 1 == count) scratch[1] = 7;
+    if (!small && at_window) scratch[1] |= kFlagLoopStart;
     return scratch;
 }
 
+bool StreamSource::home(std::uint32_t index, SourcePtr &in, std::uint32_t &at) {
+    if (!small && index >= half_start(2)) index = (index - half_start(2)) % 0x600;
+    in = memory;
+    at = address / 16 + index;
+    return true;
+}
+
+// The upload of one half of the window (XferNextStreamBuffer; the first two are PreLoadStreamCD's). The first four halves were read by the preload,
+// whole sectors, so behind a file that ends in them come the bytes that follow it on the disc. (A voice whose sound is over runs on through the
+// window, and those bytes have no flag that would send it back: it goes on into the next slot, and its loop address with it.)
+void StreamSource::fill(std::uint32_t half) {
+    std::uint8_t bytes[0x3000];
+    std::uint32_t n = 0;
+    for (const std::uint32_t from = half_start(half), end = half_start(half + 1); from + n < end; ++n) {
+        const std::uint8_t *b = block(from + n);
+        if (!b && half < 4 && (stride == 32 || !small) && (n || half < 2)) b = file->at(base + (from + n) * stride);
+        if (!b) break;
+        std::memcpy(bytes + n * 16, b, 16);
+    }
+    if (!small && (half & 1u) && half_start(half) + n == half_start(half + 1) && half_start(half + 1) <= count && !(bytes[n * 16 - 15] & kFlagEnd)) bytes[n * 16 - 15] |= 3;
+    memory->write(address + (half & 1u) * 0x3000, bytes, n * 16);
+}
+
 namespace {
+
+std::uint32_t slot_address(std::uint32_t slot) { return slot * 0x6000u + 0x15020u; }  // gStreams[i] +4
 
 struct Handle {
     unsigned core, number;
@@ -177,8 +416,9 @@ void say(Host &host, const char *format, ...) {
 }
 
 Driver::Driver(DiscReader &disc, Host &host)
-    : disc_(disc), host_(host), sounds_(new Sound[kSounds]), voices_(new Voice[Mixer::kCores * Mixer::kVoices]) {
+    : disc_(disc), host_(host), memory_(std::make_shared<SoundMemory>()), sounds_(new Sound[kSounds]), voices_(new Voice[Mixer::kCores * Mixer::kVoices]) {
     std::fill(std::begin(group_volume_), std::end(group_volume_), 0);
+    mixer_.set_memory(memory_);
 }
 
 Driver::~Driver() = default;
@@ -380,6 +620,7 @@ std::uint32_t Driver::normal(std::uint32_t fn, const std::uint32_t *w) {
 // one command of a batch (the switch of ProcessBatch)
 void Driver::batched(std::uint32_t cmd, const std::uint32_t *w) {
     if (cmd < 40) ++stats.commands[cmd];
+    cost_us_ += cmd == kPlaySound ? timing.play : timing.settings;
     std::uint32_t copy[66];
     switch (cmd) {
     case kSetMasterReverb: SetMasterReverb(w); break;
@@ -442,6 +683,7 @@ std::uint32_t Driver::Init(const std::uint32_t *w) {
     // both cores: effect (reverb) enabled in mode 7 "echo" with delay 0x30 and feedback 0x18, effect volume 0, every voice to the
     // dry and the wet mix, master volume 0x3FFF
     for (int core = 0; core < 2; ++core) {
+        mixer_.set_echo(core, 0x30, 0x18);
         mixer_.set_effect_volume(core, 0);
         mixer_.set_wet(core, 0xFFFFFF);
         mixer_.set_dry(core, 0xFFFFFF);
@@ -464,7 +706,8 @@ void Driver::SetMasterReverb(const std::uint32_t *w) {
     else reverb_ = static_cast<std::int16_t>(reverb_ * static_cast<std::int16_t>(w[1]));
     if (reverb_ > 0x3FFF) reverb_ = 0x3FFF;
     if (reverb_ < 0) reverb_ = 0;
-    // (with w2 or w3 given the IRX sets the echo's delay and feedback again and clears its memory: the Effect's business)
+    if (w[2] != 0xFFFFFFFFu || w[3] != 0xFFFFFFFFu)  // the echo is set again, its memory cleared (console: that takes about 60 ms, here none)
+        for (int core = 0; core < 2; ++core) mixer_.set_echo(core, w[2], w[3]);
     mixer_.set_effect_volume(0, reverb_);
     mixer_.set_effect_volume(1, reverb_);
 }
@@ -513,15 +756,13 @@ std::int32_t Driver::LoadCDFile(unsigned id, std::uint32_t lsn, std::uint32_t se
     s.group = group;
     s.dry = 1;
     s.vol_l = s.vol_r = 100;
+    s.address = next_vag_address_;
     next_vag_address_ += bytes - 0x40u;
     const std::uint32_t rate = be32(file.data() + 0x10), size = be32(file.data() + 0x0C);
     s.duration = rate / 28 ? static_cast<std::uint32_t>(size * 1000u) / (rate / 28 << 4) : 0;
     s.pitch = static_cast<std::uint16_t>((rate << 12) / 48000);
     if (loop) s.loop = 'L';
-    s.image = make_image(file, sectors, bytes, loop != 0);
-    s.lsn = lsn;
-    s.sectors = sectors;
-    s.bytes = bytes;
+    upload(*memory_, s.address, file, sectors, bytes, loop != 0);
     ++stats.sounds_loaded;
     stats.bytes_loaded += bytes;
     return 0;
@@ -551,6 +792,7 @@ void Driver::LoadStreamCD(const std::uint32_t *w) {
     if (!stereo) {
         init_stream(s, left, false);
         s.lsn = w[2];
+        s.last = w[4];
         s.bytes = w[8];
         s.free = 0;
         s.side = 0;
@@ -599,7 +841,7 @@ void Driver::init_sound_for_playing(Voice &v, Sound &s, unsigned core, unsigned 
     v.pitch = static_cast<std::uint16_t>(pitch);
     write_volumes(core, number, v);
     write_pitch(core, number, v.pitch);
-    mixer_.set_start(core, number, s.image);
+    mixer_.set_start(core, number, memory_, s.address / 16);
     const bool group_reverb = s.group >= 0 && s.group < static_cast<int>(kGroups) && group_reverb_[s.group] == 1;
     set_reverb_bit(core, number, !(s.dry == 1 && !group_reverb));
 }
@@ -621,7 +863,8 @@ void Driver::init_stream_for_playing(Stream &s, unsigned core, unsigned number) 
     mixer_.set_volume(core, number, 0, static_cast<std::uint16_t>(l));
     mixer_.set_volume(core, number, 1, static_cast<std::uint16_t>(r));
     write_pitch(core, number, v.pitch);
-    mixer_.set_start(core, number, s.source);
+    if (s.source && s.source->window) mixer_.set_start(core, number, memory_, s.source->address / 16);
+    else mixer_.set_start(core, number, s.source);
 }
 
 // PrivateStopVoice: pitch 0, key off, and the voice (and its stereo partner) is free again
@@ -643,6 +886,7 @@ void Driver::private_stop_voice(std::int32_t handle) {
     Voice *v = voice(h.core, h.number);
     if (!v) return;
     ++stats.voices_ended;
+    cost_us_ += timing.stop;
     if (on_voice_stop) on_voice_stop(handle);
     if (v->partner < 0) {
         v->playing = 0;
@@ -1136,6 +1380,8 @@ bool Driver::preload(Stream &s) {
     auto source = std::make_shared<StreamSource>();
     source->file = file;
     source->loop = s.loop != 0;
+    source->memory = memory_;
+    source->address = slot_address(s.slot);
     if (r) {
         const std::uint32_t per_channel = s.bytes / 2;
         source->base = 0x800;
@@ -1145,6 +1391,8 @@ bool Driver::preload(Stream &s) {
         auto right = std::make_shared<StreamSource>(*source);
         right->file = std::make_shared<StreamFile>(disc_, s.lsn);  // its own read-ahead, so the two voices do not fight over one
         right->base = 0x810;
+        right->address = slot_address(r->slot);
+        for (right->halves = 0; right->halves < 2; ++right->halves) right->fill(right->halves);
         r->duration = s.duration;
         r->pitch = r->play_pitch = s.pitch;
         r->source = std::move(right);
@@ -1153,7 +1401,17 @@ bool Driver::preload(Stream &s) {
         source->stride = 16;
         source->count = s.bytes > 0x40 ? (s.bytes - 0x40) / 16 : 0;
         source->small = static_cast<std::int32_t>(s.bytes) < 0x6000;
+        if (s.loop && static_cast<std::int32_t>(s.bytes) > 0x6000) {
+            source->window = std::make_shared<LoopWindow>();
+            source->window->first = static_cast<std::int32_t>(s.lsn);
+            source->window->last = static_cast<std::int32_t>(s.last);
+            source->window->bytes = static_cast<std::int32_t>(s.bytes);
+            if (!source->window->preload(disc_)) source->window = nullptr;
+            else source->fill_window(*source->window);
+        }
     }
+    if (!source->window)
+        for (; source->halves < 2; ++source->halves) source->fill(source->halves);
     s.source = std::move(source);
     return true;
 }
@@ -1198,7 +1456,6 @@ void Driver::service_streams() {
         resume = true;
     }
     if (!resume) {
-        const std::int16_t clock = static_cast<std::int16_t>(now_us_);
         for (unsigned core = 0; core < 2; ++core)
             for (unsigned n = 0; n < 24; ++n) {
                 Voice &v = *voice(core, n);
@@ -1208,7 +1465,9 @@ void Driver::service_streams() {
                     private_stop_voice(static_cast<std::int32_t>(n << 1 | core));
                     continue;
                 }
-                if (v.tgt_l != v.cur_l || v.tgt_r != v.cur_r) {
+                if ((v.tgt_l != v.cur_l || v.tgt_r != v.cur_r) && (!recorded_clocks_ || !stream_clocks_.empty())) {
+                    std::int16_t clock = static_cast<std::int16_t>(now_us_);  // each voice reads the clock for itself
+                    if (recorded_clocks_) clock = static_cast<std::int16_t>(stream_clocks_.back()), stream_clocks_.pop_back();
                     std::int16_t elapsed = 0;
                     if (v.last_us != 0) elapsed = static_cast<std::int16_t>(clock - v.last_us);
                     v.last_us = clock;
@@ -1238,7 +1497,24 @@ void Driver::service_streams() {
                         }
                     }
                 }
-                // (here the IRX moves the next half of the slot's window into sound memory; the StreamSource reads the disc itself)
+                // the next half of the slot's window goes into sound memory once the voice plays the other one (a StreamSource without a
+                // window reads the disc itself and only keeps the memory as it was)
+                if (StreamSource *w = s.source.get(); w && !w->window && !w->small && mixer_.next_block(core, n) > w->half_start(w->halves - 1) && mixer_.next_block(core, n) < w->half_start(w->halves)) {
+                    w->fill(w->halves++);
+                    if (s.side != 'R') filled_streams_ |= s.side == 'L' ? 2 : 1;
+                }
+                if (LoopWindow *w = s.source ? s.source->window.get() : nullptr; w && w->state != 1 && !w->wanted) {
+                    const std::uint32_t at = mixer_.next_block(core, n) * 16 - s.source->address;
+                    if (w->half ? at < 0x3000 : at > 0x3000) {
+                        w->transfer();
+                        s.source->fill_window(*w);
+                        filled_streams_ |= 1;
+                    }
+                    if (w->wanted) {
+                        w->wanted = 0;
+                        if (!w->read_next(disc_)) s.stop_requested = 1;
+                    }
+                }
                 // the end of a stream that does not loop: its last block has stopped the voice
                 if (s.loop == 0 && mixer_.envelope(core, n) == 0 && (mixer_.ended(core) >> n & 1u)) {
                     end_stream_voice(v, core, n);
@@ -1258,7 +1534,7 @@ void Driver::service_streams() {
     for (Stream &s : streams_) {
         if (s.preload_requested != 1 || s.stop_requested != 0 || s.side == 'R') continue;
         if (!preload(s)) continue;
-        const std::uint32_t wait = recorded_starts_ ? 0 : s.side == 'L' ? timing.preload_stereo_us : s.source->small ? timing.preload_short_us : timing.preload_mono_us;
+        const std::uint32_t wait = recorded_starts_ ? 0 : s.side == 'L' ? timing.preload_stereo : s.source->small ? timing.preload_short + timing.preload_short_sector * ((s.bytes + kSectorBytes - 1) / kSectorBytes) : timing.preload_mono;
         if (wait == 0) {
             s.preload_requested = 0;
             if (s.side == 'L' && s.partner >= 0) streams_[s.partner].preload_requested = 0;
@@ -1266,6 +1542,8 @@ void Driver::service_streams() {
         }
         preloading_ = s.slot;
         stream_thread_free_at_us_ = now_us_ + wait;
+        if (s.side == 'L')
+            for (const auto &w : timing.preload_wait) hold_main(now_us_ + w[0], now_us_ + w[1]);
         return;
     }
     if (recorded_starts_) return;
@@ -1358,8 +1636,14 @@ void Driver::service_voices(std::int16_t elapsed) {
         }
 }
 
-void Driver::service() {
-    now_us_ = frames_ * 1000000ull / 48000ull;
+void Driver::service_streams_at(std::vector<std::uint64_t> clocks) {
+    stream_clocks_ = std::move(clocks);
+    std::reverse(stream_clocks_.begin(), stream_clocks_.end());
+    service_streams();
+    stream_clocks_.clear();
+}
+void Driver::service(std::uint64_t at_us) {
+    now_us_ = at_us;
     const std::int16_t elapsed = static_cast<std::int16_t>(static_cast<std::int16_t>(now_us_) - static_cast<std::int16_t>(previous_us_));
     service_voices(elapsed);
     previous_us_ = now_us_;
@@ -1367,21 +1651,100 @@ void Driver::service() {
     ++stats.passes;
 }
 
+// The main thread cannot run between these two times: the stream thread, which has the higher priority, copies.
+void Driver::hold_main(std::uint64_t from_us, std::uint64_t to_us) {
+    auto *slot = &held_[0];
+    for (auto &h : held_)
+        if (h[1] < (*slot)[1]) slot = &h;
+    (*slot)[0] = from_us;
+    (*slot)[1] = to_us;
+}
+
+// The normal calls that wait; `at_us` moves on by what they take.
+void Driver::take_calls(std::uint64_t &at_us) {
+    while (!calls_.empty()) {
+        const Call call = calls_.front();
+        calls_.pop_front();
+        std::uint32_t reply[8] = {normal(call.function, call.words)}, answer = timing.answer;
+        const bool there = (call.words[1] & 0xFF) == 1;  // the sound is loaded already
+        if (call.function == kLoadSoundCD && !there) at_us += timing.load + timing.load_sector * std::min<std::uint32_t>(call.words[6], 0x4000);
+        if (call.function == kInit) at_us += timing.init;
+        if (call.function == kShowMemoryUsed) answer = timing.show_memory;
+        host_.answered(call.ret, call.ret_size, reply, at_us + answer);
+    }
+}
+
+void Driver::main_pass(std::uint64_t at_us) {
+    cost_us_ = 0;
+    last_main_us_ = at_us;
+    take_calls(at_us);
+    now_us_ = at_us;
+    const std::int16_t elapsed = static_cast<std::int16_t>(static_cast<std::int16_t>(now_us_) - static_cast<std::int16_t>(previous_us_));
+    service_voices(elapsed);
+    previous_us_ = now_us_;
+    ++stats.passes;
+    bool playing = false;
+    for (int i = 0; i < Mixer::kCores * Mixer::kVoices; ++i) playing |= voices_[i].playing == 1;
+    main_next_us_ = at_us + (playing ? timing.pass : timing.pass_idle) + cost_us_;
+}
+
+void Driver::submit(std::uint32_t server, std::uint32_t function, const void *send, std::size_t send_size, std::uint32_t ret, std::uint32_t ret_size, std::uint64_t at_us) {
+    const bool taken = last_main_us_ && last_main_us_ >= at_us;  // the pass that would have taken it has run (run() is up to 32 frames ahead): it goes in there
+    if (server == kServerNormal) {
+        Call call;
+        call.function = function;
+        call.ret = ret;
+        call.ret_size = ret_size;
+        std::memcpy(call.words, send, std::min<std::size_t>(send_size, 300));
+        calls_.push_back(call);
+        if (!taken) return;
+        std::uint64_t done = last_main_us_;
+        take_calls(done);
+        main_next_us_ += done - last_main_us_;
+        return;
+    }
+    rpc(server, function, send, send_size, nullptr);
+    auto &queue = batches_[server == kServerBatch1 ? 0 : 1];
+    if (!taken || queue.size() != 1) return;
+    cost_us_ = 0;
+    process_batch(queue.front());
+    queue.pop_front();
+    main_next_us_ += cost_us_;
+}
+
 void Driver::run(std::size_t frames, AudioSink &sink) {
     std::int16_t buffer[512 * 2];
     while (frames) {
-        if (!manual_service_ && frames_ >= next_service_frame_) {
-            service();
-            service_us_due_ += timing.service_us;
-            next_service_frame_ = service_us_due_ * 48000ull / 1000000ull;
-            if (next_service_frame_ <= frames_) next_service_frame_ = frames_ + 1;
-        }
         std::size_t n = std::min<std::size_t>(frames, 512);
-        if (!manual_service_) n = std::min<std::size_t>(n, next_service_frame_ - frames_);
+        if (!manual_service_) n = std::min<std::size_t>(n, 32 - frames_ % 32);
         mixer_.render(buffer, n);
         sink.push(buffer, n);
         frames_ += n;
         frames -= n;
+        if (manual_service_ || frames_ % 32) continue;
+        for (const std::uint64_t end = now_us();;) {  // the passes during these 32 frames
+            for (const auto &h : held_)
+                if (main_next_us_ >= h[0] && main_next_us_ < h[1]) main_next_us_ = h[1];
+            if (std::min(main_next_us_, stream_next_us_) >= end) break;
+            if (main_next_us_ <= stream_next_us_) {
+                main_pass(main_next_us_);
+                continue;
+            }
+            const std::uint64_t at = now_us_ = stream_next_us_;
+            cost_us_ = 0;
+            filled_streams_ = 0;
+            service_streams();
+            std::uint64_t next = at + timing.stream_pass + cost_us_;
+            if (filled_streams_ & 1u) {
+                hold_main(next - timing.stream_pass + timing.mono_from, next - timing.stream_pass + timing.mono_to);
+                next += timing.mono_to;
+            }
+            if (filled_streams_ & 2u) {
+                hold_main(next - timing.stream_pass + timing.stereo_from, next - timing.stream_pass + timing.stereo_to);
+                next += timing.stereo_to;
+            }
+            stream_next_us_ = std::max(next, std::min(stream_thread_free_at_us_, next + 1000000));
+        }
     }
     now_us_ = frames_ * 1000000ull / 48000ull;
 }
@@ -1393,13 +1756,15 @@ void Driver::run(std::size_t frames, AudioSink &sink) {
 namespace sd2snd {
 
 namespace {
-constexpr std::uint32_t kStateMagic = 0x53324453u, kStateVersion = 1;  // "SD2S"
-// names of what a mixer voice reads from (Mixer::Names): 0 nothing, 1 + i the sound i, 0x1000 + i the stream slot i
-constexpr std::uint32_t kNameSound = 1, kNameStream = 0x1000;
+constexpr std::uint32_t kStateMagic = 0x53324453u, kStateVersion = 3;  // "SD2S"; 1: without the echo and the looping streams' windows; 2: without sound memory
+// names of what a mixer voice reads from (Mixer::Names): 0 nothing, 0x800 sound memory, 0x1000 + i the stream slot i; 1 + i the sound i
+// (before version 3)
+constexpr std::uint32_t kNameSound = 1, kNameMemory = 0x800, kNameStream = 0x1000;
 }
 
 // as the constructor leaves it
 void Driver::clear() {
+    *memory_ = SoundMemory{};
     mixer_.reset();
     for (unsigned i = 0; i < kSounds; ++i) sounds_[i] = Sound{};
     streams_.clear();
@@ -1416,7 +1781,9 @@ void Driver::clear() {
     batches_[1].clear();
     movie_buffer_ = movie_position_ = movie_stop_address_ = 0;
     movie_started_ = movie_paused_ = false;
-    frames_ = next_service_frame_ = service_us_due_ = now_us_ = previous_us_ = stream_thread_free_at_us_ = 0;
+    frames_ = now_us_ = previous_us_ = main_next_us_ = stream_next_us_ = last_main_us_ = stream_thread_free_at_us_ = 0;
+    std::memset(held_, 0, sizeof held_);
+    calls_.clear();
     preloading_ = -1;
 }
 
@@ -1424,21 +1791,25 @@ bool Driver::state(Archive &a) {
     std::uint32_t magic = kStateMagic, version = kStateVersion;
     a.pod(magic);
     a.pod(version);
-    if (a.loading() && (!a.ok() || magic != kStateMagic || version != kStateVersion)) {
+    if (a.loading() && (!a.ok() || magic != kStateMagic || version < 1 || version > kStateVersion)) {
         clear();
         return false;
     }
-    // the sounds: an entry's fields, and for a loaded one where its data came from
+    a.version = version;
+    // the sounds: an entry's fields, then sound memory
+    std::uint32_t old_address = 0x39020;  // (before version 3: any place will do, they are laid one behind the other)
     for (unsigned i = 0; i < kSounds; ++i) {
         Sound &s = sounds_[i];
-        std::uint8_t loaded = s.image != nullptr;
-        std::uint32_t lsn = s.lsn, sectors = s.sectors, bytes = s.bytes;
-        const std::uint8_t had_loop = s.loop;
+        std::uint8_t loaded = s.address != 0;
+        std::uint32_t lsn = 0, sectors = 0, bytes = 0;  // before version 3: where the sound was read from, not its address
         a.pod(s.group);
         a.pod(loaded);
-        a.pod(lsn);
-        a.pod(sectors);
-        a.pod(bytes);
+        if (a.version >= 3) a.pod(s.address);
+        else {
+            a.pod(lsn);
+            a.pod(sectors);
+            a.pod(bytes);
+        }
         a.pod(s.duration);
         a.pod(s.dry);
         a.pod(s.vol_l);
@@ -1447,23 +1818,36 @@ bool Driver::state(Archive &a) {
         a.pod(s.stereo);
         a.pod(s.loop);
         if (a.saving()) continue;
-        if (!loaded) {
-            s.image = nullptr;
-            s.lsn = s.sectors = s.bytes = 0;
+        if (a.version >= 3) {
+            s.address %= kSoundMemoryBytes;
             continue;
         }
-        if (s.image && s.lsn == lsn && s.sectors == sectors && s.bytes == bytes && had_loop == s.loop) continue;  // the engine holds exactly this already
-        s.image = nullptr;
-        s.lsn = lsn;
-        s.sectors = sectors;
-        s.bytes = bytes;
+        s.address = 0;
+        if (!loaded) continue;
         if (sectors == 0 || sectors > 0x4000 || bytes < 0x50 || bytes > sectors * kSectorBytes) continue;
         std::vector<std::uint8_t> file(static_cast<std::size_t>(sectors) * kSectorBytes);
         if (!disc_.read(lsn, sectors, file.data())) {
             say(host_, "state: sound %u could not be read again (sector %u)", i, lsn);
             continue;
         }
-        s.image = make_image(file, sectors, bytes, s.loop != 0);
+        s.address = old_address;
+        old_address += bytes - 0x40u;
+        upload(*memory_, s.address, file, sectors, bytes, s.loop != 0);
+    }
+    if (a.version >= 3) {
+        std::uint32_t used = memory_->used;
+        a.pod(used);
+        if (used > kSoundMemoryBytes) {
+            clear();
+            return false;
+        }
+        memory_->used = used;
+        if (a.memory && a.saving()) *a.memory = memory_->data;
+        else if (a.memory && *a.memory) memory_->data = *a.memory;
+        else {
+            if (a.loading()) memory_->own();
+            a.raw(memory_->data->data(), used);
+        }
     }
     // the stream slots
     std::uint32_t slots = static_cast<std::uint32_t>(streams_.size());
@@ -1504,15 +1888,36 @@ bool Driver::state(Archive &a) {
         a.pod(count);
         a.pod(loop);
         a.pod(small);
+        std::uint8_t windowed = a.saving() && has && s.source->window;
+        if (a.version >= 2) {
+            a.pod(s.last);
+            a.pod(windowed);
+        }
+        std::shared_ptr<LoopWindow> window;
+        if (windowed) {
+            if (a.loading()) window = std::make_shared<LoopWindow>();
+            (window ? *window : *s.source->window).archive(a);
+        }
+        std::uint32_t halves = a.saving() && has ? s.source->halves : 0;
+        if (a.version >= 3) a.pod(halves);
+        else halves = 2;  // the window is caught up with at the stream's next one
         if (a.saving()) continue;
         if (!has) {
             s.source = nullptr;
             continue;
         }
         const StreamSource *now = s.source.get();
-        if (now && now->file->lsn == lsn && now->base == base && now->stride == stride && now->count == count && now->loop == (loop != 0) && now->small == (small != 0))
+        if (now && now->file->lsn == lsn && now->base == base && now->stride == stride && now->count == count && now->loop == (loop != 0) && now->small == (small != 0)) {
+            s.source->window = std::move(window);
+            s.source->halves = halves;
             continue;  // the same file through the same window: keep it, with what it has read ahead
+        }
         auto source = std::make_shared<StreamSource>();
+        source->window = std::move(window);
+        source->memory = memory_;
+        source->address = slot_address(s.slot);
+        source->halves = halves;
+        if (a.version < 3 && source->window) source->fill_window(*source->window);
         source->file = std::make_shared<StreamFile>(disc_, lsn);
         source->base = base;
         source->stride = stride ? stride : 16;
@@ -1576,8 +1981,24 @@ bool Driver::state(Archive &a) {
     a.pod(movie_started_);
     a.pod(movie_paused_);
     a.pod(frames_);
-    a.pod(next_service_frame_);
-    a.pod(service_us_due_);
+    if (a.version >= 3) {
+        a.pod(stream_next_us_);
+        a.pod(main_next_us_);
+        a.pod(last_main_us_);
+        a.pod(held_);
+        std::uint32_t waiting = static_cast<std::uint32_t>(calls_.size());
+        a.pod(waiting);
+        if (a.loading()) calls_.assign(std::min<std::uint32_t>(waiting, 64), Call{});
+        for (Call &call : calls_) a.pod(call);
+    } else {
+        std::uint64_t frame = 0;
+        a.pod(frame);
+        a.pod(main_next_us_);
+        stream_next_us_ = main_next_us_;
+        last_main_us_ = 0;
+        std::memset(held_, 0, sizeof held_);
+        calls_.clear();
+    }
     a.pod(now_us_);
     a.pod(previous_us_);
     a.pod(stream_thread_free_at_us_);
@@ -1589,15 +2010,22 @@ bool Driver::state(Archive &a) {
     // the mixer, whose voices read from the sounds and the stream slots above
     Mixer::Names names;
     names.name_of = [this](const SourcePtr &source) -> std::uint32_t {
-        for (unsigned i = 0; i < kSounds; ++i)
-            if (sounds_[i].image == source) return kNameSound + i;
+        if (source == memory_) return kNameMemory;
         for (std::size_t i = 0; i < streams_.size(); ++i)
             if (streams_[i].source == source) return kNameStream + static_cast<std::uint32_t>(i);
         return 0;  // a sound or stream that was replaced while the voice still held it: the voice reads nothing after a load
     };
-    names.source_of = [this](std::uint32_t name) -> SourcePtr {
-        if (name >= kNameStream) return name - kNameStream < streams_.size() ? streams_[name - kNameStream].source : nullptr;
-        return name - kNameSound < kSounds ? sounds_[name - kNameSound].image : nullptr;
+    names.source_of = [this](std::uint32_t name, std::uint32_t &index) -> SourcePtr {
+        if (name == kNameMemory) return memory_;
+        if (name >= kNameStream) {
+            const SourcePtr source = name - kNameStream < streams_.size() ? streams_[name - kNameStream].source : nullptr;
+            if (!source || !streams_[name - kNameStream].source->window) return source;
+            index += slot_address(name - kNameStream) / 16;  // before version 3 a stream's window was a source of its own
+            return memory_;
+        }
+        if (name - kNameSound >= kSounds || !sounds_[name - kNameSound].address) return nullptr;
+        index += sounds_[name - kNameSound].address / 16;  // before version 3 the index counted from the sound's start
+        return memory_;
     };
     mixer_.state(a, names, movie_pull());
     std::uint32_t end = kStateMagic;

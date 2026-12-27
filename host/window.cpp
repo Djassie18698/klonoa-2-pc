@@ -913,6 +913,9 @@ void read_keyboard(std::uint16_t &pressed, std::uint8_t &lx, std::uint8_t &ly, s
         case keymap::kMouseX2: return (mouse & SDL_BUTTON_X2MASK) != 0;
         case keymap::kWheelUp: return static_cast<Sint32>(g_wheel_up_until - now) > 0;
         case keymap::kWheelDown: return static_cast<Sint32>(g_wheel_down_until - now) > 0;
+        case SDL_SCANCODE_RETURN: case SDL_SCANCODE_KP_ENTER:
+            if (keys[SDL_SCANCODE_LALT] || keys[SDL_SCANCODE_RALT]) return false;  // Alt+Enter: the full screen
+            [[fallthrough]];
         default: return input > 0 && input < SDL_NUM_SCANCODES && keys[input] != 0;
         }
     };
@@ -1971,6 +1974,10 @@ void poll() {
             if (e.adevice.iscapture) ps2host::mic_device_event(e.type == SDL_AUDIODEVICEADDED, e.adevice.which);
             sound_device_event(e.adevice);
             continue;
+        }
+        if (e.type == SDL_KEYDOWN && (e.key.keysym.scancode == SDL_SCANCODE_RETURN || e.key.keysym.scancode == SDL_SCANCODE_KP_ENTER) && (e.key.keysym.mod & KMOD_ALT)) {
+            if (!e.key.repeat) toggle_fullscreen();  // Alt+Enter, as Windows games have it
+            continue;                                // neither the menu nor the game sees this Enter
         }
         if (menu_event(e)) continue;
         if (e.type == SDL_KEYDOWN && e.key.keysym.scancode == SDL_SCANCODE_F11 && !e.key.repeat) toggle_fullscreen();

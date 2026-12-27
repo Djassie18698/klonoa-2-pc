@@ -56,5 +56,7 @@ std::uint32_t modules_asked();
 std::uint32_t modules_stood_in();
 std::optional<std::uint32_t> held_method(std::uint32_t id);
 void complete_call(std::uint32_t id);
+// The same at a later time. It is a job of the scheduler, so a save state holds it.
+void complete_call_at(std::uint64_t time, std::uint32_t id);
 
 }

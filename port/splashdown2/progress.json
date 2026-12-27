@@ -29,23 +29,23 @@
     },
     {
       "name": "Sound",
-      "percent": 95,
-      "state": "Own sound engine, matches the emulated chip in the compared scenes. The echo effect is not ported; menu music after quitting a race starts about 0.15 s late."
+      "percent": 99,
+      "state": "Own sound engine with the chip's echo. Fed the same commands at the same times as the game's own driver, it gives the same samples in nine recorded scenes (races, crashes, pause, results, menus). Played live, a volume ramp can land about a millisecond early or late. The game itself never makes the echo audible (a bug on the disc reads its strength as 0, and the port keeps that). Nobody has listened to it yet."
     },
     {
       "name": "Renderer",
-      "percent": 92,
-      "state": "Direct3D 11 renderer made for this game, 2x to 4x resolution, 60 fps. Menus match the exact software renderer in every pixel, races and split screen to within about 0.5% of pixels. It still takes PS2-style draw commands. Its full speed uses an NVIDIA driver call; AMD and Intel cards are untested."
+      "percent": 98,
+      "state": "Direct3D 11 renderer made for this game, 1x to 4x resolution (PS2_SCALE=auto measures the card), 60 fps. At 1x, 75 of 78 captures over all kinds of scenes match the exact software renderer byte for byte on an NVIDIA card and an integrated AMD chip; the other three differ by 1 to 9 pixels in a helper buffer. At 2x to 4x no pixel inside the picture differs. No vendor-specific driver calls; a lost graphics device is recovered. It still takes PS2-style draw commands. The integrated AMD chip tried reaches 56 to 60 fps at 1x on most courses and 45 to 52 on three. Intel cards are untested."
     },
     {
       "name": "Vertex programs (VU1)",
-      "percent": 45,
-      "state": "9 of the game's 53 modules run as PC code (C++ with AVX2), the water, sky, wake and foam among them, with 0 differences in about 670 million compared calls over all courses. They cover most of the time: translated PS2 vector-unit code is down from about 8 ms to 0.65 ms a frame. The other modules, the clipper and per-object setup are still translated code, and none are GPU shaders."
+      "percent": 80,
+      "state": "35 of the game's 53 modules run as PC code (C++ with AVX2) by default, among them the triangle clipper and the setup of every object, with 0 differences in about 152 million compared calls over boot, menus, 47 race starts, Versus, Training and the Warehouse. 7 more are written but stay off because no scene uses them; 11 that no scene was seen to use are not ported. Batches with a cut triangle still go through translated code, and none are GPU shaders."
     },
     {
       "name": "Films",
-      "percent": 90,
-      "state": "Own film player: all 18 films decode to the same pictures as the game's player, sound in sync, skipping works. Not yet watched and listened to by a person; some clips were only checked outside their own menus."
+      "percent": 99,
+      "state": "Own film player: every picture of all 18 films matches the game's player, started from their real places in the game (boot, attract, Options > Videos, Credits, the winner's films), and the sound matches except about a hundred samples at the end of two films. Skipping and film end leave the game in the same state. Not yet watched by a person."
     },
     {
       "name": "Played and checked",

@@ -5,10 +5,16 @@
 //     --t0 S            leave out the first S seconds (the chip's dump starts when the chip is first touched; probes2events prints it)
 //     --chip-t0 CYCLES  the same moment in IOP cycles (36864000 a second), and the commands take effect as on the emulated chip, which
 //                       makes 32 samples at a time: a register write is heard from the next batch on. For sample-exact comparison.
+//     --writes FILE     the emulated driver's own register writes (probes2events writes them from a PS2_TRACE_SPU2=2 log; needs --chip-t0).
+//                       Every write the native driver makes then takes effect in the batch the same write (register and value) took effect
+//                       in on the chip, so what is left to differ is what is computed. Writes without a counterpart are counted.
+//     --chip-registers  (with --writes) the mixer gets the recorded volume, pitch, key and echo writes themselves and not the native driver's:
+//                       what differs then is the mixer's own doing (decoder, envelopes, volumes, echo), not when a ramp takes a step
+//     --own-writes FILE  (without --writes) lists the register writes the native driver makes, in the form --writes reads
 //     --end S           stop at S seconds of IOP time
 //     --adma FILE       the film sound as the chip took it in (PS2_DUMP_ADMA of the same run), standing in for IOP memory
-//     --service log|US  when the driver's loop passes happen: at the recorded "*ServiceVoices" times (default when the log has
-//                       them), or every US microseconds (default 1104 otherwise)
+//     --service log|own when the driver's loop passes happen: at the recorded "*ServiceVoices" times (default when the log has
+//                       them), or on the engine's own timing (sd2snd::Timing), as in the game
 //     --streams log|model  when streams start: at the recorded "*PlayStream" times (default when the log has them), or after the
 //                       modelled preload time
 //     --rpc             send everything through Driver::rpc() as the EE would (normal calls and 17160 byte batches), not handler by handler
@@ -23,6 +29,8 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
+#include <map>
 #include <string>
 #include <utility>
 #include <vector>
@@ -125,6 +133,59 @@ std::vector<Event> load(const char *path) {
     return events;
 }
 
+// The recorded writes, by core and register in the order they came. A 24-bit mask (key on, key off, wet) is found by the half that says something.
+struct Writes {
+    struct Write {
+        std::uint64_t batch;
+        std::uint32_t value;
+    };
+    struct Due {
+        std::uint64_t batch;
+        int core;
+        std::uint32_t offset, value;
+    };
+    std::map<std::uint32_t, std::deque<Write>> by_register;
+    std::vector<Due> due;
+    std::uint64_t matched = 0, late = 0, unmatched = 0;
+    std::map<std::uint32_t, std::uint64_t> unmatched_at;
+    std::vector<std::string> first;
+    static constexpr std::uint64_t kWindow = 6;  // batches a write may come after its command's probe
+
+    bool load(const char *path) {
+        std::FILE *f = std::fopen(path, "r");
+        if (!f) return false;
+        unsigned long long batch;
+        unsigned core, offset, value;
+        while (std::fscanf(f, "%llu %u %x %x", &batch, &core, &offset, &value) == 4) by_register[core << 16 | offset].push_back({batch, value});
+        std::fclose(f);
+        return true;
+    }
+    // where the recorded driver made this write: true and the batch, or false
+    bool find(std::uint64_t now, int core, std::uint32_t offset, std::uint32_t value, std::uint64_t &batch) {
+        const bool mask = offset == 0x1A0 || offset == 0x1A4 || offset == 0x18C;
+        if (mask && offset != 0x18C && !(value & 0xFFFFu)) offset += 2, value >>= 16;
+        value &= 0xFFFFu;
+        std::deque<Write> &q = by_register[static_cast<std::uint32_t>(core) << 16 | offset];
+        while (!q.empty() && q.front().batch < now) q.pop_front();
+        if (mask && offset < 0x1A8 && offset >= 0x1A0) {  // the recorded driver keys both sides of a stereo stream with one write
+            for (std::size_t i = 0; i < q.size() && q[i].batch <= now + kWindow; ++i)
+                if (value && (q[i].value & value) == value) {
+                    batch = q[i].batch;
+                    q[i].value &= ~value;
+                    return true;
+                }
+            return false;
+        }
+        for (std::size_t i = 0; i < q.size() && q[i].batch <= now + kWindow; ++i)
+            if (q[i].value == value) {
+                batch = q[i].batch;
+                q.erase(q.begin(), q.begin() + static_cast<std::ptrdiff_t>(i) + 1);
+                return true;
+            }
+        return false;
+    }
+};
+
 bool in_batch(int command) {  // how the EE sends it (sound.md 1.3); 2, 8 and 9 were only ever seen inside batches
     switch (command) {
     case 2: case 7: case 8: case 9: case 10: case 17: case 18: case 19: case 21: case 22: case 24: case 25: return true;
@@ -135,9 +196,9 @@ bool in_batch(int command) {  // how the EE sends it (sound.md 1.3); 2, 8 and 9 
 }
 
 int main(int argc, char **argv) {
-    const char *iso = nullptr, *log = nullptr, *out = nullptr, *adma = nullptr, *service = nullptr, *streams = nullptr, *replies = nullptr;
+    const char *iso = nullptr, *log = nullptr, *out = nullptr, *adma = nullptr, *service = nullptr, *streams = nullptr, *replies = nullptr, *written = nullptr, *own_writes = nullptr;
     double t0 = 0, end = 0;
-    bool rpc = false, verbose = false;
+    bool rpc = false, verbose = false, chip_registers = false;
     std::uint64_t chip_t0 = 0;
     std::uint64_t solo = 0;
     for (int i = 1; i < argc; ++i) {
@@ -150,6 +211,9 @@ int main(int argc, char **argv) {
         else if (a == "--service") service = value();
         else if (a == "--streams") streams = value();
         else if (a == "--replies") replies = value();
+        else if (a == "--writes") written = value();
+        else if (a == "--own-writes") own_writes = value();
+        else if (a == "--chip-registers") chip_registers = true;
         else if (a == "--t0") t0 = std::atof(value());
         else if (a == "--chip-t0") chip_t0 = std::strtoull(value(), nullptr, 10);
         else if (a == "--end") end = std::atof(value());
@@ -164,7 +228,7 @@ int main(int argc, char **argv) {
         }
     }
     if (!iso || !log || !out) {
-        std::fprintf(stderr, "usage: replay --iso disc.iso --log events.txt --out native.wav [--t0 S] [--end S] [--adma FILE] [--service log|US]\n"
+        std::fprintf(stderr, "usage: replay --iso disc.iso --log events.txt --out native.wav [--t0 S] [--end S] [--adma FILE] [--service log|own]\n"
                              "              [--streams log|model] [--rpc] [--solo C:V] [--replies FILE] [--verbose]\n");
         return 2;
     }
@@ -179,9 +243,10 @@ int main(int argc, char **argv) {
         std::fprintf(stderr, "no events in %s\n", log);
         return 1;
     }
-    bool has_passes = false, has_starts = false;
+    bool has_passes = false, has_starts = false, has_clocks = false;
     for (const Event &e : events) {
         has_passes |= e.name == "*ServiceVoices";
+        has_clocks |= e.name == "*StreamClock";
         has_starts |= e.name == "*PlayStream" && e.w[0] < 64;
     }
     // the first logs (evidence/probes.py) wrote the stream's IOP address behind *PlayStream, not its slot: those cannot be used
@@ -209,14 +274,71 @@ int main(int argc, char **argv) {
     }
     driver.set_manual_service(passes_from_log);
     driver.set_recorded_stream_starts(starts_from_log);
-    if (service && std::strcmp(service, "log") != 0) driver.timing.service_us = static_cast<std::uint32_t>(std::atoi(service));
+    driver.set_recorded_clocks(has_clocks && passes_from_log);
 
     std::vector<std::pair<double, std::int32_t>> stops, recorded_stops;  // when the driver freed a voice: here, and in the recorded run
     driver.on_voice_stop = [&](std::int32_t handle) { stops.push_back({now, handle}); };
     std::uint64_t frames = 0, counts[40] = {}, batches = 0;
+    Writes writes;
+    const bool follow = written && chip_t0 && writes.load(written);
+    const auto batch_now = [&] { return (frames - std::min(frames, chip_t0 / 768)) / 32; };
+    if (follow && chip_registers) {
+        std::uint32_t wet[2] = {0xFFFFFF, 0xFFFFFF};
+        std::vector<std::pair<Writes::Due, std::uint32_t>> all;  // in the order of the batches, and of the registers within one: key on comes last
+        for (const auto &[at, queue] : writes.by_register) {
+            const std::uint32_t offset = at & 0xFFFFu;
+            if (offset >= 0x180 ? offset != 0x18C && offset != 0x18E && (offset < 0x1A0 || offset > 0x1A6) && (offset < 0x1000 || offset > 0x1004) : (offset & 0xFu) > 4) continue;
+            const std::uint32_t order = offset == 0x1A0 || offset == 0x1A2 ? 2 : offset == 0x1A4 || offset == 0x1A6 ? 0 : 1;
+            for (const Writes::Write &w : queue) all.push_back({{w.batch, static_cast<int>(at >> 16), offset, w.value}, order});
+        }
+        std::stable_sort(all.begin(), all.end(), [](const auto &a, const auto &b) { return a.first.batch != b.first.batch ? a.first.batch < b.first.batch : a.second < b.second; });
+        for (auto &[w, order] : all) {
+            if (w.offset == 0x1A2 || w.offset == 0x1A6) w.offset -= 2, w.value <<= 16;
+            if (w.offset == 0x18C || w.offset == 0x18E) {
+                std::uint32_t &bits = wet[w.core];
+                bits = w.offset == 0x18C ? (bits & 0xFF0000u) | w.value : (bits & 0xFFFFu) | (w.value & 0xFFu) << 16;
+                w.offset = 0x18C;
+                w.value = bits;
+            }
+            writes.due.push_back(w);
+        }
+        std::reverse(writes.due.begin(), writes.due.end());
+        driver.mixer().tap = [](int, std::uint32_t, std::uint32_t) { return true; };
+    } else if (follow)
+        driver.mixer().tap = [&](int core, std::uint32_t offset, std::uint32_t value) {
+            std::uint64_t batch = 0;
+            if (!writes.find(batch_now(), core, offset, value, batch)) {
+                ++writes.unmatched;
+                ++writes.unmatched_at[offset < 0x180 ? offset & 0xFu : offset];
+                char text[96];
+                std::snprintf(text, sizeof text, "%.4f s core %d register 0x%X = 0x%X", now, core, offset, value);
+                if (writes.first.size() < (verbose ? 100000u : 12u)) writes.first.push_back(text);
+                return false;
+            }
+            ++writes.matched;
+            if (batch <= batch_now()) return false;
+            ++writes.late;
+            writes.due.push_back({batch, core, offset, value});
+            return true;
+        };
+    std::FILE *own = own_writes && chip_t0 && !follow ? std::fopen(own_writes, "w") : nullptr;
+    if (own)
+        driver.mixer().tap = [&](int core, std::uint32_t offset, std::uint32_t value) {
+            std::fprintf(own, "%" PRIu64 " %d %X %X\n", batch_now(), core, offset, value);
+            return false;
+        };
     const auto advance = [&](std::uint64_t cycles) {
         std::uint64_t target = cycles / 768;
         if (chip_t0 && cycles > chip_t0) target = chip_t0 / 768 + (cycles - chip_t0 + 24575) / 24576 * 32;
+        while (!writes.due.empty()) {  // (never more than a few)
+            const auto next = chip_registers ? writes.due.end() - 1 : std::min_element(writes.due.begin(), writes.due.end(), [](const Writes::Due &a, const Writes::Due &b) { return a.batch < b.batch; });
+            const std::uint64_t at = chip_t0 / 768 + next->batch * 32;
+            if (chip_registers ? at >= target : at > target) break;  // the recorded ones wait for the commands of their batch
+            if (at > frames) driver.run(at - frames, sink), frames = at;
+            const Writes::Due w = *next;
+            writes.due.erase(next);
+            driver.mixer().apply(w.core, w.offset, w.value);
+        }
         if (target > frames) {
             driver.run(target - frames, sink);
             frames = target;
@@ -224,12 +346,29 @@ int main(int argc, char **argv) {
         now = static_cast<double>(cycles) / 36864000.0;
     };
     const std::uint64_t last = end > 0 ? static_cast<std::uint64_t>(end * 36864000.0) : events.back().cycles + 36864000ull / 2;
+    bool pass_waits = false;
+    const auto usec = [](std::uint64_t cycles) { return cycles * 1000 / 36864; };
+    std::uint64_t pass_at = 0;
+    std::size_t clocks_taken = 0;
     for (std::size_t i = 0; i < events.size(); ++i) {
         const Event &e = events[i];
         if (e.cycles > last) break;
+        // A pass takes the waiting batch first and slews the volumes after it; its probe is at its start, before those of the batch's commands.
+        if (pass_waits && (e.command < 0 ? e.name != "*PrivateStopVoice" : !in_batch(e.command))) driver.service(usec(pass_at)), pass_waits = false;
         advance(e.cycles);
         if (e.command < 0) {
-            if (e.name == "*ServiceVoices" && passes_from_log) driver.service();
+            if (e.name == "*ServiceVoices" && passes_from_log) pass_waits = true, pass_at = e.cycles;
+            else if (e.name == "*StreamClock" && passes_from_log && i >= clocks_taken) {  // the stream thread's pass: every ramping voice reads the clock; 1 ms and more to the next pass
+                std::vector<std::uint64_t> clocks{usec(e.cycles)};
+                std::uint64_t before = e.cycles;
+                clocks_taken = i + 1;
+                for (std::size_t j = i + 1; j < events.size() && events[j].cycles < before + 36000; ++j) {
+                    if (events[j].name != "*StreamClock") continue;
+                    clocks.push_back(usec(before = events[j].cycles));
+                    clocks_taken = j + 1;
+                }
+                driver.service_streams_at(std::move(clocks));
+            }
             else if (e.name == "*PlayStream" && starts_from_log) driver.force_stream_start(e.w[0]);
             else if (e.name == "*PrivateStopVoice") recorded_stops.push_back({now, static_cast<std::int32_t>(e.w[0])});
             continue;
@@ -272,6 +411,7 @@ int main(int argc, char **argv) {
     }
     advance(last);
     sink.close();
+    if (own) std::fclose(own);
     if (reply_file) std::fclose(reply_file);
 
     const Driver::Stats &s = driver.stats;
@@ -285,6 +425,12 @@ int main(int argc, char **argv) {
                 s.passes, s.sounds_loaded, s.bytes_loaded, s.load_failures, s.voices_started, s.streams_started, s.streams_ended, s.voices_ended, s.unknown);
     std::printf("host: %u stream-start words written to the EE, %u film pieces read, %u driver console lines, %" PRIu64 " disc sectors read, %" PRIu64 " batches sent\n",
                 host.notified, host.pieces, host.prints, disc.sectors_read, batches);
+    if (follow && !chip_registers) {
+        std::printf("register writes: %" PRIu64 " made as the recorded driver made them (%" PRIu64 " of those heard later than their command's batch), %" PRIu64 " without a counterpart\n", writes.matched,
+                    writes.late, writes.unmatched);
+        for (const auto &[offset, count] : writes.unmatched_at) std::printf("  register 0x%X: %" PRIu64 "\n", offset, count);
+        for (const std::string &text : writes.first) std::printf("  %s\n", text.c_str());
+    }
     if (!recorded_stops.empty()) {
         // every voice stop of the recorded driver against the nearest stop of the same voice here
         unsigned same = 0, late = 0, missing = 0;

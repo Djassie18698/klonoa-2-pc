@@ -203,7 +203,9 @@ bool run(Call &c, const Shape &s) {
 bool run_icon(Call &c) { return run(c, kIcon); }
 bool run_icon_nost(Call &c) { return run(c, kIconNoST); }
 
-const ps2::vu1native::Register g_icon({"icon", "SLUS-20686", 0x1580, 114 * 8, 0xBBD037AA2AE01962ull, run_icon, false, (1u << 1) | (1u << 2) | (0xFu << 13)});
-const ps2::vu1native::Register g_icon_nost({"iconnost", "SLUS-20686", 0x1580, 102 * 8, 0xB7652C58A9B631B9ull, run_icon_nost, false, (1u << 1) | (1u << 2) | (0xFu << 9)});
+const ps2::vu1native::Register g_icon({"icon", "SLUS-20686", 0x1580, 114 * 8, 0xBBD037AA2AE01962ull, run_icon, true, (1u << 1) | (1u << 2) | (0xFu << 13),
+                                      "vf3.zw vf4.zw vf5.zw vf6.zw vf7.zw vf8.zw vf9.zw vf10.zw"});
+const ps2::vu1native::Register g_icon_nost({"iconnost", "SLUS-20686", 0x1580, 102 * 8, 0xB7652C58A9B631B9ull, run_icon_nost, true, (1u << 1) | (1u << 2) | (0xFu << 9),
+                                           "vf3.zw vf4.zw vf5.zw vf6.zw"});
 
 }

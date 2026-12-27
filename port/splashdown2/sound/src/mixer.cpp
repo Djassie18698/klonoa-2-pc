@@ -7,6 +7,7 @@
 
 #include <algorithm>
 #include <cstring>
+#include <utility>
 
 namespace sd2snd {
 
@@ -41,28 +42,57 @@ std::int32_t step_at(const Rate &r, std::int32_t level) { return r.scaled ? (r.d
 
 Mixer::Mixer() { reset(); }
 
+void Mixer::set_memory(SourcePtr memory) {
+    memory_ = std::move(memory);
+    reset();
+}
+
 // LIBSD.IRX's start (read in its code, see README "ADSR"): every voice gets volume 0, pitch 0x3FFF, ADSR1 = ADSR2 = 0 and a start
 // address at a silent block; both cores send every voice to the dry and the wet mix; the block-transfer volume is 0x7FFF.
 void Mixer::reset() {
     for (Core &k : cores_) {
-        for (Voice &v : k.voices) v = Voice{};
+        for (Voice &v : k.voices) {
+            v = Voice{};
+            v.start = v.loop = v.next = v.block[0] = v.block[1] = Place{memory_, kIdleBlock};
+            v.flags[0] = v.flags[1] = 7;
+            v.end = true;
+        }
         k.dry = k.wet = 0xFFFFFF;
         k.mvol[0] = k.mvol[1] = 0;
         k.master[0] = k.master[1] = Envelope{};
         k.evol = 0;
         k.bvol[0] = k.bvol[1] = 0;
+        k.echo = nullptr;
     }
     cores_[0].bvol[0] = cores_[0].bvol[1] = 0x7FFF;
     stop_input();
 }
 
 void Mixer::set_volume(int core, int voice, int side, std::uint16_t value) {
+    if (tap && tap(core, static_cast<std::uint32_t>(voice * 0x10 + side * 2), value)) return;
     Voice &v = cores_[core].voices[voice];
     v.vol[side] = value;
     if (!(value & 0x8000u)) v.sweep[side].level = static_cast<std::int16_t>(value << 1);
 }
 std::uint16_t Mixer::volume(int core, int voice, int side) const { return cores_[core].voices[voice].vol[side]; }
-void Mixer::set_pitch(int core, int voice, std::uint16_t value) { cores_[core].voices[voice].pitch = value; }
+void Mixer::set_pitch(int core, int voice, std::uint16_t value) {
+    if (tap && tap(core, static_cast<std::uint32_t>(voice * 0x10 + 4), value)) return;
+    cores_[core].voices[voice].pitch = value;
+}
+
+void Mixer::apply(int core, std::uint32_t offset, std::uint32_t value) {
+    auto held = std::exchange(tap, nullptr);
+    if (offset < 0x180) {
+        const int voice = static_cast<int>(offset >> 4);
+        if ((offset & 0xFu) == 4) set_pitch(core, voice, static_cast<std::uint16_t>(value));
+        else set_volume(core, voice, (offset & 0xFu) >> 1, static_cast<std::uint16_t>(value));
+    } else if (offset == 0x18C) set_wet(core, value);
+    else if (offset == 0x1A0) key_on(core, value);
+    else if (offset == 0x1A4) key_off(core, value);
+    else if (offset == 0x1000 || offset == 0x1002) set_master_volume(core, static_cast<int>(offset - 0x1000) >> 1, static_cast<std::uint16_t>(value));
+    else if (offset == 0x1004) set_effect_volume(core, static_cast<std::int16_t>(value));
+    tap = std::move(held);
+}
 void Mixer::set_adsr(int core, int voice, std::uint16_t adsr1, std::uint16_t adsr2) {
     cores_[core].voices[voice].adsr1 = adsr1;
     cores_[core].voices[voice].adsr2 = adsr2;
@@ -77,10 +107,10 @@ std::uint16_t Mixer::envelope(int core, int voice) const {
     return static_cast<std::uint16_t>(v.env.level);
 }
 
-void Mixer::decode(Voice &v, int slot) {
+void Mixer::decode(Voice &v, int slot, bool samples) {
     const std::uint8_t *data = v.next.source ? v.next.source->block(v.next.index) : nullptr;
     if (!data) data = kNothing;
-    decode_block(data, v.buffer + slot * 28, v.s1, v.s2);
+    if (samples) decode_block(data, v.buffer + slot * 28, v.s1, v.s2);
     v.block[slot] = v.next;
     v.flags[slot] = data[1];
     ++v.next.index;
@@ -88,10 +118,30 @@ void Mixer::decode(Voice &v, int slot) {
 
 // The reader is at the start of block[0]: a loop start there sets the loop address, and the block after it is read ahead, behind a
 // last block from the loop address.
-void Mixer::enter_block(Voice &v) {
-    if (v.flags[0] & kFlagLoopStart) v.loop = v.block[0];
+void Mixer::enter_block(Voice &v, bool samples) {
+    if (v.flags[0] & kFlagLoopStart) {
+        v.loop = v.block[0];
+        if (v.loop.source) {
+            SourcePtr memory;
+            std::uint32_t index = 0;
+            if (v.loop.source->home(v.loop.index, memory, index)) v.loop = Place{std::move(memory), index};
+        }
+    }
     if (v.flags[0] & kFlagEnd) v.next = v.loop;
-    decode(v, 1);
+    decode(v, 1, samples);
+}
+
+// The reader of a voice whose envelope has ended runs on: it still sets ENDX, and its loop address when it comes by a loop start. The driver
+// stops it (pitch 0) at its next pass. A voice that has nothing but one block to go round (libsd's silent one) is left alone.
+void Mixer::run_silent(Voice &v) {
+    v.position += std::min<std::uint32_t>(v.pitch, 0x3FFFu);
+    while (v.position >= kBlockSpan) {
+        v.position -= kBlockSpan;
+        if (v.flags[0] & kFlagEnd) v.end = true;
+        v.block[0] = v.block[1];
+        v.flags[0] = v.flags[1];
+        enter_block(v, false);
+    }
 }
 
 void Mixer::start(Voice &v) {
@@ -106,11 +156,17 @@ void Mixer::start(Voice &v) {
 }
 
 void Mixer::key_on(int core, std::uint32_t mask) {
+    if (tap && tap(core, 0x1A0, mask)) {  // (replay: it is heard a batch or two later, but the driver must not find the last sound's end)
+        for (int i = 0; i < kVoices; ++i)
+            if (mask >> i & 1u) cores_[core].voices[i].end = false;
+        return;
+    }
     for (int i = 0; i < kVoices; ++i)
         if (mask >> i & 1u) start(cores_[core].voices[i]);
 }
 
 void Mixer::key_off(int core, std::uint32_t mask) {
+    if (tap && tap(core, 0x1A4, mask)) return;
     for (int i = 0; i < kVoices; ++i) {
         Voice &v = cores_[core].voices[i];
         if ((mask >> i & 1u) && v.phase != kOff && v.phase != kRelease) {
@@ -130,6 +186,7 @@ std::uint32_t Mixer::ended(int core) const {
 bool Mixer::sounding(int core, int voice) const { return cores_[core].voices[voice].phase != kOff; }
 
 void Mixer::set_master_volume(int core, int side, std::uint16_t value) {
+    if (tap && tap(core, static_cast<std::uint32_t>(0x1000 + side * 2), value)) return;
     Core &k = cores_[core];
     k.mvol[side] = value;
     if (!(value & 0x8000u)) k.master[side].level = static_cast<std::int16_t>(value << 1);
@@ -230,7 +287,7 @@ std::int32_t Mixer::step(Voice &v) {
         v.block[0] = v.block[1];
         v.flags[0] = v.flags[1];
         enter_block(v);
-        if (v.phase == kOff) break;
+        if (v.phase == kOff) return 0;  // the sample that ends the sound is not heard on the emulated chip
     }
     return made;
 }
@@ -240,7 +297,7 @@ void Mixer::state(Archive &a, const Names &names, std::function<bool(std::uint8_
         std::uint32_t name = a.saving() && p.source ? names.name_of(p.source) : 0;
         a.pod(name);
         a.pod(p.index);
-        if (a.loading()) p.source = name ? names.source_of(name) : nullptr;
+        if (a.loading()) p.source = name ? names.source_of(name, p.index) : nullptr;
     };
     for (Core &k : cores_) {
         for (Voice &v : k.voices) {
@@ -269,6 +326,17 @@ void Mixer::state(Archive &a, const Names &names, std::function<bool(std::uint8_
         a.pod(k.master);
         a.pod(k.evol);
         a.pod(k.bvol);
+        if (a.version < 2) {  // saved before the engine had the echo: it starts with an empty one
+            k.echo = std::make_unique<Echo>(0x30, 0x18);
+            continue;
+        }
+        std::uint8_t on = k.echo != nullptr;
+        std::uint32_t delay = on ? k.echo->delay() : 0, feedback = on ? k.echo->feedback() : 0;
+        a.pod(on);
+        a.pod(delay);
+        a.pod(feedback);
+        if (a.loading()) k.echo = on ? std::make_unique<Echo>(delay, feedback) : nullptr;
+        if (k.echo) k.echo->state(a);
     }
     std::uint8_t input = static_cast<bool>(pull_);
     a.pod(input);
@@ -300,7 +368,10 @@ void Mixer::render(std::int16_t *out, std::size_t frames) {
                 Voice &v = k.voices[i];
                 for (int side = 0; side < 2; ++side)
                     if (v.vol[side] & 0x8000u) sweep(v.vol[side], v.sweep[side].counter, v.sweep[side].level);  // moves whether the voice plays or not
-                if (v.phase == kOff) continue;
+                if (v.phase == kOff) {
+                    if (v.pitch && !(v.block[0].index == kIdleBlock && v.block[0].source == memory_)) run_silent(v);
+                    continue;
+                }
                 const std::int32_t made = step(v);
                 if (solo_ && !(solo_ >> (c * kVoices + i) & 1u)) continue;
                 const std::uint32_t bit = 1u << i;
@@ -326,9 +397,9 @@ void Mixer::render(std::int16_t *out, std::size_t frames) {
                 mix[side] = clamp16(dry[side]) + in[side] + from_core0;
                 send[side] = clamp16(wet[side]) + in[side];
             }
-            if (k.effect) {
-                std::int32_t echo[2] = {0, 0};
-                k.effect->run(send, echo);
+            if (k.echo) {
+                std::int32_t echo[2];
+                k.echo->run(send, echo, rendered_ & 1u);
                 for (int side = 0; side < 2; ++side) mix[side] += echo[side] * k.evol >> 15;
             }
             for (int side = 0; side < 2; ++side) {

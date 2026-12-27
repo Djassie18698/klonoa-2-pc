@@ -481,8 +481,28 @@ bool watch_returns(Cpu &c, int which, const char *name, int args) {
     return false;
 }
 
+// PS2_NATIVE_TRACE=pad, in every mode (so the game's own library can be compared): the bytes of each motor command that differs from the
+// one before, and what the host's motors were set to when the game next reads the pads.
+void trace_motors(Cpu &c, int which) {
+    static const bool on = os::env("PS2_NATIVE_TRACE") == "pad";
+    if (!on || (which != 2 && which != 8)) return;
+    const std::uint32_t port = c.r[4].w[0] & 1u;
+    static std::uint64_t sent[2] = {~0ull, ~0ull};
+    static int host[2] = {-1, -1};
+    if (which == 8) {
+        std::uint64_t bytes = 0;
+        for (std::uint32_t i = 0; i < 6; ++i) bytes = bytes << 8 | ld8(c.r[6].w[0] + i);
+        if (sent[port] != bytes) std::fprintf(stderr, "[native] pad: frame %llu port %u motor command %012llX\n", static_cast<unsigned long long>(frames_run()), port, static_cast<unsigned long long>(bytes));
+        sent[port] = bytes;
+    } else if (const int now = pad_rumble(native::pad_index(static_cast<int>(port), static_cast<int>(c.r[5].w[0] & 3u))); host[port] != now) {
+        host[port] = now;
+        std::fprintf(stderr, "[native] pad: frame %llu port %u motors small %d large %d\n", static_cast<unsigned long long>(frames_run()), port, now & 0xFF, now >> 8);
+    }
+}
+
 #define WATCHED(index, function, name, args)                                   \
     bool watch_##function(Cpu &c) {                                            \
+        trace_motors(c, index);                                                \
         if (g_watch) note(c, index);                                           \
         return function(c);                                                    \
     }                                                                          \
