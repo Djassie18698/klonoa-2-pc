@@ -395,6 +395,7 @@ else
 fi
 
 echo "== [6/6] builds"
+if [ "${PS2_PORT_BUILD:-1}" = 0 ]; then echo "skipped (PS2_PORT_BUILD=0): the translated code is in generated/$name"; exit 0; fi
 build_native
 if [ "$web" = 1 ]; then
   "$here/build_web.sh" "$name" "$EMSDK"
