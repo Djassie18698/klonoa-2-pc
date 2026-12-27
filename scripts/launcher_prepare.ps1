@@ -130,7 +130,7 @@ try {
     }
 
     # --- the tools ---------------------------------------------------------------------------------------------------------------
-    Enter-Stage 0.01 0.10 60 'Getting the build tools (about 330 MB, only the first time)'
+    Enter-Stage 0.01 0.10 60 'Getting the build tools (about 350 MB, only the first time)'
     $script_file = Join-Path $PSScriptRoot 'portable.ps1'
     $check = Run $powershell "-NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -File `"$script_file`" -Check" $null
     $translator = Test-Path -LiteralPath (Join-Path $root 'build\tools\eerecomp.exe')
@@ -148,7 +148,7 @@ try {
         if ($code -ne 0) { Stop-Setup 'The build tools could not be downloaded. Check the internet connection and the free disk space, then set the game up again.' }
     }
     # only the portable tools and Windows on the PATH, and none of the PC's own compiler settings
-    . (Join-Path $portable 'env.ps1') -Quiet -Keep RECOMPLAUNCHER, SPLASHDOWN_ISO, SPLASHDOWN_TOUR, SPLASHDOWN_TOUR_JOBS, PS2_JOBS
+    & (Join-Path $portable 'env.ps1') -Quiet -Keep RECOMPLAUNCHER, SPLASHDOWN_ISO, SPLASHDOWN_TOUR, SPLASHDOWN_TOUR_JOBS, PS2_JOBS
     if (-not $translator) {
         Enter-Stage 0.10 0.14 30 'Building the translator'
         if ((Bash 'bash scripts/setup.sh --native-only' $null) -ne 0) { Stop-Setup 'The build tools could not be set up. The lines above say why.' }

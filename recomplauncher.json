@@ -50,7 +50,7 @@
     "options": [
       {
         "id": "tools",
-        "label": "Download the build tools (about 330 MB)",
+        "label": "Download the build tools (about 350 MB)",
         "note": "The compiler and tools that build the game on your PC. They stay in the game's folder; nothing is installed.",
         "os": [
           "windows"

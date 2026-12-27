@@ -52,7 +52,7 @@ The numbers come from [`port/splashdown2/progress.json`](port/splashdown2/progre
 
 The release zip works with [RecompLauncher](https://recomplauncher.com): pick your own disc image of the USA version
 (SLUS-20686, `.iso` or `.chd`), and the launcher builds the game from it and starts it. Git is not needed. The first
-setup downloads the build tools (about 330 MB) into the game's folder and takes about half an hour. The resolution,
+setup downloads the build tools (about 350 MB) into the game's folder and takes about half an hour. The resolution,
 the window and the renderer can be set on the game's page. Saves, `keys.ini`, logs and caches are in `recompdata` in
 the game's folder.
 
