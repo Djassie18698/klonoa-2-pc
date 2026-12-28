@@ -8,7 +8,9 @@ set "G=games\ssxtour"
 if not exist build\native-ssxtour\ps2run.exe echo The game is not built yet: run scripts\port.sh ssxtour ^<your iso^> --native-only --no-explore --widescreen first. & pause & exit /b 1
 if not defined PS2_GS set "PS2_GS=native"
 if not defined PS2_SCALE set "PS2_SCALE=3"
-rem The game loads part of its code while it runs; that code is translated once and kept in games\ssxtour\ee-live.
-rem -O0 skips the second, optimised build of it, which took minutes per start and kept the program alive after closing.
-if not defined PS2_EE_LIVE_OPT set "PS2_EE_LIVE_OPT=-O0"
+rem The game loads part of its code while it runs; the runner compiles that in memory. PS2_LIVE_CXX=none keeps it from also
+rem starting a C++ compiler in the background for it (that took minutes and kept the program alive after closing).
+if not defined PS2_LIVE_CXX set "PS2_LIVE_CXX=none"
+rem The game never offers to format a memory card, so a new card file starts formatted.
+set "PS2_MC_FORMAT_NEW=1"
 start "" build\native-ssxtour\ps2run.exe "%G%\disc\SLUS_212.78" --disc "%G%\disc.iso" --window --game-dir "%G%" --memcard "%G%\card.ps2" --widescreen %*

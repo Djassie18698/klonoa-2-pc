@@ -1,13 +1,13 @@
 {
   "$schema": "https://recomplauncher.com/schema/recomplauncher.json",
   "format": 1,
-  "name": "Splashdown: Rides Gone Wild",
-  "repo": "Djassie18698/splashdown2-pc",
+  "name": "SSX on Tour",
+  "repo": "Djassie18698/ssx-on-tour-pc",
   "inputs": [
     {
       "id": "game",
-      "label": "Your disc image (.iso or .chd) of the USA PlayStation 2 release, serial SLUS-20686.",
-      "help": "Other versions of the game are not supported. The image is checked and kept with the game: on the same drive that takes no extra space, on another drive about 1.9 GB.",
+      "label": "Your disc image (.iso or .chd) of the USA PlayStation 2 release, serial SLUS-21278.",
+      "help": "Other versions of the game are not supported. The image is checked and kept with the game: on the same drive that takes no extra space, on another drive about 4.7 GB.",
       "role": "game",
       "formats": [
         {
@@ -20,21 +20,21 @@
       ],
       "check": {
         "ids": [
-          "SLUS-20686"
+          "SLUS-21278"
         ]
       },
       "dumps": [
         {
           "name": "USA",
-          "size": 1901985792,
-          "crc32": "d2789843"
+          "size": 4698341376,
+          "crc32": "19c19f42"
         }
       ]
     }
   ],
   "prepare": {
     "program": [
-      "Splashdown.exe"
+      "SSXOnTour.exe"
     ],
     "args": [
       "--prepare",
@@ -49,7 +49,7 @@
   },
   "start": {
     "program": [
-      "Splashdown.exe"
+      "SSXOnTour.exe"
     ],
     "opens": "game"
   },
@@ -71,11 +71,6 @@
     "logs": [
       {
         "path": "{data}/logs"
-      }
-    ],
-    "textures": [
-      {
-        "path": "{data}/textures"
       }
     ]
   },
@@ -159,27 +154,20 @@
       ]
     },
     {
-      "id": "buttons",
-      "label": "Button prompts",
+      "id": "aspect",
+      "label": "Picture shape",
       "in": "args",
-      "help": "Which button names the game shows. Automatic follows the connected controller.",
+      "help": "16:9 tells the game it is on a widescreen TV. 4:3 is the shape of old TVs.",
       "choices": [
         {
-          "label": "Automatic",
+          "label": "16:9 (default)",
           "args": []
         },
         {
-          "label": "Xbox (A, B, X, Y)",
+          "label": "4:3",
           "args": [
-            "--buttons",
-            "xbox"
-          ]
-        },
-        {
-          "label": "PlayStation symbols",
-          "args": [
-            "--buttons",
-            "ps"
+            "--aspect",
+            "4:3"
           ]
         }
       ]
@@ -189,7 +177,7 @@
       "label": "Anisotropic filtering",
       "in": "args",
       "advanced": true,
-      "help": "Keeps textures sharp at flat angles, such as the water in the distance.",
+      "help": "Keeps textures sharp at flat angles, such as the snow in the distance.",
       "choices": [
         {
           "label": "Off",
@@ -242,11 +230,6 @@
       "id": "logs",
       "label": "Open Logs Folder",
       "open": "logs"
-    },
-    {
-      "id": "textures",
-      "label": "Open Texture Pack Folder",
-      "open": "textures"
     }
   ],
   "exit_codes": {
@@ -263,7 +246,7 @@
     "minimum": {
       "os": "Windows 10 or 11",
       "cpu": "64-bit (Intel Core from 2013, most AMD from 2015)",
-      "storage": "About 2 GB of free space",
+      "storage": "About 5 GB of free space when the disc image is on another drive",
       "cpu_features": [
         "avx2"
       ]

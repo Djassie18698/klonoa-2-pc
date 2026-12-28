@@ -392,7 +392,8 @@ fs::path find_compiler() {
     // Searched once (the vector programs and the code translation both ask) and said once, so a log shows which compiler was used and why.
     static const fs::path found = [] {
         std::string why;
-        fs::path p = search_compiler(why);
+        // PS2_LIVE_CXX=none: behave as on a PC without a compiler (what a player of a release has), to test and measure that case
+        fs::path p = ps2::os::env("PS2_LIVE_CXX") == "none" ? (why = "PS2_LIVE_CXX=none", fs::path()) : search_compiler(why);
         if (p.empty()) std::fprintf(stderr, "[live] no C++ compiler: %s\n", why.c_str());
         else std::fprintf(stderr, "[live] C++ compiler %s, from %s\n", ps2::os::utf8(p).c_str(), why.c_str());
         return p;

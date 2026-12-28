@@ -614,10 +614,23 @@ void load_card() {
     if (exists(c.crash_file))
         std::fprintf(stderr, "[mc] note: %s holds the card as it was when the program crashed on an earlier run; %s is the last card written normally.\n",
                      c.crash_file.c_str(), c.file.c_str());
+    // PS2_MC_FORMAT_NEW=1: a card file that is not there yet starts as an empty formatted card. Some games never offer to format
+    // (SSX on Tour only says the card is unformatted), so with a blank card they could not save at all.
+    const bool format_new = got != CardFile::good && !os::env("PS2_MC_FORMAT_NEW").empty() && os::env("PS2_MC_FORMAT_NEW") != "0";
     if (got == CardFile::good) c.data.swap(data);
-    else c.data.assign(kCardBytes, 0xFF);
+    else if (format_new) {
+        static constexpr struct { std::uint32_t count, word; } kBlank[] = {
+#include "blank_card.inc"
+        };
+        c.data.clear();
+        c.data.reserve(kCardBytes);
+        for (const auto &run : kBlank)
+            for (std::uint32_t i = 0; i < run.count; ++i)
+                for (int k = 0; k < 4; ++k) c.data.push_back(static_cast<std::uint8_t>(run.word >> (8 * k)));
+        if (c.data.size() != kCardBytes) c.data.assign(kCardBytes, 0xFF);
+    } else c.data.assign(kCardBytes, 0xFF);
     c.present = true;
-    std::fprintf(stderr, "[mc] card in slot 1: %s%s\n", c.file.c_str(), got == CardFile::good ? "" : " (new, unformatted)");
+    std::fprintf(stderr, "[mc] card in slot 1: %s%s\n", c.file.c_str(), got == CardFile::good ? "" : format_new ? " (new, formatted)" : " (new, unformatted)");
 }
 
 void memory_card(std::size_t at, std::uint32_t out_size) {
