@@ -1821,11 +1821,26 @@ TexEntry *memory_texture(const TexSource &src) {
             const u32 texels = static_cast<u32>(total);
             e.heap = heap_take(texels);
             if (e.heap == ~0u) {
-                // full (not seen in this game): everything goes, what is still used comes again
-                drop_textures();
-                std::fprintf(stderr, "[native] the texture buffer was full and is filled anew\n");
+                // Full. A game that makes textures anew every frame (SSX on Tour: about 0.6 million texels a frame) fills the buffer
+                // faster than age_textures() empties it: what the last two frames did not draw with goes first, and the textures in
+                // use stay. Only when that is not enough does everything go, and what is still used comes again.
+                static u64 trims = 0, refills = 0;
+                bool any = false;
+                for (auto old = g_textures.begin(); old != g_textures.end();) {
+                    if (old->second.used + 2 < g_frame) {
+                        free_texture(old->second);
+                        old = g_textures.erase(old);
+                        any = true;
+                    } else ++old;
+                }
+                if (any) g_bindings.clear();  // they point at entries
                 e.heap = heap_take(texels);
-                if (e.heap == ~0u) return nullptr;
+                if (e.heap == ~0u) {
+                    drop_textures();
+                    if (!refills++) std::fprintf(stderr, "[native] the texture buffer was full of textures in use and is filled anew (said once)\n");
+                    e.heap = heap_take(texels);
+                    if (e.heap == ~0u) return nullptr;
+                } else if (!trims++) std::fprintf(stderr, "[native] the texture buffer was full: textures not drawn with in the last two frames were dropped (said once)\n");
             }
             e.texels = texels;
             const D3D11_BOX box{e.heap * 4, 0, 0, (e.heap + texels) * 4, 1, 1};
