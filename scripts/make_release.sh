@@ -17,7 +17,7 @@ name=ssxtour
 
 rm -rf "generated/$name"
 # the vector unit programs recorded while playing (games/ssxtour/vu1, vu0) are translated with the game; without them they are interpreted
-PS2_PORT_BUILD=0 bash scripts/port.sh "$name" "$iso" --native-only --no-explore --widescreen
+PS2_PORT_BUILD=0 bash scripts/port.sh "$name" "$iso" --native-only --no-explore --widescreen --pnach assets/ssxtour/60fps.pnach --pnach-section "60 FPS"
 
 portable="$PWD/tools/portable"
 [ ! -d "$portable/llvm-mingw" ] || PATH="$PATH:$portable/llvm-mingw/bin:$portable/cmake/bin:$portable/ninja:$portable/python"

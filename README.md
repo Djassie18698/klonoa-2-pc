@@ -23,7 +23,8 @@ Checked with scripted runs, not yet played through by hand:
 - After a race: the results screen, the Tour's trail map and the gear shop.
 - True 16:9: the port switches the game's own Display option to Widescreen (4:3 is a setting).
 - Saving: a new memory card file starts formatted, and the game's autosave writes to it.
-- Races at the game's own 30 pictures per second (menus 60) with sound, 1x to 6x the PS2's resolution with the Direct3D 11 renderer (PCSX2's renderer is the fallback).
+- Races at 60 pictures per second instead of the PS2's 30 (the 60 FPS patch by MelA from PCSX2's patch collection is built in;
+  the race clock and the sound keep their normal speed), 1x to 6x the PS2's resolution with PCSX2's renderer.
 
 ## What is not done or not checked
 
@@ -53,7 +54,7 @@ On Windows in Git Bash, with your own disc image:
 bash scripts/port.sh ssxtour <your disc image> --native-only --no-explore --widescreen
 ```
 
-then start `Play SSX on Tour.cmd`. `bash scripts/make_release.sh v0.1.2 <your disc image>` makes the release zip.
+then start `Play SSX on Tour.cmd`. `bash scripts/make_release.sh v0.2.0 <your disc image>` makes the release zip.
 
 ## License
 

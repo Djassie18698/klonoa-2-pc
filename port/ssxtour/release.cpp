@@ -242,7 +242,9 @@ bool ps2::release::begin(std::vector<std::string> &args, int &exit_code) {
         exit_code = 1;
         return true;
     }
-    set_default("PS2_GS", "native");
+    // PCSX2's renderer: with the 60 FPS patch a race on the Direct3D 11 renderer made for Splashdown ran at about 52 pictures a
+    // second on an RTX 5080, on PCSX2's at over 300
+    set_default("PS2_GS", "pcsx2");
     set_default("PS2_SCALE", "3");
     set_default("PS2_WINDOW_TITLE", "SSX on Tour");
     // The game never offers to format a card, so a new card file starts formatted (runtime/src/iop/sio2.cpp)
@@ -252,7 +254,7 @@ bool ps2::release::begin(std::vector<std::string> &args, int &exit_code) {
     set_default("PS2_VU_LIVE", os::utf8(data / "cache" / "vu1-live"));
     set_default("PS2_IOP_LIVE", os::utf8(data / "cache" / "iop-live"));
     set_default("PS2_EE_LIVE", os::utf8(data / "cache" / "ee-live"));
-    args = {args[0], "--disc", os::utf8(place.image), window, "--game-dir", os::utf8(data), "--memcard", os::utf8(data / "saves" / "card.ps2")};
+    args = {args[0], "--disc", os::utf8(place.image), window, "--game-dir", os::utf8(data), "--memcard", os::utf8(data / "saves" / "card.ps2"), "--patches", "built-in"};
     {
         const fs::path words = data / "cache" / "widescreen.txt";
         fs::create_directories(words.parent_path(), error);
@@ -268,7 +270,25 @@ bool ps2::release::begin(std::vector<std::string> &args, int &exit_code) {
     return false;
 }
 
-// The game is translated as it is on the disc: no patches.
-bool ps2::release::patch_program(std::vector<std::uint8_t> &) { return true; }
+// The game is translated with the 60 FPS patch (assets/ssxtour/60fps.pnach), so the program from the disc gets the same two bytes.
+bool ps2::release::patch_program(std::vector<std::uint8_t> &elf) {
+    static const struct { std::uint32_t address; std::uint8_t before, after; } kBytes[] = {{0x003132B4u, 0x01, 0x24}, {0x003132B8u, 0x20, 0x10}};
+    const auto word = [&](std::size_t at) { std::uint32_t v = 0; if (at + 4 <= elf.size()) std::memcpy(&v, elf.data() + at, 4); return v; };
+    const std::uint32_t headers = word(28), count = word(44) & 0xFFFFu;
+    for (const auto &b : kBytes) {
+        bool done = false;
+        for (std::uint32_t i = 0; i < count && !done; ++i) {
+            const std::size_t at = headers + std::size_t{i} * 32;
+            const std::uint32_t offset = word(at + 4), start = word(at + 8), length = word(at + 16);
+            if (word(at) != 1 || b.address < start || b.address >= start + length || std::uint64_t{offset} + length > elf.size()) continue;
+            std::uint8_t &byte = elf[offset + (b.address - start)];
+            if (byte != b.before && byte != b.after) return false;
+            byte = b.after;
+            done = true;
+        }
+        if (!done) return false;
+    }
+    return true;
+}
 
 #endif

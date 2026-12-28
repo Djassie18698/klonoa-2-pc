@@ -204,17 +204,17 @@
       "label": "Renderer",
       "in": "args",
       "advanced": true,
-      "help": "PCSX2's is the fallback when the picture is wrong. Automatic resolution works with the game's own only.",
+      "help": "PCSX2's renderer is the default: it keeps races at 60 pictures per second. The Direct3D 11 one is slower in this game.",
       "choices": [
         {
-          "label": "The game's own",
+          "label": "PCSX2 (default)",
           "args": []
         },
         {
-          "label": "PCSX2",
+          "label": "Direct3D 11 (slower)",
           "args": [
             "--renderer",
-            "pcsx2"
+            "native"
           ]
         }
       ]
