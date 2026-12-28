@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Makes the release download from your own disc image:
-#   bash scripts/make_release.sh v0.97.0 /path/to/disc.iso  ->  dist/SSX-on-Tour-v0.1.0-Windows-x64.zip
-# It translates the game again with the recompiler of this commit, builds SSXOnTour.exe with the translated code in it, and packs it with
+#   bash scripts/make_release.sh v0.1.0 /path/to/disc.iso  ->  dist/Klonoa-2-v0.1.0-Windows-x64.zip
+# It translates the game again with the recompiler of this commit, builds Klonoa2.exe with the translated code in it, and packs it with
 # recomplauncher.json, a short README and the licenses. Nothing that is a file of the disc goes in: the player's own image is the rest.
 # Runs on Windows in Git Bash (the build tools are downloaded into tools/ when they are not on PATH). It is made here and not by GitHub
 # Actions, which has no disc image.
@@ -13,11 +13,11 @@ version="${1:-}"; iso="${2:-}"
 commit=$(git rev-parse HEAD)
 repo=$(sed -n 's/^ *"repo": "\(.*\)",$/\1/p' recomplauncher.json)
 root=$(cygpath -m "$PWD")
-name=ssxtour
+name=klonoa2
 
 rm -rf "generated/$name"
-# the vector unit programs recorded while playing (games/ssxtour/vu1, vu0) are translated with the game; without them they are interpreted
-PS2_PORT_BUILD=0 bash scripts/port.sh "$name" "$iso" --native-only --no-explore --widescreen --pnach assets/ssxtour/60fps.pnach --pnach-section "60 FPS"
+# the vector unit programs recorded while playing (games/klonoa2/vu1, vu0) are translated with the game; without them they are interpreted
+PS2_PORT_BUILD=0 bash scripts/port.sh "$name" "$iso" --native-only --no-explore
 
 portable="$PWD/tools/portable"
 [ ! -d "$portable/llvm-mingw" ] || PATH="$PATH:$portable/llvm-mingw/bin:$portable/cmake/bin:$portable/ninja:$portable/python"
@@ -28,12 +28,12 @@ export CXXFLAGS="-ffile-prefix-map=$root/= -ffile-prefix-map=$compiler/=llvm-min
 build="build/release-$name"
 rm -rf "$build"
 cmake -S . -B "$build" -G Ninja -DCMAKE_BUILD_TYPE=Release "${cxx_flags[@]}" -DPS2_GENERATED="$root/generated/$name" -DPS2_PORT_DIR="$root/port/$name" \
-  -DPS2_REQUIRE_SDL2=ON -DPS2_GS_PCSX2=ON -DPS2_RELEASE=ON -DPS2_RELEASE_NAME=SSXOnTour > "$build.log" || { tail -30 "$build.log"; exit 1; }
+  -DPS2_REQUIRE_SDL2=ON -DPS2_GS_PCSX2=ON -DPS2_RELEASE=ON -DPS2_RELEASE_NAME=Klonoa2 > "$build.log" || { tail -30 "$build.log"; exit 1; }
 ninja -C "$build" ${PS2_JOBS:+-j$PS2_JOBS} ps2run ps2run_dlls > "$build/ninja.log" || { tail -30 "$build/ninja.log"; exit 1; }
 
-out="dist/SSXOnTour"
+out="dist/Klonoa2"
 rm -rf "$out"; mkdir -p "$out/licenses"
-cp "$build/SSXOnTour.exe" "$build/SDL2.dll" recomplauncher.json "$out/"
+cp "$build/Klonoa2.exe" "$build/SDL2.dll" recomplauncher.json "$out/"
 cp LICENSE "$out/LICENSE.txt"
 cp NOTICE.txt LICENSE-MIT.txt "$out/licenses/"
 cp licenses/*.txt "$out/licenses/"
@@ -48,12 +48,12 @@ sed -e "s|@VERSION@|$version|g" -e "s|@COMMIT@|$commit|g" -e "s|@REPO@|https://g
 
 # Only what is listed above, and no trace of the PC it was built on
 files=$(cd "$out" && find . -type f | sed 's|^\./||' | sort)
-if bad=$(grep -v -E '^(SSXOnTour\.exe|SDL2\.dll|recomplauncher\.json|README\.txt|LICENSE\.txt|licenses/[^/]+\.txt)$' <<< "$files"); then echo "not for a release: $bad" >&2; exit 1; fi
+if bad=$(grep -v -E '^(Klonoa2\.exe|SDL2\.dll|recomplauncher\.json|README\.txt|LICENSE\.txt|licenses/[^/]+\.txt)$' <<< "$files"); then echo "not for a release: $bad" >&2; exit 1; fi
 here=$(cygpath -w "$PWD")
 for word in "$root" "$here" "${compiler%/}" "${USERNAME:-$(id -un)}" "$(hostname)"; do
   if bad=$(grep -r -l -a -i -F -e "$word" "$out"); then echo "a folder or name of this PC is in: $bad" >&2; exit 1; fi
 done
-zip="dist/SSX-on-Tour-$version-Windows-x64.zip"
+zip="dist/Klonoa-2-$version-Windows-x64.zip"
 rm -f "$zip"
 python=python; command -v python > /dev/null 2>&1 || python=python3
 "$python" -I - "$out" "$zip" <<'PY'

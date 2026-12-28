@@ -1,13 +1,13 @@
 {
   "$schema": "https://recomplauncher.com/schema/recomplauncher.json",
   "format": 1,
-  "name": "SSX on Tour",
-  "repo": "Djassie18698/ssx-on-tour-pc",
+  "name": "Klonoa 2: Lunatea's Veil",
+  "repo": "Djassie18698/klonoa-2-pc",
   "inputs": [
     {
       "id": "game",
-      "label": "Your disc image (.iso or .chd) of the USA PlayStation 2 release, serial SLUS-21278.",
-      "help": "Other versions of the game are not supported. The image is checked and kept with the game: on the same drive that takes no extra space, on another drive about 4.7 GB.",
+      "label": "Your disc image (.iso or .chd) of the USA PlayStation 2 release, serial SLUS-20151.",
+      "help": "Other versions of the game are not supported. The image is checked and kept with the game: on the same drive that takes no extra space, on another drive about 1.3 GB.",
       "role": "game",
       "formats": [
         {
@@ -20,21 +20,21 @@
       ],
       "check": {
         "ids": [
-          "SLUS-21278"
+          "SLUS-20151"
         ]
       },
       "dumps": [
         {
           "name": "USA",
-          "size": 4698341376,
-          "crc32": "19c19f42"
+          "size": 1302233088,
+          "crc32": "b2affa86"
         }
       ]
     }
   ],
   "prepare": {
     "program": [
-      "SSXOnTour.exe"
+      "Klonoa2.exe"
     ],
     "args": [
       "--prepare",
@@ -49,7 +49,7 @@
   },
   "start": {
     "program": [
-      "SSXOnTour.exe"
+      "Klonoa2.exe"
     ],
     "opens": "game"
   },
@@ -154,30 +154,11 @@
       ]
     },
     {
-      "id": "aspect",
-      "label": "Picture shape",
-      "in": "args",
-      "help": "16:9 is a true wide picture: the port switches the game's own Display option to Widescreen. F1 in the game switches it too.",
-      "choices": [
-        {
-          "label": "16:9 (default)",
-          "args": []
-        },
-        {
-          "label": "4:3",
-          "args": [
-            "--aspect",
-            "4:3"
-          ]
-        }
-      ]
-    },
-    {
       "id": "aniso",
       "label": "Anisotropic filtering",
       "in": "args",
       "advanced": true,
-      "help": "Keeps textures sharp at flat angles, such as the snow in the distance.",
+      "help": "Keeps textures sharp at flat angles, such as the ground in the distance.",
       "choices": [
         {
           "label": "Off",
@@ -204,7 +185,7 @@
       "label": "Renderer",
       "in": "args",
       "advanced": true,
-      "help": "PCSX2's renderer is the default: it keeps races at 60 pictures per second. The Direct3D 11 one is slower in this game.",
+      "help": "PCSX2's renderer is the default. The Direct3D 11 one is much slower in this game.",
       "choices": [
         {
           "label": "PCSX2 (default)",
@@ -246,7 +227,7 @@
     "minimum": {
       "os": "Windows 10 or 11",
       "cpu": "64-bit (Intel Core from 2013, most AMD from 2015)",
-      "storage": "About 5 GB of free space when the disc image is on another drive",
+      "storage": "About 1.5 GB of free space when the disc image is on another drive",
       "cpu_features": [
         "avx2"
       ]

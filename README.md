@@ -1,48 +1,42 @@
-# SSX on Tour, PC recompilation (work in progress)
+# Klonoa 2: Lunatea's Veil, PC recompilation (early work in progress)
 
-An unofficial static recompilation of *SSX on Tour* (PS2, 2005, USA version SLUS-21278) for Windows.
+<a href="https://recomplauncher.com"><picture><source media="(prefers-color-scheme: dark)" srcset="https://recomplauncher.com/assets/press/launcher/badge-light.svg"><img alt="Get it on RecompLauncher" src="https://recomplauncher.com/assets/press/launcher/badge-dark.svg" height="48"></picture></a>
+
+An unofficial static recompilation of *Klonoa 2: Lunatea's Veil* (PS2, 2001, USA version SLUS-20151) for Windows.
 **You give it the ISO of your own disc**: the game's PS2 code is translated to C++ and compiled for x86-64, and the PS2
 hardware around it is provided by PC code.
 
 **This repository contains no game code and no game data.** The release download is the ready-built program: it has the
 translated code of the game in it, but no file of the disc. You need your own disc image to play.
 
-It is built with [ps2-native-recomp](https://github.com/exoteric33/ps2-native-recomp) and reuses the PC layers written for
-the [Splashdown: Rides Gone Wild port](https://github.com/Djassie18698/splashdown2-pc) (Direct3D 11 renderer, release
-program, launcher file).
+It is built with [ps2-native-recomp](https://github.com/exoteric33/ps2-native-recomp).
 
 ## What works today
 
-Checked with scripted runs, not yet played through by hand:
+Checked with scripted runs, **not yet played through by hand**:
 
-- Boot, intro films, title, main menu.
-- Quick Play: character select, event select, a race.
-- The Tour: new profile, character creator, the first race.
-- Two-player split screen (Quick Play).
-- Extras: options, videos, music playlist, cheat code entry, credits.
-- After a race: the results screen, the Tour's trail map and the gear shop.
-- True 16:9: the port switches the game's own Display option to Widescreen (4:3 is a setting).
-- Saving: a new memory card file starts formatted, and the game's autosave writes to it.
-- Races at 60 pictures per second instead of the PS2's 30 (the 60 FPS patch by MelA from PCSX2's patch collection is built in;
-  the race clock and the sound keep their normal speed), 1x to 6x the PS2's resolution with PCSX2's renderer.
+- Boot, logo, the 3D intro, title screen, making a save file, options.
+- The opening cutscenes.
+- Part of the first level, Sea of Tears: running, jumping, gems, enemies, damage, losing a life, pause.
+- Full speed there (60 pictures per second), at 1x to 6x the PS2's resolution with PCSX2's renderer.
+- Controllers: the game itself reads only the D-pad, so the left stick presses the D-pad as well.
 
 ## What is not done or not checked
 
-- Later Tour events and the ending have not been reached: the scripted rider loses the first race.
+- **Everything after the first part of the first level.** It may work, or stop.
+- Loading a save.
 - Sound has only been checked for gaps by numbers, not by ear.
-- The game loads part of its own code while it runs (stored compressed in its data files). That code is not translated
-  ahead of time: the program compiles it to x86-64 in memory the first time it is used.
-- The sound driver, files, controller and memory card still run through the emulated second processor (IOP). None of
-  them is PC code written for this game yet.
-- Windows only. Only the US disc (SLUS-21278) is supported.
+- One graphics effect in the storm-at-sea cutscene does not run as it should; the water there may look wrong.
+- 4:3 picture only.
+- Windows only. Only the US disc (SLUS-20151) is supported.
 
 ## Installing it with RecompLauncher
 
 The release download works with [RecompLauncher](https://recomplauncher.com): pick your own disc image of the USA version
-(SLUS-21278, `.iso` or `.chd`), press Set Up, then Play. The setup checks the image and keeps it with the game. The
-resolution, the window, the picture shape and the renderer can be set on the game's page.
+(SLUS-20151, `.iso` or `.chd`), press Set Up, then Play. The setup checks the image and keeps it with the game. The
+resolution, the window and the renderer can be set on the game's page.
 
-Without the launcher: unpack the zip, drop your disc image onto `SSXOnTour.exe`, and start `SSXOnTour.exe` from then on.
+Without the launcher: unpack the zip, drop your disc image onto `Klonoa2.exe`, and start `Klonoa2.exe` from then on.
 Saves and settings are in the folder `data` next to it; the memory card is `data\saves\card.ps2`. You need Windows 10 or
 11 (64-bit), a processor with AVX2 and a graphics card with Direct3D 11. F1 opens the settings, F11 switches full screen.
 
@@ -51,12 +45,16 @@ Saves and settings are in the folder `data` next to it; the memory card is `data
 On Windows in Git Bash, with your own disc image:
 
 ```
-bash scripts/port.sh ssxtour <your disc image> --native-only --no-explore --widescreen
+bash scripts/port.sh klonoa2 <your disc image> --native-only
 ```
 
-then start `Play SSX on Tour.cmd`. `bash scripts/make_release.sh v0.2.0 <your disc image>` makes the release zip.
+then start `Play Klonoa 2.cmd`. `bash scripts/make_release.sh v0.1.0 <your disc image>` makes the release zip.
+The vector unit programs the game loads while it runs are recorded in `games/klonoa2/vu0` as you play and compiled in by the
+next build. The released program was also given function start addresses (`games/klonoa2/entries.txt`, optional) worked out
+with the symbol list of the [Klonoa 2 decompilation](https://github.com/SalustLab/klonoa2_decomp). That list is not included.
 
 ## License
 
 GNU GPL version 3 (`LICENSE`); parts under other licenses are named in `NOTICE.txt` and `licenses/`.
-This is a fan project. It is not made or approved by the owners of the game. SSX is a trademark of Electronic Arts Inc.
+This is a fan project. It is not made or approved by the owners of the game. Klonoa is a trademark of Bandai Namco
+Entertainment Inc.

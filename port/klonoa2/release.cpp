@@ -1,10 +1,10 @@
-// The ready-built release of SSX on Tour (USA, SLUS-21278). Only in the program scripts/make_release.sh makes.
+// The ready-built release of Klonoa 2: Lunatea's Veil (USA, SLUS-20151). Only in the program scripts/make_release.sh makes.
 //
-//   SSXOnTour.exe --prepare --game=<disc image>   the setup step: checks that the image is the disc this program was translated from and
+//   Klonoa2.exe --prepare --game=<disc image>   the setup step: checks that the image is the disc this program was translated from and
 //                                                  keeps it as game\disc.iso (a second name for the same file where the drive can, else
 //                                                  a copy; a .chd is unpacked). No window, no questions, "progress" lines.
-//   SSXOnTour.exe <disc image>                    the same, then the game (an image dropped on the program)
-//   SSXOnTour.exe [--scale 1..6 or auto] [--renderer native or pcsx2] [--aspect 16:9 or 4:3] [--windowed or --fullscreen] [ps2run's own arguments]   the game
+//   Klonoa2.exe <disc image>                    the same, then the game (an image dropped on the program)
+//   Klonoa2.exe [--scale 1..6 or auto] [--renderer native or pcsx2] [--windowed or --fullscreen] [ps2run's own arguments]   the game
 //
 // Saves, keys.ini, logs and caches go to RECOMPLAUNCHER_DATA, or to the folder "data" next to the program without a launcher.
 // With a program file or --disc among the arguments the program is an ordinary ps2run.
@@ -19,7 +19,6 @@
 #include <algorithm>
 #include <cctype>
 #include <cstdio>
-#include <cstring>
 #include <filesystem>
 #include <optional>
 #include <system_error>
@@ -36,10 +35,10 @@ namespace {
 namespace fs = std::filesystem;
 using namespace ps2;
 
-constexpr const char *kProgram = "SLUS_212.78";
-constexpr std::size_t kProgramSize = 4472628;
-constexpr std::uint64_t kProgramHash = 0xBA6542448198BF53ull;  // FNV-1a 64 of the disc's program
-constexpr std::uint32_t kSectors = 2294112u;  // the size of the disc: a shorter image is cut off
+constexpr const char *kProgram = "SLUS_201.51";
+constexpr std::size_t kProgramSize = 3208684;
+constexpr std::uint64_t kProgramHash = 0x5F55C23C28B20716ull;  // FNV-1a 64 of the disc's program
+constexpr std::uint32_t kSectors = 635856u;  // the size of the disc: a shorter image is cut off
 
 // "" when the image is the disc this program was made from, else what is wrong with it.
 std::string problem_with(const fs::path &image) {
@@ -49,12 +48,12 @@ std::string problem_with(const fs::path &image) {
     if (!disc::read_boot_elf(program, elf, why)) return "This is not a PlayStation 2 game disc, or the image is damaged (" + why + ").";
     if (program.find(kProgram) == std::string::npos) {
         std::string name = program.substr(program.find_last_of("\\/:") + 1);
-        return "This is another disc (" + name.substr(0, name.find(';')) + "). The game needs SSX on Tour for the USA, SLUS-21278.";
+        return "This is another disc (" + name.substr(0, name.find(';')) + "). The game needs Klonoa 2: Lunatea's Veil for the USA, SLUS-20151.";
     }
     std::uint64_t hash = 0xCBF29CE484222325ull;
     for (const std::uint8_t b : elf) hash = (hash ^ b) * 0x100000001B3ull;
     if (elf.size() != kProgramSize || hash != kProgramHash)
-        return "The game on this disc is not the release this program was made from: its SLUS_212.78 is another version, or was changed.";
+        return "The game on this disc is not the release this program was made from: its SLUS_201.51 is another version, or was changed.";
     if (disc::sector_count() < kSectors) return "This disc image is cut off: some of the game's files are missing. Make the image again.";
     return {};
 }
@@ -179,7 +178,7 @@ void tell(const std::string &text) {
     std::fprintf(stderr, "[release] %s\n", text.c_str());
 #ifdef _WIN32
     if (os::env("RECOMPLAUNCHER").empty() && os::env("PS2_WINDOW_HIDDEN").empty())
-        MessageBoxW(nullptr, os::path(text).wstring().c_str(), L"SSX on Tour", MB_OK | MB_ICONINFORMATION);
+        MessageBoxW(nullptr, os::path(text).wstring().c_str(), L"Klonoa 2", MB_OK | MB_ICONINFORMATION);
 #endif
 }
 
@@ -197,9 +196,7 @@ bool ps2::release::begin(std::vector<std::string> &args, int &exit_code) {
     place.part = place.folder / "disc.iso.part";
     place.ready = place.folder / "ready.txt";
 
-    // 16:9 unless asked: the port sets the game's own Display option (Extras > Options > Game Settings) to Widescreen while the
-    // picture is 16:9 and back to Normal while it is 4:3. The option is one word, kept twice: 0 Normal, 1 Letterbox, 2 Widescreen.
-    bool setup = false, play = true, wide = true;
+    bool setup = false, play = true;
     std::string given, window = lower(os::env("RECOMPLAUNCHER_MODE")) == "bigpicture" ? "--fullscreen" : "--window";
     std::vector<std::string> rest;
     for (std::size_t i = 1; i < args.size(); ++i) {
@@ -216,7 +213,6 @@ bool ps2::release::begin(std::vector<std::string> &args, int &exit_code) {
         else if (a == "--game" && more) given = args[++i];
         else if (a == "--scale" && more) os::set_env("PS2_SCALE", args[++i]);
         else if (a == "--renderer" && more) os::set_env("PS2_GS", args[++i]);
-        else if (a == "--aspect" && more) wide = args[++i] != "4:3";
         else if (a == "--aniso" && more) os::set_env("PS2_ANISO", args[++i]);
         else if (a == "--windowed" || a == "--window") window = "--window";
         else if (a == "--fullscreen") window = a;
@@ -230,7 +226,7 @@ bool ps2::release::begin(std::vector<std::string> &args, int &exit_code) {
     }
     std::error_code error;
     if (!fs::exists(place.ready, error) || !fs::exists(place.image, error)) {
-        tell("The game is not set up yet. In RecompLauncher press Set Up; without it, drop your disc image (.iso or .chd) onto SSXOnTour.exe.");
+        tell("The game is not set up yet. In RecompLauncher press Set Up; without it, drop your disc image (.iso or .chd) onto Klonoa2.exe.");
         exit_code = 20;
         return true;
     }
@@ -242,53 +238,25 @@ bool ps2::release::begin(std::vector<std::string> &args, int &exit_code) {
         exit_code = 1;
         return true;
     }
-    // PCSX2's renderer: with the 60 FPS patch a race on the Direct3D 11 renderer made for Splashdown ran at about 52 pictures a
-    // second on an RTX 5080, on PCSX2's at over 300
+    // PCSX2's renderer: the Direct3D 11 one made for Splashdown is much slower in this game
     set_default("PS2_GS", "pcsx2");
     set_default("PS2_SCALE", "3");
-    set_default("PS2_WINDOW_TITLE", "SSX on Tour");
-    // The game never offers to format a card, so a new card file starts formatted (runtime/src/iop/sio2.cpp)
+    set_default("PS2_WINDOW_TITLE", "Klonoa 2: Lunatea's Veil");
+    // A new card file starts formatted (runtime/src/iop/sio2.cpp)
     set_default("PS2_MC_FORMAT_NEW", "1");
+    // The game reads only the D-pad: the left stick presses it as well (host/stick_map.hpp)
+    set_default("PS2_STICK_DPAD", "1");
     fs::create_directories(data / "saves", error);
     set_default("PS2_GS_CACHE", os::utf8(data / "cache" / "gs-cache"));
     set_default("PS2_VU_LIVE", os::utf8(data / "cache" / "vu1-live"));
     set_default("PS2_IOP_LIVE", os::utf8(data / "cache" / "iop-live"));
     set_default("PS2_EE_LIVE", os::utf8(data / "cache" / "ee-live"));
-    args = {args[0], "--disc", os::utf8(place.image), window, "--game-dir", os::utf8(data), "--memcard", os::utf8(data / "saves" / "card.ps2"), "--patches", "built-in"};
-    {
-        const fs::path words = data / "cache" / "widescreen.txt";
-        fs::create_directories(words.parent_path(), error);
-        if (std::FILE *f = os::open(os::utf8(words), "w")) {
-            std::fputs("1 005ADF80 4 2\n1 005AE588 4 2\n", f);
-            std::fclose(f);
-            args.push_back("--widescreen-patches");
-            args.push_back(os::utf8(words));
-        }
-    }
-    if (wide) args.push_back("--widescreen");
+    args = {args[0], "--disc", os::utf8(place.image), window, "--game-dir", os::utf8(data), "--memcard", os::utf8(data / "saves" / "card.ps2")};
     args.insert(args.end(), rest.begin(), rest.end());
     return false;
 }
 
-// The game is translated with the 60 FPS patch (assets/ssxtour/60fps.pnach), so the program from the disc gets the same two bytes.
-bool ps2::release::patch_program(std::vector<std::uint8_t> &elf) {
-    static const struct { std::uint32_t address; std::uint8_t before, after; } kBytes[] = {{0x003132B4u, 0x01, 0x24}, {0x003132B8u, 0x20, 0x10}};
-    const auto word = [&](std::size_t at) { std::uint32_t v = 0; if (at + 4 <= elf.size()) std::memcpy(&v, elf.data() + at, 4); return v; };
-    const std::uint32_t headers = word(28), count = word(44) & 0xFFFFu;
-    for (const auto &b : kBytes) {
-        bool done = false;
-        for (std::uint32_t i = 0; i < count && !done; ++i) {
-            const std::size_t at = headers + std::size_t{i} * 32;
-            const std::uint32_t offset = word(at + 4), start = word(at + 8), length = word(at + 16);
-            if (word(at) != 1 || b.address < start || b.address >= start + length || std::uint64_t{offset} + length > elf.size()) continue;
-            std::uint8_t &byte = elf[offset + (b.address - start)];
-            if (byte != b.before && byte != b.after) return false;
-            byte = b.after;
-            done = true;
-        }
-        if (!done) return false;
-    }
-    return true;
-}
+// The game is translated as it is on the disc: no patches.
+bool ps2::release::patch_program(std::vector<std::uint8_t> &) { return true; }
 
 #endif
