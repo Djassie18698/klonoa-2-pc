@@ -23,7 +23,7 @@ portable="$PWD/tools/portable"
 [ ! -d "$portable/llvm-mingw" ] || PATH="$PATH:$portable/llvm-mingw/bin:$portable/cmake/bin:$portable/ninja:$portable/python"
 # No folder of this PC in the program, and one processor for all: AVX2, never "what this PC has"
 compiler=$(cygpath -m "$(dirname "$(dirname "$(command -v clang++)")")")
-export CXXFLAGS="-ffile-prefix-map=$root/= -ffile-prefix-map=$compiler/=llvm-mingw/" PS2_AVX2=1
+export CXXFLAGS="\"-ffile-prefix-map=$root/=\" \"-ffile-prefix-map=$compiler/=llvm-mingw/\"" PS2_AVX2=1
 . scripts/cxx.sh
 build="build/release-$name"
 rm -rf "$build"
