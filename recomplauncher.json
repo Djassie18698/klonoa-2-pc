@@ -157,17 +157,17 @@
       "id": "aspect",
       "label": "Picture shape",
       "in": "args",
-      "help": "16:9 tells the game it is on a widescreen TV. 4:3 is the shape of old TVs.",
+      "help": "The game starts in 4:3. For a true 16:9 picture, first set Display to Widescreen in the game (Extras > Options > Game Settings), then choose 16:9 here.",
       "choices": [
         {
-          "label": "16:9 (default)",
+          "label": "4:3 (default)",
           "args": []
         },
         {
-          "label": "4:3",
+          "label": "16:9 (with Display: Widescreen in the game)",
           "args": [
             "--aspect",
-            "4:3"
+            "16:9"
           ]
         }
       ]

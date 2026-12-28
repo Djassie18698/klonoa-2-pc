@@ -18,12 +18,15 @@ Checked with scripted runs, not yet played through by hand:
 - Boot, intro films, title, main menu.
 - Quick Play: character select, event select, a race.
 - The Tour: new profile, character creator, the first race.
+- Two-player split screen (Quick Play), Extras (options, credits).
 - Saving: a new memory card file starts formatted, and the game's autosave writes to it.
-- 60 fps with sound, 16:9, 1x to 6x the PS2's resolution with the Direct3D 11 renderer (PCSX2's renderer is the fallback).
+- Races at the game's own 30 pictures per second (menus 60) with sound, 1x to 6x the PS2's resolution with the Direct3D 11 renderer (PCSX2's renderer is the fallback).
 
 ## What is not done or not checked
 
-- Two-player modes, later Tour events, the ending and Extras have not been tried.
+- Later Tour events, the ending, the videos and cheats in Extras have not been tried.
+- The picture is 4:3 at first. For true 16:9, set Display to Widescreen in the game (Extras > Options > Game Settings)
+  and choose 16:9 in the launcher (or start with `--aspect 16:9`). The port does not switch this by itself yet.
 - Sound has only been checked for gaps by numbers, not by ear.
 - The game loads part of its own code while it runs (stored compressed in its data files). That code is not translated
   ahead of time: the program compiles it to x86-64 in memory the first time it is used.
@@ -49,7 +52,7 @@ On Windows in Git Bash, with your own disc image:
 bash scripts/port.sh ssxtour <your disc image> --native-only --no-explore --widescreen
 ```
 
-then start `Play SSX on Tour.cmd`. `bash scripts/make_release.sh v0.1.0 <your disc image>` makes the release zip.
+then start `Play SSX on Tour.cmd`. `bash scripts/make_release.sh v0.1.1 <your disc image>` makes the release zip.
 
 ## License
 
