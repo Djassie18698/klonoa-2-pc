@@ -1075,6 +1075,14 @@ void poll_port(int port) {
         stick(pad, SDL_CONTROLLER_AXIS_LEFTX, SDL_CONTROLLER_AXIS_LEFTY, lx, ly);
         stick(pad, SDL_CONTROLLER_AXIS_RIGHTX, SDL_CONTROLLER_AXIS_RIGHTY, rx, ry);
     }
+    // PS2_STICK_DPAD=1: the left stick (and the keys that push it) presses the D-pad too. Klonoa 2 reads only the D-pad.
+    static const bool stick_dpad = ps2::os::env("PS2_STICK_DPAD") == "1";
+    if (stick_dpad) {
+        static unsigned held[4] = {};
+        const unsigned d = held[port] = stick_map::dpad(lx, ly, held[port]);
+        if (!(pressed & (kUp | kDown | kLeft | kRight)))  // the D-pad itself goes first
+            pressed |= (d & 1u ? kUp : 0) | (d & 2u ? kRight : 0) | (d & 4u ? kDown : 0) | (d & 8u ? kLeft : 0);
+    }
     if (g_menu.is_open()) g_block_input[port] = true;
     if (g_block_input[port]) {
         if (!pressed) g_block_input[port] = false;  // all let go: from the next pass on the game gets this port again

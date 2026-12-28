@@ -1,3 +1,4 @@
+#include "spu2.hpp"
 #include "kernel.hpp"
 #include "sif.hpp"
 
@@ -90,7 +91,7 @@ void install_cdvdfsv() {
     g_stream_banks = 0;
     register_job(kJobFsvRead, [](const Job &j) {
         if (g_trace_hle) std::fprintf(stderr, "[cdvdfsv] stream write lsn %u count %u to 0x%08X\n", j.a, j.b, j.c);
-        if (!disc::ready(j.a, j.b)) {
+        if (!disc::ready(j.a, j.b) || spu2::first_stream_runs()) {
             schedule(now() + usec_to_cycles(1000), j);
             return;
         }

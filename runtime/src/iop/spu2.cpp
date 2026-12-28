@@ -1300,7 +1300,11 @@ void write_global(std::uint32_t off, std::uint32_t value) {
 // V_Core::Init and SPU2 reset): a sound driver that trusts one of them works. Mega Man X7 needs the block at 0xE870.
 constexpr std::uint32_t kIdleBlock = 0x2800;
 
+// How many auto-DMA blocks the driver has started since the reset (up to 2, which means "past the first").
+unsigned g_streams_started = 0;
+
 void reset() {
+    g_streams_started = 0;
     kernel::register_job(kernel::kJobSpuTick, [](const kernel::Job &j) { j.a == kTransferIrq ? check_irq(j.b, 1) : tick(); });
     std::fill(g_ram.begin(), g_ram.end(), 0);
     for (Core &k : g_cores) {
@@ -1399,6 +1403,12 @@ void align_input(Core &k) {
 
 }
 
+// Klonoa 2 clears its stream buffer at start-up with one 64 KB block of silence (0.34 s), reads the first sound bank from the disc and then
+// uploads it on the same core. libsd cannot do both at once: the upload is dropped and the driver waits for its end for ever. On the console
+// the drive needs longer than the silence; here the read is done in 0.13 s. So a read of the EE waits for that first block (cdvdfsv.cpp).
+// Only the first one, so it happens once and later loading stays fast.
+bool first_stream_runs() { return g_streams_started == 1 && (!g_cores[0].transfers.empty() || !g_cores[1].transfers.empty()); }
+
 void dma(int core, std::uint32_t madr, std::uint32_t words, bool to_spu, int channel) {
     keep_ticking();
     Core &k = g_cores[core];
@@ -1408,6 +1418,7 @@ void dma(int core, std::uint32_t madr, std::uint32_t words, bool to_spu, int cha
                                                         g_first_tick ? static_cast<double>(kernel::now() - g_first_tick) / 36864000.0 : 0.0, k.input_count, k.transfers.size());
         if (!k.input_count && k.transfers.empty()) align_input(k);
         k.transfers.push_back(Transfer{madr, words * 4, channel});
+        if (g_streams_started < 2) ++g_streams_started;
         feed_input(core);
         return;
     }

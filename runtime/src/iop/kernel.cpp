@@ -644,6 +644,13 @@ void move_hle_stubs(const std::vector<std::pair<std::uint32_t, std::uint32_t>> &
 }
 
 bool register_library(const std::string &name, std::uint32_t table) {
+    // The SIF command library is always resident here: the runtime itself stands in for it, together with sifman and the EE's side.
+    // A console that booted an IOPRP image has the image's SIFCMD resident too, so a second copy from the disc is refused and leaves
+    // (Klonoa 2 loads M/SIFCMD.IRX after a reboot with an image holding the same module). Accepting it took every later RPC away.
+    if (name == "sifcmd" && g_hle_versions.count(name)) {
+        if (g_trace_modules) std::fprintf(stderr, "[iop] library sifcmd: the runtime's own is resident, refused\n");
+        return false;
+    }
     const std::uint16_t new_ver = read16(table + 8);
     if (const auto it = g_libraries.find(name); it != g_libraries.end()) {
         const std::uint16_t old_ver = read16(it->second + 8);

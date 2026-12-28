@@ -20,6 +20,7 @@ std::uint32_t read(std::uint32_t a, unsigned size);
 void write(std::uint32_t a, std::uint32_t v, unsigned size);
 void dma(int core, std::uint32_t madr, std::uint32_t words, bool to_spu, int channel);
 void dma_stop(int core);
+bool first_stream_runs();  // the first auto-DMA block since the sound chip's reset is still going in (see dma())
 void dump_audio(const char *path);
 void dump_voices();
 // The sound lines of the F9 problem report: voices started, sound data loaded, the stream, volumes, loudness, and a

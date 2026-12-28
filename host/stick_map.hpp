@@ -27,4 +27,16 @@ inline void to_bytes(int vx, int vy, std::uint8_t &x, std::uint8_t &y) {
     y = byte(vy);
 }
 
+// The left stick as the D-pad, for games that only read the D-pad (PS2_STICK_DPAD=1). Bits: 1 up, 2 right, 4 down, 8 left.
+// A direction starts at 45 % of the way and holds until the stick is back at 30 %, so it does not flicker at the edge. Left and right get
+// the wider part of the circle: a push up to 35 degrees off the horizontal walks without also pressing up or down.
+inline unsigned dpad(std::uint8_t bx, std::uint8_t by, unsigned before) {
+    const int x = bx - 0x80, y = by - 0x80, ax = std::abs(x), ay = std::abs(y);
+    if (std::max(ax, ay) < (before ? 38 : 57)) return 0;
+    unsigned now = 0;
+    if (ax * 10 >= ay * 4) now |= x > 0 ? 2u : 8u;  // all but 22 degrees round straight up and down
+    if (ay * 10 >= ax * 7) now |= y > 0 ? 4u : 1u;
+    return now;
+}
+
 }  // namespace stick_map
