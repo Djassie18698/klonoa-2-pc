@@ -7,7 +7,7 @@ With RecompLauncher: pick your disc image and press Set Up, then Play.
 Without it: unpack this folder somewhere you can write, drop your disc image onto SSXOnTour.exe, and from then on start SSXOnTour.exe.
 The image becomes game\disc.iso (no extra space on the same drive); saves, keys.ini and logs are in the folder "data". Your saves are on the memory card file data\saves\card.ps2.
 
-For a 16:9 picture set Display to Widescreen in the game (Extras, Options, Game Settings) and start with --aspect 16:9
+The picture is 16:9: the port sets the game's Display option to Widescreen by itself. For 4:3 start with --aspect 4:3
 (RecompLauncher: Picture shape).
 F1 opens the settings, F11 switches full screen.
 You need Windows 10 or 11 (64-bit), a processor with AVX2 (Intel Core from 2013, most AMD from 2015) and a graphics card
@@ -17,6 +17,6 @@ Source and license
 This program is under the GNU GPL, version 3 (LICENSE.txt); parts of others are named in the folder licenses. It was built from
   @REPO@/tree/@COMMIT@
 with scripts/make_release.sh. The game's code in it was translated from the disc by the recompiler in that source. To build it
-yourself from your own disc image, download that source and run: bash scripts/make_release.sh v0.1.1 <your disc image>
+yourself from your own disc image, download that source and run: bash scripts/make_release.sh v0.1.2 <your disc image>
 
 This is a fan project. It is not made or approved by the owners of the game.

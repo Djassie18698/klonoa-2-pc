@@ -21,14 +21,13 @@ Checked with scripted runs, not yet played through by hand:
 - Two-player split screen (Quick Play).
 - Extras: options, videos, music playlist, cheat code entry, credits.
 - After a race: the results screen, the Tour's trail map and the gear shop.
+- True 16:9: the port switches the game's own Display option to Widescreen (4:3 is a setting).
 - Saving: a new memory card file starts formatted, and the game's autosave writes to it.
 - Races at the game's own 30 pictures per second (menus 60) with sound, 1x to 6x the PS2's resolution with the Direct3D 11 renderer (PCSX2's renderer is the fallback).
 
 ## What is not done or not checked
 
 - Later Tour events and the ending have not been reached: the scripted rider loses the first race.
-- The picture is 4:3 at first. For true 16:9, set Display to Widescreen in the game (Extras > Options > Game Settings)
-  and choose 16:9 in the launcher (or start with `--aspect 16:9`). The game keeps this setting on the memory card, so it is a one-time step.
 - Sound has only been checked for gaps by numbers, not by ear.
 - The game loads part of its own code while it runs (stored compressed in its data files). That code is not translated
   ahead of time: the program compiles it to x86-64 in memory the first time it is used.
@@ -54,7 +53,7 @@ On Windows in Git Bash, with your own disc image:
 bash scripts/port.sh ssxtour <your disc image> --native-only --no-explore --widescreen
 ```
 
-then start `Play SSX on Tour.cmd`. `bash scripts/make_release.sh v0.1.1 <your disc image>` makes the release zip.
+then start `Play SSX on Tour.cmd`. `bash scripts/make_release.sh v0.1.2 <your disc image>` makes the release zip.
 
 ## License
 

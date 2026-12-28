@@ -157,17 +157,17 @@
       "id": "aspect",
       "label": "Picture shape",
       "in": "args",
-      "help": "The game starts in 4:3. For a true 16:9 picture, first set Display to Widescreen in the game (Extras > Options > Game Settings), then choose 16:9 here.",
+      "help": "16:9 is a true wide picture: the port switches the game's own Display option to Widescreen. F1 in the game switches it too.",
       "choices": [
         {
-          "label": "4:3 (default)",
+          "label": "16:9 (default)",
           "args": []
         },
         {
-          "label": "16:9 (with Display: Widescreen in the game)",
+          "label": "4:3",
           "args": [
             "--aspect",
-            "16:9"
+            "4:3"
           ]
         }
       ]

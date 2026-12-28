@@ -197,9 +197,9 @@ bool ps2::release::begin(std::vector<std::string> &args, int &exit_code) {
     place.part = place.folder / "disc.iso.part";
     place.ready = place.folder / "ready.txt";
 
-    // 4:3 unless asked: the game starts with its own Display option on Normal, and a 4:3 picture shown as 16:9 would be stretched.
-    // --aspect 16:9 is for players who set Display to Widescreen in the game (Extras > Options > Game Settings).
-    bool setup = false, play = true, wide = false;
+    // 16:9 unless asked: the port sets the game's own Display option (Extras > Options > Game Settings) to Widescreen while the
+    // picture is 16:9 and back to Normal while it is 4:3. The option is one word, kept twice: 0 Normal, 1 Letterbox, 2 Widescreen.
+    bool setup = false, play = true, wide = true;
     std::string given, window = lower(os::env("RECOMPLAUNCHER_MODE")) == "bigpicture" ? "--fullscreen" : "--window";
     std::vector<std::string> rest;
     for (std::size_t i = 1; i < args.size(); ++i) {
@@ -216,7 +216,7 @@ bool ps2::release::begin(std::vector<std::string> &args, int &exit_code) {
         else if (a == "--game" && more) given = args[++i];
         else if (a == "--scale" && more) os::set_env("PS2_SCALE", args[++i]);
         else if (a == "--renderer" && more) os::set_env("PS2_GS", args[++i]);
-        else if (a == "--aspect" && more) wide = args[++i] == "16:9";
+        else if (a == "--aspect" && more) wide = args[++i] != "4:3";
         else if (a == "--aniso" && more) os::set_env("PS2_ANISO", args[++i]);
         else if (a == "--windowed" || a == "--window") window = "--window";
         else if (a == "--fullscreen") window = a;
@@ -253,6 +253,16 @@ bool ps2::release::begin(std::vector<std::string> &args, int &exit_code) {
     set_default("PS2_IOP_LIVE", os::utf8(data / "cache" / "iop-live"));
     set_default("PS2_EE_LIVE", os::utf8(data / "cache" / "ee-live"));
     args = {args[0], "--disc", os::utf8(place.image), window, "--game-dir", os::utf8(data), "--memcard", os::utf8(data / "saves" / "card.ps2")};
+    {
+        const fs::path words = data / "cache" / "widescreen.txt";
+        fs::create_directories(words.parent_path(), error);
+        if (std::FILE *f = os::open(os::utf8(words), "w")) {
+            std::fputs("1 005ADF80 4 2\n1 005AE588 4 2\n", f);
+            std::fclose(f);
+            args.push_back("--widescreen-patches");
+            args.push_back(os::utf8(words));
+        }
+    }
     if (wide) args.push_back("--widescreen");
     args.insert(args.end(), rest.begin(), rest.end());
     return false;
