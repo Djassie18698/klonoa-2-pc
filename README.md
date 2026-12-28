@@ -18,15 +18,17 @@ Checked with scripted runs, not yet played through by hand:
 - Boot, intro films, title, main menu.
 - Quick Play: character select, event select, a race.
 - The Tour: new profile, character creator, the first race.
-- Two-player split screen (Quick Play), Extras (options, credits).
+- Two-player split screen (Quick Play).
+- Extras: options, videos, music playlist, cheat code entry, credits.
+- After a race: the results screen, the Tour's trail map and the gear shop.
 - Saving: a new memory card file starts formatted, and the game's autosave writes to it.
 - Races at the game's own 30 pictures per second (menus 60) with sound, 1x to 6x the PS2's resolution with the Direct3D 11 renderer (PCSX2's renderer is the fallback).
 
 ## What is not done or not checked
 
-- Later Tour events, the ending, the videos and cheats in Extras have not been tried.
+- Later Tour events and the ending have not been reached: the scripted rider loses the first race.
 - The picture is 4:3 at first. For true 16:9, set Display to Widescreen in the game (Extras > Options > Game Settings)
-  and choose 16:9 in the launcher (or start with `--aspect 16:9`). The port does not switch this by itself yet.
+  and choose 16:9 in the launcher (or start with `--aspect 16:9`). The game keeps this setting on the memory card, so it is a one-time step.
 - Sound has only been checked for gaps by numbers, not by ear.
 - The game loads part of its own code while it runs (stored compressed in its data files). That code is not translated
   ahead of time: the program compiles it to x86-64 in memory the first time it is used.
