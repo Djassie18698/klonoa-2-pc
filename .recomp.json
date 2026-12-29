@@ -1,0 +1,28 @@
+{
+  "$schema": "https://recomp.fyi/schema/v1.json",
+  "game": "Klonoa 2: Lunatea's Veil",
+  "wikidata": "Q1316321",
+  "system": "PS2",
+  "type": "recomp",
+  "original": {
+    "region": "USA",
+    "serial": "SLUS-20151",
+    "sha1": "d46e0e090f33c324c691ccbadc3cc1b16f405b8a",
+    "crc32": "b2affa86",
+    "size": 1302233088
+  },
+  "project": "Klonoa 2: Lunatea's Veil, PC recompilation",
+  "status": "in-progress",
+  "targets": ["Windows"],
+  "toolchain": "ps2-native-recomp",
+  "approach": "Static recompilation of the PS2 program to C++, with PC code for the PS2 hardware and PCSX2's renderer",
+  "maintainers": [
+    { "name": "Djassie18698", "link": "https://github.com/Djassie18698" }
+  ],
+  "launchers": [{ "path": "recomplauncher.json", "format": "recomplauncher" }],
+  "help": [
+    "Playing past the first part of the first level by hand and reporting where it stops",
+    "Checking the sound by ear"
+  ],
+  "notes": "Early work in progress; a first Windows build is on the releases page. Boot, intro, title, making a save file, the opening cutscenes and part of the first level work at full speed, checked with scripted runs only. Everything after that is untested, loading a save is untested, and the picture is 4:3 only. You need your own disc image; the repository holds no game data."
+}
