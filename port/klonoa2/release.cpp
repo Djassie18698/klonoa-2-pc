@@ -4,7 +4,7 @@
 //                                                  keeps it as game\disc.iso (a second name for the same file where the drive can, else
 //                                                  a copy; a .chd is unpacked). No window, no questions, "progress" lines.
 //   Klonoa2.exe <disc image>                    the same, then the game (an image dropped on the program)
-//   Klonoa2.exe [--scale 1..6 or auto] [--renderer native or pcsx2] [--windowed or --fullscreen] [ps2run's own arguments]   the game
+//   Klonoa2.exe [--scale 1..6 or auto] [--renderer native or pcsx2] [--picture 16:9 or 4:3] [--windowed or --fullscreen] [ps2run's own arguments]   the game
 //
 // Saves, keys.ini, logs and caches go to RECOMPLAUNCHER_DATA, or to the folder "data" next to the program without a launcher.
 // With a program file or --disc among the arguments the program is an ordinary ps2run.
@@ -196,7 +196,7 @@ bool ps2::release::begin(std::vector<std::string> &args, int &exit_code) {
     place.part = place.folder / "disc.iso.part";
     place.ready = place.folder / "ready.txt";
 
-    bool setup = false, play = true;
+    bool setup = false, play = true, wide = true;
     std::string given, window = lower(os::env("RECOMPLAUNCHER_MODE")) == "bigpicture" ? "--fullscreen" : "--window";
     std::vector<std::string> rest;
     for (std::size_t i = 1; i < args.size(); ++i) {
@@ -214,6 +214,7 @@ bool ps2::release::begin(std::vector<std::string> &args, int &exit_code) {
         else if (a == "--scale" && more) os::set_env("PS2_SCALE", args[++i]);
         else if (a == "--renderer" && more) os::set_env("PS2_GS", args[++i]);
         else if (a == "--aniso" && more) os::set_env("PS2_ANISO", args[++i]);
+        else if (a == "--picture" && more) wide = args[++i] != "4:3";
         else if (a == "--windowed" || a == "--window") window = "--window";
         else if (a == "--fullscreen") window = a;
         else rest.push_back(a);
@@ -252,6 +253,7 @@ bool ps2::release::begin(std::vector<std::string> &args, int &exit_code) {
     set_default("PS2_IOP_LIVE", os::utf8(data / "cache" / "iop-live"));
     set_default("PS2_EE_LIVE", os::utf8(data / "cache" / "ee-live"));
     args = {args[0], "--disc", os::utf8(place.image), window, "--game-dir", os::utf8(data), "--memcard", os::utf8(data / "saves" / "card.ps2")};
+    if (wide) args.push_back("--widescreen");  // widescreen.cpp; a choice made in the F1 menu (keys.ini) wins over it
     args.insert(args.end(), rest.begin(), rest.end());
     return false;
 }

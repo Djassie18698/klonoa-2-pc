@@ -24,5 +24,5 @@
     "Playing past the first part of the first level by hand and reporting where it stops",
     "Checking the sound by ear"
   ],
-  "notes": "Early work in progress; a first Windows build is on the releases page. Boot, intro, title, making a save file, the opening cutscenes and part of the first level work at full speed, checked with scripted runs only. Everything after that is untested, loading a save is untested, and the picture is 4:3 only. You need your own disc image; the repository holds no game data."
+  "notes": "Early work in progress; a first Windows build is on the releases page. Boot, intro, title, making a save file, the opening cutscenes and part of the first level work at full speed, checked with scripted runs only. Everything after that is untested, and loading a save is untested. The picture is 16:9 or 4:3. You need your own disc image; the repository holds no game data."
 }

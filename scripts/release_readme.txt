@@ -8,7 +8,7 @@ Without it: unpack this folder somewhere you can write, drop your disc image ont
 The image becomes game\disc.iso (no extra space on the same drive); saves, keys.ini and logs are in the folder "data". Your saves are on the memory card file data\saves\card.ps2.
 
 This is an early version: only the start of the game, up to and including part of the first level, has been tested.
-The left stick of a controller works as the D-pad. The picture is 4:3, as on the console.
+The left stick of a controller works as the D-pad. The picture is 16:9; F1 switches it to the console's 4:3.
 F1 opens the settings, F11 switches full screen.
 You need Windows 10 or 11 (64-bit), a processor with AVX2 (Intel Core from 2013, most AMD from 2015) and a graphics card
 with Direct3D 11.

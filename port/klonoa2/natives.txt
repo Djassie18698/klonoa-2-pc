@@ -1,0 +1,6 @@
+# Klonoa 2: Lunatea's Veil (USA, SLUS-20151): where native code may take over (runtime/include/ps2/native.hpp).
+# One address a line, then the name the native code gives it. scripts/port.sh hands this file to eerecomp --natives
+# unless games/klonoa2/natives.txt exists. Addresses are those of the boot program SLUS_201.51.
+
+# ---- widescreen (widescreen.cpp) ----
+00305308 sceVu0ViewScreenMatrix(matrix, scrz, ax, ay, cx, cy, zmin, zmax, nearz, farz)

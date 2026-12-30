@@ -19,6 +19,7 @@ Checked with scripted runs, **not yet played through by hand**:
 - The opening cutscenes.
 - Part of the first level, Sea of Tears: running, jumping, gems, enemies, damage, losing a life, pause.
 - Full speed there (60 pictures per second), at 1x to 6x the PS2's resolution with PCSX2's renderer.
+- A 16:9 picture that shows more at the sides, on by default. F1 switches between 16:9 and 4:3 while playing. (In the source since v0.1.0: that download is 4:3 only.)
 - Controllers: the game itself reads only the D-pad, so the left stick presses the D-pad as well.
 
 ## What is not done or not checked
@@ -27,7 +28,8 @@ Checked with scripted runs, **not yet played through by hand**:
 - Loading a save.
 - Sound has only been checked for gaps by numbers, not by ear.
 - One graphics effect in the storm-at-sea cutscene does not run as it should; the water there may look wrong.
-- 4:3 picture only.
+- In 16:9 the flat parts of the picture (letters, menus, text boxes) are stretched. Levels after the first are not checked in 16:9. The intro
+  shows a black patch at the left edge for about 10 pictures, where the game has no sky.
 - Windows only. Only the US disc (SLUS-20151) is supported.
 
 ## Installing it with RecompLauncher

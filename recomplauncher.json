@@ -130,6 +130,25 @@
       ]
     },
     {
+      "id": "picture",
+      "label": "Picture",
+      "in": "args",
+      "help": "16:9 shows more of the world at the sides. F1 switches it in the game, and a choice made there is kept and wins over this one.",
+      "choices": [
+        {
+          "label": "16:9 (default)",
+          "args": []
+        },
+        {
+          "label": "4:3, the console's own",
+          "args": [
+            "--picture",
+            "4:3"
+          ]
+        }
+      ]
+    },
+    {
       "id": "window",
       "label": "Window",
       "in": "args",
