@@ -19,8 +19,8 @@ Checked with scripted runs, **not yet played through by hand**:
 - The opening cutscenes.
 - Part of the first level, Sea of Tears: running, jumping, gems, enemies, damage, losing a life, pause.
 - Full speed there (60 pictures per second), at 1x to 6x the PS2's resolution with PCSX2's renderer.
-  Slower processors: v0.1.0 fell below full speed wherever there is open water (level 1, the storm cutscene). That is fixed in the source since.
-- A 16:9 picture that shows more at the sides, on by default. F1 switches between 16:9 and 4:3 while playing. (In the source since v0.1.0: that download is 4:3 only.)
+  v0.1.0 could fall below full speed on slower processors wherever there is open water (level 1, the storm cutscene). That is fixed in v0.1.1.
+- A 16:9 picture that shows more at the sides, on by default. F1 switches between 16:9 and 4:3 while playing. (New in v0.1.1.)
 - Controllers: the game itself reads only the D-pad, so the left stick presses the D-pad as well.
 
 ## What is not done or not checked
@@ -50,7 +50,7 @@ On Windows in Git Bash, with your own disc image:
 bash scripts/port.sh klonoa2 <your disc image> --native-only
 ```
 
-then start `Play Klonoa 2.cmd`. `bash scripts/make_release.sh v0.1.0 <your disc image>` makes the release zip.
+then start `Play Klonoa 2.cmd`. `bash scripts/make_release.sh v0.1.1 <your disc image>` makes the release zip.
 The vector unit programs the game loads while it runs are recorded in `games/klonoa2/vu0` as you play and compiled in by the
 next build. The released program was also given function start addresses (`games/klonoa2/entries.txt`, optional) worked out
 with the symbol list of the [Klonoa 2 decompilation](https://github.com/SalustLab/klonoa2_decomp). That list is not included.
