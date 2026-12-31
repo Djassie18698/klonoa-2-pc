@@ -1797,12 +1797,16 @@ std::string generate_as(const Program &p0, std::string &name, const std::vector<
     return o;
 }
 
-// The C++ of a program, or an empty `name` when it is left to the interpreter. A VU1 program is tried in the ordinary way first, so whatever
-// was compiled before the second way (vu1_returns) came along keeps its code byte for byte.
+// The C++ of a program, or an empty `name` when it is left to the interpreter. A VU1 program with calls keeps them in one function when that
+// is possible (vu1_returns). In the ordinary way every JR leaves the function, and where the next program starts with results still in the
+// pipeline the interpreter takes over for all the rest (packet_waits in vu_micro.cpp). Klonoa 2's water calls subroutines in a loop over a grid
+// of 39 by 29 cells: the interpreter ran about 560,000 instructions of it in every picture, 10 ms on a Ryzen 9800X3D.
 std::string generate(const Program &p, std::string &name, const std::vector<Program> *peers = nullptr) {
-    std::string body = generate_as(p, name, peers, false);
-    if (name.empty() && p.unit == 1) body = generate_as(p, name, peers, true);
-    return body;
+    if (p.unit == 1) {
+        std::string body = generate_as(p, name, peers, true);
+        if (!name.empty()) return body;
+    }
+    return generate_as(p, name, peers, false);
 }
 
 }
@@ -1836,7 +1840,8 @@ namespace ps2::vurecomp {
 // 38: a VU1 program the generator refused is tried again with the calls (BAL) and returns (JR) in its own code kept in one function.
 // 39: the result of the EFU reaches P when its latency is over; an MFP before that reads the one before.
 // 40: a result still in the EFU at a jump that hands its pipeline over (interpret_pipe) goes with it instead of into P at once.
-const char *const kGeneratorVersion = "vurecomp 40";
+// 41: the calls and returns of a VU1 program are kept in one function whenever that is possible, not only when the ordinary way is refused.
+const char *const kGeneratorVersion = "vurecomp 41";
 
 // The key a program is built and found under, worked out from its code: VU0 keeps program_key (the address counts), VU1 has program_key_moved
 // (the same code at any address is one program). A recording of the old kind (VU1, its name holds a key that counted the address) is a
