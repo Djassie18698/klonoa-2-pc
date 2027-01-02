@@ -12,6 +12,7 @@
 #include <cstdio>
 #include <directx/d3d12.h>
 #include <string_view>
+#include <mutex>
 #include <unordered_map>
 #include <vector>
 
@@ -113,7 +114,12 @@ private:
 		ID3D12Device* device, const CacheIndexKey& key, const D3D12_GRAPHICS_PIPELINE_STATE_DESC& gpdesc);
 	ComPtr<ID3D12PipelineState> CompileAndAddPipeline(
 		ID3D12Device* device, const CacheIndexKey& key, const D3D12_COMPUTE_PIPELINE_STATE_DESC& gpdesc);
+	// The stored driver copy of a pipeline; false: there is none (or it cannot be read).
+	bool ReadPipelineBlob(const CacheIndexKey& key, ComPtr<ID3DBlob>& blob);
 	bool AddPipelineToBlob(const CacheIndexKey& key, ID3D12PipelineState* pso);
+
+	// The warm-up (GSDevice12::WarmTFXPipelines) asks from several threads: held for the indexes and the files, not while anything is compiled.
+	std::mutex m_lock;
 
 	std::FILE* m_shader_index_file = nullptr;
 	std::FILE* m_shader_blob_file = nullptr;

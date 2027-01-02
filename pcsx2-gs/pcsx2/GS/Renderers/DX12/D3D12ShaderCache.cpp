@@ -397,9 +397,13 @@ D3D12ShaderCache::ComPtr<ID3DBlob> D3D12ShaderCache::GetShaderBlob(EntryType typ
 	const D3D_SHADER_MACRO* macros /* = nullptr */, const char* entry_point /* = "main" */)
 {
 	const auto key = GetShaderCacheKey(type, shader_code, macros, entry_point);
+	std::unique_lock lock(m_lock);
 	auto iter = m_shader_index.find(key);
 	if (iter == m_shader_index.end())
+	{
+		lock.unlock();
 		return CompileAndAddShaderBlob(key, shader_code, macros, entry_point);
+	}
 
 	ComPtr<ID3DBlob> blob;
 	HRESULT hr = D3DCreateBlob(iter->second.blob_size, blob.put());
@@ -418,29 +422,23 @@ D3D12ShaderCache::ComPtr<ID3D12PipelineState> D3D12ShaderCache::GetPipelineState
 {
 	const auto key = GetPipelineCacheKey(desc);
 
-	auto iter = m_pipeline_index.find(key);
-	if (iter == m_pipeline_index.end())
-		return CompileAndAddPipeline(device, key, desc);
-
 	ComPtr<ID3DBlob> blob;
-	HRESULT hr = D3DCreateBlob(iter->second.blob_size, blob.put());
-	if (FAILED(hr) || std::fseek(m_pipeline_blob_file, iter->second.file_offset, SEEK_SET) != 0 ||
-		std::fread(blob->GetBufferPointer(), 1, iter->second.blob_size, m_pipeline_blob_file) != iter->second.blob_size)
-	{
-		Console.Error("Read blob from file failed");
-		return {};
-	}
+	if (!ReadPipelineBlob(key, blob))
+		return CompileAndAddPipeline(device, key, desc);
 
 	D3D12_GRAPHICS_PIPELINE_STATE_DESC desc_with_blob(desc);
 	desc_with_blob.CachedPSO.pCachedBlob = blob->GetBufferPointer();
 	desc_with_blob.CachedPSO.CachedBlobSizeInBytes = blob->GetBufferSize();
 
 	ComPtr<ID3D12PipelineState> pso;
-	hr = device->CreateGraphicsPipelineState(&desc_with_blob, IID_PPV_ARGS(pso.put()));
+	HRESULT hr = device->CreateGraphicsPipelineState(&desc_with_blob, IID_PPV_ARGS(pso.put()));
 	if (FAILED(hr))
 	{
 		Console.Warning("Creating cached PSO failed: %08X. Invalidating cache.", hr);
-		InvalidatePipelineCache();
+		{
+			std::lock_guard lock(m_lock);
+			InvalidatePipelineCache();
+		}
 		pso = CompileAndAddPipeline(device, key, desc);
 	}
 
@@ -452,29 +450,23 @@ D3D12ShaderCache::ComPtr<ID3D12PipelineState> D3D12ShaderCache::GetPipelineState
 {
 	const auto key = GetPipelineCacheKey(desc);
 
-	auto iter = m_pipeline_index.find(key);
-	if (iter == m_pipeline_index.end())
-		return CompileAndAddPipeline(device, key, desc);
-
 	ComPtr<ID3DBlob> blob;
-	HRESULT hr = D3DCreateBlob(iter->second.blob_size, blob.put());
-	if (FAILED(hr) || std::fseek(m_pipeline_blob_file, iter->second.file_offset, SEEK_SET) != 0 ||
-		std::fread(blob->GetBufferPointer(), 1, iter->second.blob_size, m_pipeline_blob_file) != iter->second.blob_size)
-	{
-		Console.Error("Read blob from file failed");
-		return {};
-	}
+	if (!ReadPipelineBlob(key, blob))
+		return CompileAndAddPipeline(device, key, desc);
 
 	D3D12_COMPUTE_PIPELINE_STATE_DESC desc_with_blob(desc);
 	desc_with_blob.CachedPSO.pCachedBlob = blob->GetBufferPointer();
 	desc_with_blob.CachedPSO.CachedBlobSizeInBytes = blob->GetBufferSize();
 
 	ComPtr<ID3D12PipelineState> pso;
-	hr = device->CreateComputePipelineState(&desc_with_blob, IID_PPV_ARGS(pso.put()));
+	HRESULT hr = device->CreateComputePipelineState(&desc_with_blob, IID_PPV_ARGS(pso.put()));
 	if (FAILED(hr))
 	{
 		Console.Warning("Creating cached PSO failed: %08X. Invalidating cache.", hr);
-		InvalidatePipelineCache();
+		{
+			std::lock_guard lock(m_lock);
+			InvalidatePipelineCache();
+		}
 		pso = CompileAndAddPipeline(device, key, desc);
 	}
 
@@ -507,6 +499,7 @@ D3D12ShaderCache::ComPtr<ID3DBlob> D3D12ShaderCache::CompileAndAddShaderBlob(
 	if (!blob)
 		return {};
 
+	std::lock_guard lock(m_lock);
 	if (!m_shader_blob_file || std::fseek(m_shader_blob_file, 0, SEEK_END) != 0)
 		return blob;
 
@@ -572,8 +565,27 @@ D3D12ShaderCache::ComPtr<ID3D12PipelineState> D3D12ShaderCache::CompileAndAddPip
 	return pso;
 }
 
+bool D3D12ShaderCache::ReadPipelineBlob(const CacheIndexKey& key, ComPtr<ID3DBlob>& blob)
+{
+	std::lock_guard lock(m_lock);
+	const auto iter = m_pipeline_index.find(key);
+	if (iter == m_pipeline_index.end())
+		return false;
+
+	if (FAILED(D3DCreateBlob(iter->second.blob_size, blob.put())) ||
+		std::fseek(m_pipeline_blob_file, iter->second.file_offset, SEEK_SET) != 0 ||
+		std::fread(blob->GetBufferPointer(), 1, iter->second.blob_size, m_pipeline_blob_file) != iter->second.blob_size)
+	{
+		Console.Error("Read blob from file failed");
+		return false;
+	}
+
+	return true;
+}
+
 bool D3D12ShaderCache::AddPipelineToBlob(const CacheIndexKey& key, ID3D12PipelineState* pso)
 {
+	std::lock_guard lock(m_lock);
 	if (!m_pipeline_blob_file || std::fseek(m_pipeline_blob_file, 0, SEEK_END) != 0)
 		return false;
 

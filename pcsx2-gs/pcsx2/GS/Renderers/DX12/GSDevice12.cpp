@@ -23,11 +23,16 @@
 #include "common/StringUtil.h"
 #include "common/FileSystem.h"
 #include "common/Path.h"
+#include "common/Timer.h"
 
 #include "D3D12MemAlloc.h"
 #include "imgui.h"
 
+#include <atomic>
+#include <cstdlib>
 #include <sstream>
+#include <thread>
+#include <vector>
 #include <limits>
 
 #ifdef ENABLE_OGL_DEBUG
@@ -1113,6 +1118,8 @@ bool GSDevice12::Create(GSVSyncMode vsync_mode, bool allow_present_throttle)
 
 	if (!CompileImGuiPipeline())
 		return false;
+
+	WarmTFXPipelines();
 
 	InitializeState();
 	InitializeSamplers();
@@ -3356,6 +3363,12 @@ const ID3DBlob* GSDevice12::GetTFXVertexShader(GSHWDrawConfig::VSSelector sel)
 	if (it != m_tfx_vertex_shaders.end())
 		return it->second.get();
 
+	it = m_tfx_vertex_shaders.emplace(sel.key, CompileTFXVertexShader(sel)).first;
+	return it->second.get();
+}
+
+GSDevice12::ComPtr<ID3DBlob> GSDevice12::CompileTFXVertexShader(GSHWDrawConfig::VSSelector sel)
+{
 	ShaderMacro sm;
 	sm.AddMacro("VERTEX_SHADER", 1);
 	sm.AddMacro("VS_TME", sel.tme);
@@ -3364,9 +3377,7 @@ const ID3DBlob* GSDevice12::GetTFXVertexShader(GSHWDrawConfig::VSSelector sel)
 	sm.AddMacro("VS_EXPAND", static_cast<int>(sel.expand));
 
 	const char* entry_point = (sel.expand != GSHWDrawConfig::VSExpand::None) ? "vs_main_expand" : "vs_main";
-	ComPtr<ID3DBlob> vs(m_shader_cache.GetVertexShader(m_tfx_source, sm.GetPtr(), entry_point));
-	it = m_tfx_vertex_shaders.emplace(sel.key, std::move(vs)).first;
-	return it->second.get();
+	return m_shader_cache.GetVertexShader(m_tfx_source, sm.GetPtr(), entry_point);
 }
 
 const ID3DBlob* GSDevice12::GetTFXPixelShader(const GSHWDrawConfig::PSSelector& sel)
@@ -3375,6 +3386,12 @@ const ID3DBlob* GSDevice12::GetTFXPixelShader(const GSHWDrawConfig::PSSelector& 
 	if (it != m_tfx_pixel_shaders.end())
 		return it->second.get();
 
+	it = m_tfx_pixel_shaders.emplace(sel, CompileTFXPixelShader(sel)).first;
+	return it->second.get();
+}
+
+GSDevice12::ComPtr<ID3DBlob> GSDevice12::CompileTFXPixelShader(const GSHWDrawConfig::PSSelector& sel)
+{
 	ShaderMacro sm;
 	sm.AddMacro("PIXEL_SHADER", 1);
 	sm.AddMacro("PS_HAS_CONSERVATIVE_DEPTH", 1);
@@ -3443,9 +3460,7 @@ const ID3DBlob* GSDevice12::GetTFXPixelShader(const GSHWDrawConfig::PSSelector& 
 	sm.AddMacro("PS_ROV_COLOR", sel.rov_color);
 	sm.AddMacro("PS_ROV_DEPTH", static_cast<u32>(sel.rov_depth));
 
-	ComPtr<ID3DBlob> ps(m_shader_cache.GetPixelShader(m_tfx_source, sm.GetPtr(), "ps_main"));
-	it = m_tfx_pixel_shaders.emplace(sel, std::move(ps)).first;
-	return it->second.get();
+	return m_shader_cache.GetPixelShader(m_tfx_source, sm.GetPtr(), "ps_main");
 }
 
 GSDevice12::ComPtr<ID3D12PipelineState> GSDevice12::CreateTFXPipeline(const PipelineSelector& p)
@@ -3575,13 +3590,93 @@ GSDevice12::ComPtr<ID3D12PipelineState> GSDevice12::CreateTFXPipeline(const Pipe
 	return pipeline;
 }
 
+// The list a game's port sets (port/<game>/gs_pipelines.cpp): the pipelines the game is known to use, PipelineSelectors one after another.
+const unsigned char* ps2_gs_warm_list = nullptr;
+size_t ps2_gs_warm_bytes = 0;
+
+// Makes the pipelines of that list before the first picture. Made when a scene first needs one instead, a shader holds the game for 50 to
+// 250 ms, which breaks the sound too. Only the first start takes long (a second or two on several threads); later the files of
+// D3D12ShaderCache have them. A pipeline the list lacks, or of other settings, is made when it is needed, as ever.
+void GSDevice12::WarmTFXPipelines()
+{
+	const size_t count = ps2_gs_warm_bytes / sizeof(PipelineSelector);
+	if (count == 0)
+		return;
+
+	const Common::Timer timer;
+	std::vector<PipelineSelector> list(count);
+	std::memcpy(static_cast<void*>(list.data()), ps2_gs_warm_list, count * sizeof(PipelineSelector));
+
+	const auto parallel = [](size_t items, const auto& work) {
+		std::atomic<size_t> next{0};
+		const auto run = [&]() {
+			for (size_t i; (i = next.fetch_add(1)) < items;)
+				work(i);
+		};
+		std::vector<std::thread> threads;
+		const size_t wanted = std::min<size_t>(std::clamp<size_t>(std::thread::hardware_concurrency() / 2, 1, 8), items);
+		for (size_t i = 1; i < wanted; i++)
+			threads.emplace_back(run);
+		run();
+		for (std::thread& t : threads)
+			t.join();
+	};
+
+	// The shaders first, each once, so that CreateTFXPipeline only looks them up and the maps are not written by two threads.
+	std::vector<GSHWDrawConfig::VSSelector> vs;
+	std::vector<GSHWDrawConfig::PSSelector> ps;
+	for (const PipelineSelector& p : list)
+	{
+		GSHWDrawConfig::PSSelector pps{p.ps};
+		if (!p.bs.IsEffective(p.cms))
+			pps.no_color1 = true;
+		if (m_tfx_vertex_shaders.try_emplace(p.vs.key).second)
+			vs.push_back(p.vs);
+		if (m_tfx_pixel_shaders.try_emplace(pps).second)
+			ps.push_back(pps);
+	}
+	std::vector<ComPtr<ID3DBlob>> blobs(vs.size() + ps.size());
+	parallel(blobs.size(), [&](size_t i) {
+		blobs[i] = i < vs.size() ? CompileTFXVertexShader(vs[i]) : CompileTFXPixelShader(ps[i - vs.size()]);
+	});
+	for (size_t i = 0; i < vs.size(); i++)
+		m_tfx_vertex_shaders[vs[i].key] = std::move(blobs[i]);
+	for (size_t i = 0; i < ps.size(); i++)
+		m_tfx_pixel_shaders[ps[i]] = std::move(blobs[vs.size() + i]);
+
+	std::vector<ComPtr<ID3D12PipelineState>> pipelines(count);
+	parallel(count, [&](size_t i) { pipelines[i] = CreateTFXPipeline(list[i]); });
+	for (size_t i = 0; i < count; i++)
+	{
+		if (pipelines[i])
+			m_tfx_pipelines.emplace(list[i], std::move(pipelines[i]));
+	}
+	Console.WriteLn("D3D12: %zu known pipelines (%zu shaders) ready in %.0f ms", count, blobs.size(), timer.GetTimeMilliseconds());
+}
+
 const ID3D12PipelineState* GSDevice12::GetTFXPipeline(const PipelineSelector& p)
 {
 	auto it = m_tfx_pipelines.find(p);
 	if (it != m_tfx_pipelines.end())
 		return it->second.get();
 
+	const Common::Timer timer;
 	ComPtr<ID3D12PipelineState> pipeline(CreateTFXPipeline(p));
+	// PS2_GS_PIPELINES=<file>: every pipeline made during play is added to it, to make or extend a game's list (scripts/gs_pipelines.py)
+	static const char* const record = std::getenv("PS2_GS_PIPELINES");
+	if (record && *record)
+	{
+		if (std::FILE* f = FileSystem::OpenCFile(Path::ToNativePath(record).c_str(), "ab"))
+		{
+			std::fwrite(&p, sizeof(p), 1, f);
+			std::fclose(f);
+		}
+		else
+		{
+			Console.Error("PS2_GS_PIPELINES: %s cannot be written", record);
+		}
+		Console.WriteLn("D3D12: a pipeline made during play took %.1f ms", timer.GetTimeMilliseconds());
+	}
 	it = m_tfx_pipelines.emplace(p, std::move(pipeline)).first;
 	return it->second.get();
 }

@@ -2142,6 +2142,8 @@ bool audio_paced() {
 
 constexpr double kSteerMs = 90.0;  // the sound the clock-paced game keeps waiting for the device: enough that a device taking large blocks does not dip it under the stretcher's gap guard (~45 ms with a 20 ms frame), which would stretch the sound for no reason
 
+constexpr double kHoldMs = 400.0;  // more waiting than this holds the game (stretch.cpp drops new sound above 500)
+
 // Waits until the performance counter reaches `target`: sleeps while more than 2 ms are left, then spins, for a frame edge within
 // a few microseconds (SDL_Delay alone wakes up to a millisecond late, which is the unevenness this is meant to remove).
 void wait_until(std::uint64_t target) {
@@ -2162,7 +2164,10 @@ void pace() {
         g_pipe->frame(audio_seconds());
         const double started = audio_seconds();
         const double frequency = static_cast<double>(SDL_GetPerformanceFrequency());
-        const double steer = std::clamp((g_pipe->queued_ms() - kSteerMs) / kSteerMs * 0.02, -0.01, 0.01);
+        // After a long frame the stretched sound leaves far more waiting (~270 ms). 1% brings that down too slowly (it took over 15 s), so
+        // from 1.5 times kSteerMs on the frames get up to 5% longer, all alike; the sound itself keeps its speed.
+        const double over = g_pipe->queued_ms() / kSteerMs;
+        const double steer = std::clamp((over - 1.0) * 0.02, -0.01, 0.01) + std::clamp((over - 1.5) * 0.04, 0.0, 0.04);
         const auto period = static_cast<std::uint64_t>(frequency / (ps2::g_options.pal ? 50.0 : 60000.0 / 1001.0) * (1.0 + steer));
         const std::uint64_t now = SDL_GetPerformanceCounter();
         // more than two frames behind (a load, a hold): start counting again from now rather than rushing to catch up
@@ -2172,9 +2177,10 @@ void pace() {
         } else {
             g_last = now;
         }
-        // a device that takes far less than the game makes (or none at all) must still hold the game: the old wait, as a ceiling
+        // a device that takes far less than the game makes (or none at all) must still hold the game: the old wait, as a ceiling. It makes
+        // the frames as uneven as the device's blocks (six of 22 ms, one of 1 ms), so it is above what a single long frame leaves waiting.
         const double hold = audio_seconds();
-        while (g_pipe->queued_ms() > 3.0 * kSteerMs && audio_seconds() - hold < 1.0) SDL_Delay(1);
+        while (g_pipe->queued_ms() > kHoldMs && audio_seconds() - hold < 1.0) SDL_Delay(1);
         const double waited = audio_seconds() - started;
         g_pipe->note_wait(waited);
         note_audio();

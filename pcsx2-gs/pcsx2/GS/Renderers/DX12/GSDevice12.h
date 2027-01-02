@@ -473,6 +473,9 @@ private:
 
 	const ID3DBlob* GetTFXVertexShader(GSHWDrawConfig::VSSelector sel);
 	const ID3DBlob* GetTFXPixelShader(const GSHWDrawConfig::PSSelector& sel);
+	ComPtr<ID3DBlob> CompileTFXVertexShader(GSHWDrawConfig::VSSelector sel);
+	ComPtr<ID3DBlob> CompileTFXPixelShader(const GSHWDrawConfig::PSSelector& sel);
+	void WarmTFXPipelines();
 	ComPtr<ID3D12PipelineState> CreateTFXPipeline(const PipelineSelector& p);
 	const ID3D12PipelineState* GetTFXPipeline(const PipelineSelector& p);
 

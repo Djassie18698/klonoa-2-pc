@@ -15,7 +15,7 @@ It is built with [ps2-native-recomp](https://github.com/exoteric33/ps2-native-re
 
 Checked with scripted runs, **not yet played through by hand**:
 
-- Boot, logo, the 3D intro, title screen, making a save file, options.
+- Boot, logo, the 3D intro, title screen, making a save file, saving and loading, options.
 - The opening cutscenes.
 - Part of the first level, Sea of Tears: running, jumping, gems, enemies, damage, losing a life, pause.
 - Full speed there (60 pictures per second), at 1x to 6x the PS2's resolution with PCSX2's renderer.
@@ -26,8 +26,7 @@ Checked with scripted runs, **not yet played through by hand**:
 ## What is not done or not checked
 
 - **Everything after the first part of the first level.** It may work, or stop.
-- Loading a save.
-- Sound has only been checked for gaps by numbers, not by ear.
+- Sound has only been checked by numbers, not by ear: the music of 40 areas, levels 1 to 3 among them, was compared with the disc.
 - In 16:9 the flat parts of the picture (letters, menus, text boxes) are stretched. Levels after the first are not checked in 16:9. The intro
   shows a black patch at the left edge for about 10 pictures, where the game has no sky.
 - Windows only. Only the US disc (SLUS-20151) is supported.
@@ -54,6 +53,9 @@ then start `Play Klonoa 2.cmd`. `bash scripts/make_release.sh v0.1.1 <your disc 
 The vector unit programs the game loads while it runs are recorded in `games/klonoa2/vu0` as you play and compiled in by the
 next build. The released program was also given function start addresses (`games/klonoa2/entries.txt`, optional) worked out
 with the symbol list of the [Klonoa 2 decompilation](https://github.com/SalustLab/klonoa2_decomp). That list is not included.
+
+The graphics shaders the game needs are made before the first picture from a list, `port/klonoa2/gs_pipelines.cpp`, so that no scene stops for
+one. To extend it: play with `PS2_GS_PIPELINES=rec.bin` set, then run `python3 scripts/gs_pipelines.py klonoa2 rec.bin` and build again.
 
 ## License
 
